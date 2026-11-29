@@ -1,0 +1,67 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blocker:
+    name: focus-block
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --locked --manifest-path blocker/Cargo.toml
+      - name: Build the release CLI
+        run: cargo build --release --locked --manifest-path blocker/Cargo.toml
+      - name: Self-test
+        run: ./blocker/target/release/focus-block self-test
+
+  helper:
+    name: Helper
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          swiftc -target "$(uname -m)-apple-macosx13.0" -O -whole-module-optimization \
+            helper/*.swift \
+            -o "$RUNNER_TEMP/focus-helper" \
+            -framework SwiftUI \
+            -framework AppKit \
+            -framework ApplicationServices \
+            -framework LocalAuthentication \
+            -framework IOKit \
+            -framework AuthenticationServices \
+            -framework Security \
+            -framework UniformTypeIdentifiers
+      - name: Self-test
+        run: "$RUNNER_TEMP/focus-helper" --self-test
+
+  extension:
+    name: Raycast
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Test
+        run: npm test
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npx ray build -e dist --non-interactive --exit-on-error

@@ -97,6 +97,8 @@ To stop tracking until the next login, run `launchctl bootout gui/$(id -u)/local
 
 Run `npm test`, `npm run typecheck`, and `npm run build` for the extension. Run `cargo test --manifest-path blocker/Cargo.toml` for the blocker. `scripts/install-helper.sh` runs both self-tests before it signs the app. These tests do not start a real block.
 
+GitHub Actions runs the same checks on each push and pull request. The `focus-block` job tests the blocker and builds the release CLI, then runs `focus-block self-test`. The helper job compiles every Swift file with the installer flags and runs `--self-test`. The Raycast job runs `npm ci`, the tests, the typecheck, and `ray build -e dist`. None of those jobs install a block.
+
 ## License
 
 GPL-3.0-or-later; see [LICENSE](LICENSE). The icon comes from the [SelfControl source repository](https://github.com/SelfControlApp/selfcontrol). The blocker reimplements the hosts-file and packet-filter anchor approach from that project, which is also GPL-3.0. Focus is independent of SelfControl and Raycast.
