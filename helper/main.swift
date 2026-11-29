@@ -1,7 +1,6 @@
 import SwiftUI
 import AppKit
-import IOKit
-import CryptoKit
+import Darwin
 
 struct Session: Codable, Identifiable {
     var id: UUID = UUID()
@@ -36,20 +35,6 @@ func validatedGroupName(_ input: String) throws -> String {
     return name
 }
 
-func settingsPath() -> String? {
-    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
-    guard service != 0 else { return nil }
-    defer { IOObjectRelease(service) }
-    guard let serial = IORegistryEntryCreateCFProperty(service, "IOPlatformSerialNumber" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String else { return nil }
-    let digest = Insecure.SHA1.hash(data: Data(("SelfControlUserPreferences" + serial).utf8))
-    return "/usr/local/etc/." + digest.map { String(format: "%02x", $0) }.joined() + ".plist"
-}
-func readState(path: String) throws -> BlockState? {
-    guard FileManager.default.fileExists(atPath: path) else { return nil }
-    let data = try Data(contentsOf: URL(fileURLWithPath: path))
-    guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], let running = dict["BlockIsRunning"] as? Bool else { throw NSError(domain: "FocusLedger", code: 1, userInfo: [NSLocalizedDescriptionKey: "SelfControl's settings could not be read."]) }
-    return BlockState(running: running, end: dict["BlockEndDate"] as? Date)
-}
 let minBlockMinutes = 5
 let maxBlockMinutes = 24 * 60
 
@@ -166,8 +151,7 @@ final class Store: ObservableObject {
     private var archiveHealthy = true
     var onSessionStarted: ((UUID) -> Void)?
     let archiveURL: URL
-    init(path: String? = nil, archiveURL: URL? = nil, startTimer: Bool = true) {
-        _ = path
+    init(archiveURL: URL? = nil, startTimer: Bool = true) {
         self.archiveURL = archiveURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Focus Ledger/sessions.json")
         if FileManager.default.fileExists(atPath: self.archiveURL.path) {
             do {
@@ -1180,7 +1164,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var spotifySideLyrics = false
     private var compactFrame: NSRect?
     var statusItem: NSStatusItem?
+    static let reopenNotification = Notification.Name("local.controltrack.tracker.reopen")
     private var showWindowObserver: NSObjectProtocol?
+    private var reopenObserver: NSObjectProtocol?
+    private var subjectPromptOpen = false
     override init() {
         let timerDemo = CommandLine.arguments.contains("--preview-timer") || CommandLine.arguments.contains("--export-timer")
         let demo = timerDemo || CommandLine.arguments.contains("--demo") || CommandLine.arguments.contains("--export-demo")
@@ -1188,7 +1175,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         previewTimer = timerDemo
         if demo {
             let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
-            let exampleStore = Store(path: nil, archiveURL: archive, startTimer: false)
+            let exampleStore = Store(archiveURL: archive, startTimer: false)
             let calendar = Calendar.current
             let startOfToday = calendar.startOfDay(for: Date())
             let minutes = [65, 120, 90, 0, 150, 110, 0]
@@ -1250,6 +1237,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showWindowObserver = NotificationCenter.default.addObserver(forName: Notification.Name("FocusShowWindow"), object: nil, queue: .main) { [weak self] _ in
                 self?.showWindow()
             }
+            reopenObserver = DistributedNotificationCenter.default().addObserver(
+                forName: Self.reopenNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.showWindow()
+            }
             store.startMonitoring()
             if store.running { showWindow() }
         }
@@ -1285,6 +1277,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func askForSubject(_ id: UUID) {
+        guard !subjectPromptOpen else { return }
+        subjectPromptOpen = true
+        defer { subjectPromptOpen = false }
         let alert = NSAlert(); alert.messageText = "What are you focusing on?"; alert.informativeText = "Enter a subject or group for this block."
         alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Skip")
         let box = NSComboBox(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
@@ -1532,7 +1527,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(exported.contains("SUMMARY:Math"))
 
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
-    let s = Store(path: nil, archiveURL: path, startTimer: false)
+    let s = Store(archiveURL: path, startTimer: false)
     let start = Date(timeIntervalSince1970: 1800000000); let end = start.addingTimeInterval(3600)
     let calendar = Calendar.current
     for range in StatisticsRange.allCases {
@@ -1564,14 +1559,8 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(s.sessions.count == 1 && s.sessions[0].plannedEnd == end.addingTimeInterval(600) && prompts == 1)
     s.apply(BlockState(running: false, end: nil), now: end.addingTimeInterval(620))
     precondition(s.sessions[0].actualEnd == end.addingTimeInterval(600))
-    let fixture = path.deletingLastPathComponent().appendingPathComponent("block.plist")
-    let fixtureData = try! PropertyListSerialization.data(fromPropertyList: ["BlockIsRunning": true, "BlockEndDate": end], format: .binary, options: 0)
-    try! fixtureData.write(to: fixture)
-    let parsed = try! readState(path: fixture.path)
-    precondition(parsed?.running == true && parsed?.end == end)
-    precondition(settingsPath() != nil)
     try! s.addGroup("Calculus")
-    let restored = Store(path: nil, archiveURL: path, startTimer: false)
+    let restored = Store(archiveURL: path, startTimer: false)
     precondition(restored.sessions.count == 1 && restored.sessions[0].name == "Study")
     precondition(restored.groups().contains("Calculus") && restored.groups().contains("Study"))
     try! FileManager.default.createDirectory(at: restored.commandDirectory, withIntermediateDirectories: true)
@@ -1580,7 +1569,7 @@ if CommandLine.arguments.contains("--self-test") {
     try! commandData.write(to: commandPath)
     restored.processCommands()
     precondition(restored.sessions[0].name == "Calculus" && !FileManager.default.fileExists(atPath: commandPath.path))
-    precondition(Store(path: nil, archiveURL: path, startTimer: false).sessions[0].name == "Calculus")
+    precondition(Store(archiveURL: path, startTimer: false).sessions[0].name == "Calculus")
     let sessionID = restored.sessions[0].id
     let sessionEnd = restored.sessions[0].actualEnd
     try! restored.renameGroup("calculus", to: "Mathematics")
@@ -1588,7 +1577,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(!restored.groups().contains(where: { sameGroup($0, "Calculus") }))
     try! restored.addGroup("Physics")
     try! restored.renameGroup("Physics", to: "Physics II")
-    precondition(Store(path: nil, archiveURL: path, startTimer: false).groups().contains("Physics II"))
+    precondition(Store(archiveURL: path, startTimer: false).groups().contains("Physics II"))
     let beforeConflict = try! Data(contentsOf: path)
     do { try restored.renameGroup("Mathematics", to: "Physics II"); preconditionFailure("Group collision must be rejected") }
     catch { precondition((try! Data(contentsOf: path)) == beforeConflict) }
@@ -1600,7 +1589,7 @@ if CommandLine.arguments.contains("--self-test") {
     restored.importLegacyGroups()
     precondition(restored.groups().contains("Essay"))
     try! restored.renameGroup("Essay", to: "Writing")
-    let migrated = Store(path: nil, archiveURL: path, startTimer: false)
+    let migrated = Store(archiveURL: path, startTimer: false)
     precondition(migrated.groups().contains("Writing") && !migrated.groups().contains("Essay"))
     let renameRequest = migrated.commandDirectory.appendingPathComponent("group-test.json")
     let renameData = try! JSONSerialization.data(withJSONObject: ["type": "renameGroup", "oldName": "MATHEMATICS", "name": "Algebra", "response": true])
@@ -1617,7 +1606,7 @@ if CommandLine.arguments.contains("--self-test") {
     let conflictResponseURL = migrated.commandDirectory.appendingPathComponent("conflict-test.result")
     let conflictResponse = try! JSONSerialization.jsonObject(with: Data(contentsOf: conflictResponseURL)) as! [String: Any]
     precondition(conflictResponse["ok"] as? Bool == false && migrated.sessions[0].name == "Algebra")
-    precondition(Store(path: nil, archiveURL: path, startTimer: false).sessions[0].name == "Algebra")
+    precondition(Store(archiveURL: path, startTimer: false).sessions[0].name == "Algebra")
     let oldDirectory = path.deletingLastPathComponent().appendingPathComponent("old-format")
     try! FileManager.default.createDirectory(at: oldDirectory.appendingPathComponent("groups"), withIntermediateDirectories: true)
     let oldArchiveURL = oldDirectory.appendingPathComponent("sessions.json")
@@ -1625,18 +1614,18 @@ if CommandLine.arguments.contains("--self-test") {
     try! JSONEncoder().encode(Archive(sessions: [oldSession], nextName: "")).write(to: oldArchiveURL)
     let oldGroupFile = oldDirectory.appendingPathComponent("groups/unassigned.json")
     try! JSONEncoder().encode("Unassigned").write(to: oldGroupFile)
-    let oldStore = Store(path: nil, archiveURL: oldArchiveURL, startTimer: false)
+    let oldStore = Store(archiveURL: oldArchiveURL, startTimer: false)
     precondition(oldStore.sessions.count == 1 && oldStore.sessions[0].id == oldSession.id && oldStore.groups().contains("Unassigned"))
     precondition(FileManager.default.fileExists(atPath: oldGroupFile.path))
     try! oldStore.renameGroup("Unassigned", to: "New name")
-    let oldReload = Store(path: nil, archiveURL: oldArchiveURL, startTimer: false)
+    let oldReload = Store(archiveURL: oldArchiveURL, startTimer: false)
     precondition(oldReload.groups().contains("New name") && !oldReload.groups().contains("Unassigned") && oldReload.sessions[0].id == oldSession.id)
     let countBeforeDelete = migrated.sessions.count
     let endBeforeDelete = migrated.sessions[0].actualEnd
     try! migrated.deleteGroup("Algebra")
     precondition(migrated.sessions.count == countBeforeDelete && migrated.sessions[0].actualEnd == endBeforeDelete)
     precondition(migrated.sessions[0].name == "Focus session" && !migrated.groups().contains("Algebra"))
-    let splitStore = Store(path: nil, archiveURL: path.deletingLastPathComponent().appendingPathComponent("split.json"), startTimer: false)
+    let splitStore = Store(archiveURL: path.deletingLastPathComponent().appendingPathComponent("split.json"), startTimer: false)
     let splitStart = Calendar.current.date(byAdding: .hour, value: 12, to: Calendar.current.startOfDay(for: start))!
     splitStore.sessions = [Session(name: "Study A", start: splitStart, plannedEnd: splitStart.addingTimeInterval(1200), actualEnd: splitStart.addingTimeInterval(1200)), Session(name: "Study B", start: splitStart, plannedEnd: splitStart.addingTimeInterval(1800), actualEnd: splitStart.addingTimeInterval(1800))]
     precondition(splitStore.focus(group: "Study A", in: splitStart) == 1200 && splitStore.focus(group: "Study B", in: splitStart) == 1800)
@@ -1653,7 +1642,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(otherSession.id != completed.id && otherSession.name == "Study B" && otherSession.start == splitStart && otherSession.actualEnd == splitStart.addingTimeInterval(1800))
     precondition(splitStore.focus(group: "Study A", in: splitStart) == 0 && splitStore.focus(group: "Study B", in: splitStart) == 3000 && splitStore.focus(in: splitStart) == dailyTotal)
     precondition(splitStore.groups().contains("Study A") && splitStore.groupColors["Study A"] == 2 && splitStore.customColors["Study B"] == "123456" && splitStore.nextName == "Next session")
-    let editedReload = Store(path: nil, archiveURL: splitStore.archiveURL, startTimer: false)
+    let editedReload = Store(archiveURL: splitStore.archiveURL, startTimer: false)
     precondition(editedReload.sessions[0].name == "Study B" && editedReload.sessions[0].id == completed.id && editedReload.groups().contains("Study A"))
     let beforeInvalidEdit = try! Data(contentsOf: splitStore.archiveURL)
     for invalid in ["", "\n", "Invalid\nGroup", String(repeating: "A", count: 121)] {
@@ -1674,7 +1663,7 @@ if CommandLine.arguments.contains("--self-test") {
     let blockerURL = path.deletingLastPathComponent().appendingPathComponent("write-failure")
     let blockerData = Data("existing file".utf8)
     try! blockerData.write(to: blockerURL)
-    let failingStore = Store(path: nil, archiveURL: blockerURL.appendingPathComponent("sessions.json"), startTimer: false)
+    let failingStore = Store(archiveURL: blockerURL.appendingPathComponent("sessions.json"), startTimer: false)
     failingStore.sessions = [completed]
     failingStore.storedGroups = ["Study A"]
     do { try failingStore.setSessionGroup(completed.id, to: "Unsaved group"); preconditionFailure("Failed writes must report an error") }
@@ -1684,7 +1673,7 @@ if CommandLine.arguments.contains("--self-test") {
     }
     let corruptPath = path.deletingLastPathComponent().appendingPathComponent("corrupt.json")
     try! Data("not a valid archive".utf8).write(to: corruptPath)
-    let corruptStore = Store(path: nil, archiveURL: corruptPath, startTimer: false)
+    let corruptStore = Store(archiveURL: corruptPath, startTimer: false)
     corruptStore.apply(BlockState(running: true, end: end), now: start)
     precondition((try! Data(contentsOf: corruptPath)) == Data("not a valid archive".utf8))
     let lyric = LyricsCatalog.parseLRC("[01:02.50] Hello\nnot a stamp\n[00:03] Next")
@@ -1715,5 +1704,34 @@ if CommandLine.arguments.contains("--self-test") {
 
     try? FileManager.default.removeItem(at: path.deletingLastPathComponent()); print("Self-test passed")
 } else {
-    let app = NSApplication.shared; let delegate = Delegate(); app.delegate = delegate; app.run()
+    let arguments = CommandLine.arguments
+    let isPreview = arguments.contains { $0 == "--demo" || $0.hasPrefix("--preview-") || $0.hasPrefix("--export-") }
+    var instanceLock: Int32 = -1
+    if !isPreview {
+        let support = FocusBlock.supportURL
+        do {
+            try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            instanceLock = open(support.appendingPathComponent("helper.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard instanceLock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if flock(instanceLock, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                close(instanceLock)
+                guard code == EWOULDBLOCK else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+                if !arguments.contains("--background") {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        Delegate.reopenNotification, object: nil, userInfo: nil, deliverImmediately: true
+                    )
+                }
+                exit(0)
+            }
+        } catch {
+            NSLog("Could not start Focus: %@", error.localizedDescription)
+            exit(1)
+        }
+    }
+    let app = NSApplication.shared
+    let delegate = Delegate()
+    app.delegate = delegate
+    app.run()
+    if instanceLock >= 0 { close(instanceLock) }
 }

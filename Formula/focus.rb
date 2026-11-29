@@ -18,7 +18,7 @@ class Focus < Formula
 
     sources = Dir["helper/*.swift"]
     system "swiftc", "-O", "-whole-module-optimization", *sources,
-           "-o", app/"Contents/MacOS/SelfControl Tracker Helper",
+           "-o", app/"Contents/MacOS/Focus",
            "-framework", "SwiftUI",
            "-framework", "AppKit",
            "-framework", "ApplicationServices",
@@ -32,14 +32,14 @@ class Focus < Formula
   end
 
   service do
-    run [opt_prefix/"Focus.app/Contents/MacOS/SelfControl Tracker Helper", "--background"]
+    run [opt_prefix/"Focus.app/Contents/MacOS/Focus", "--background"]
     keep_alive true
     log_path var/"log/focus.log"
     error_log_path var/"log/focus.log"
   end
 
   test do
-    helper = prefix/"Focus.app/Contents/MacOS/SelfControl Tracker Helper"
+    helper = prefix/"Focus.app/Contents/MacOS/Focus"
     assert_match "Self-test passed", shell_output("\"#{helper}\" --self-test")
   end
 
