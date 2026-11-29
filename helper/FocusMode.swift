@@ -35,11 +35,13 @@ struct BlockStartControls: View {
     }
 }
 
-private struct SplitDivider: View {
+struct FocusSplitDivider: View {
     let width: CGFloat
+    let timerIsLeft: Bool
     @Binding var split: Double
     @State private var hovered = false
     @State private var dragging = false
+    @State private var dragStartSplit: Double?
 
     var body: some View {
         Rectangle()
@@ -78,12 +80,15 @@ private struct SplitDivider: View {
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
+                        if dragStartSplit == nil { dragStartSplit = split }
                         dragging = true
-                        let timerWidth = max(300, width * (split / 100)) + value.translation.width
+                        let movement = timerIsLeft ? value.translation.width : -value.translation.width
+                        let timerWidth = max(300, width * ((dragStartSplit ?? split) / 100)) + movement
                         split = min(70, max(30, Double(timerWidth / width * 100))).rounded()
                     }
                     .onEnded { _ in
                         dragging = false
+                        dragStartSplit = nil
                     }
             )
             .help("Drag to resize the timer and Spotify areas")
@@ -128,7 +133,7 @@ struct FocusMode: View {
         return HStack(spacing: 0) {
             if spotifyPosition == "left" {
                 spotifyPanel(width: spotifyWidth)
-                splitDivider(width: width)
+                splitDivider(width: width, timerIsLeft: false)
                 timerSection(diameter: min(300, max(208, height * 0.42)))
                     .frame(width: timerWidth)
                     .frame(maxWidth: .infinity)
@@ -136,7 +141,7 @@ struct FocusMode: View {
                 timerSection(diameter: min(300, max(208, height * 0.42)))
                     .frame(width: timerWidth)
                     .frame(maxWidth: .infinity)
-                splitDivider(width: width)
+                splitDivider(width: width, timerIsLeft: true)
                 spotifyPanel(width: spotifyWidth)
             }
         }
@@ -145,14 +150,14 @@ struct FocusMode: View {
 
     private func spotifyPanel(width: CGFloat) -> some View {
         SpotifyPanel(active: windowActive, isDemo: isDemo)
-            .frame(width: max(300, width * (1 - spotifySplit / 100)))
+            .frame(width: max(300, width))
             .frame(maxHeight: heightLimit)
     }
 
     private var heightLimit: CGFloat { 560 }
 
-    private func splitDivider(width: CGFloat) -> some View {
-        SplitDivider(width: width, split: $spotifySplit)
+    private func splitDivider(width: CGFloat, timerIsLeft: Bool) -> some View {
+        FocusSplitDivider(width: width, timerIsLeft: timerIsLeft, split: $spotifySplit)
     }
 
     private func timerSection(diameter: CGFloat) -> some View {

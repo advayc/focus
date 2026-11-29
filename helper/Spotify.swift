@@ -660,6 +660,8 @@ struct SpotifyPanel: View {
     let isDemo: Bool
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("spotifyConnected") private var connected = false
+    @AppStorage("spotifyAlbumTint") private var albumTintEnabled = true
+    @AppStorage("spotifyLargeArtwork") private var largeArtwork = false
     @StateObject private var controller = SpotifyController()
     @State private var showLyrics = false
     @State private var showQueue = false
@@ -763,7 +765,7 @@ struct SpotifyPanel: View {
         .padding(18)
         .background {
             let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-            if canvas.tinted {
+            if canvas.tinted && albumTintEnabled {
                 shape.fill(LinearGradient(colors: [canvas.top, canvas.bottom], startPoint: .top, endPoint: .bottom))
             } else {
                 shape.fill(.ultraThinMaterial)
@@ -772,9 +774,9 @@ struct SpotifyPanel: View {
         }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(canvas.tinted ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+                .strokeBorder(canvas.tinted && albumTintEnabled ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
         }
-        .environment(\.colorScheme, canvas.tinted ? .dark : colorScheme)
+        .environment(\.colorScheme, canvas.tinted && albumTintEnabled ? .dark : colorScheme)
         .task(id: activity) { await load() }
         .task(id: canvasKey) { await loadCanvas() }
         .onDisappear { controller.setActive(false) }
@@ -838,7 +840,29 @@ struct SpotifyPanel: View {
         }
     }
 
-    private func trackRow(_ playback: SpotifyPlayback) -> some View {
+    @ViewBuilder private func trackRow(_ playback: SpotifyPlayback) -> some View {
+        if largeArtwork {
+            VStack(alignment: .leading, spacing: 14) {
+                trackArtwork(playback, size: 176)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(playback.track?.title ?? "Nothing playing")
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(2)
+                    Text(playback.track?.artist ?? "Open Spotify or resume playback.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
+                transport(playback)
+            }
+        } else {
+            standardTrackRow(playback)
+        }
+    }
+
+    private func standardTrackRow(_ playback: SpotifyPlayback) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 16) {
                 trackDetails(playback).frame(minWidth: 180)
@@ -854,16 +878,7 @@ struct SpotifyPanel: View {
 
     private func trackDetails(_ playback: SpotifyPlayback) -> some View {
         HStack(spacing: 12) {
-            Group {
-                if active && playback.track?.artwork != nil {
-                    AsyncImage(url: playback.track?.artwork) { phase in
-                        if let art = phase.image { art.resizable().scaledToFill() }
-                        else { artworkPlaceholder }
-                    }
-                } else { artworkPlaceholder }
-            }
-            .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 8))
-            .accessibilityHidden(true)
+            trackArtwork(playback, size: 52)
             VStack(alignment: .leading, spacing: 4) {
                 Text(playback.track?.title ?? "Nothing playing").font(.headline).lineLimit(1)
                 Text(playback.track?.artist ?? "Open Spotify or resume playback.")
@@ -871,6 +886,22 @@ struct SpotifyPanel: View {
             }
             .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
         }
+    }
+
+    private func trackArtwork(_ playback: SpotifyPlayback, size: CGFloat) -> some View {
+        Group {
+            if active && playback.track?.artwork != nil {
+                AsyncImage(url: playback.track?.artwork) { phase in
+                    if let art = phase.image { art.resizable().scaledToFill() }
+                    else { artworkPlaceholder }
+                }
+            } else {
+                artworkPlaceholder
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size > 80 ? 12 : 8))
+        .accessibilityHidden(true)
     }
 
     private var artworkPlaceholder: some View {
@@ -921,7 +952,7 @@ struct SpotifyPanel: View {
             )
             .accessibilityLabel("Track position")
             .accessibilityValue("\(trackTime(shown)) of \(trackTime(duration))")
-            .tint(canvas.tinted ? canvas.accent : Color.accentColor)
+            .tint(canvas.tinted && albumTintEnabled ? canvas.accent : Color.accentColor)
             Text(trackTime(duration)).frame(minWidth: 34, alignment: .trailing)
         }
         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
