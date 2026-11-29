@@ -10,6 +10,7 @@ struct FocusHistory: View {
     @Binding var selected: Date?
     @Binding var groupFilter: String?
     @State private var showAllSessions = false
+    @State private var selectedWeek: Date?
     @State private var calendarError: String?
     @State private var openingEvent = false
 
@@ -78,7 +79,7 @@ struct FocusHistory: View {
             .padding(.vertical, 22)
             .frame(maxWidth: .infinity)
         }
-        .onChange(of: range) { _ in selected = nil; groupFilter = nil; showAllSessions = false }
+        .onChange(of: range) { _ in selected = nil; selectedWeek = nil; groupFilter = nil; showAllSessions = false }
         .alert("Calendar", isPresented: Binding(get: { calendarError != nil }, set: { if !$0 { calendarError = nil } })) {
             Button("OK") { calendarError = nil }
         } message: { Text(calendarError ?? "") }
@@ -89,7 +90,7 @@ struct FocusHistory: View {
             VStack(alignment: .leading, spacing: 18) {
                 heading(summary: summary, first: first, last: last)
                 if range == .month {
-                    activityGrid(periods)
+                    activityGrid(periods, groups: groups)
                 } else {
                     barChart(periods, groups: groups)
                 }
@@ -219,6 +220,10 @@ struct FocusHistory: View {
         let highlighted = selected == period.id
         return Button { select(period) } label: {
             VStack(spacing: 0) {
+                Text(period.total > 0 ? durationText(period.total) : "0m")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(highlighted ? Color.primary : Color.secondary)
+                    .lineLimit(1)
                 Spacer(minLength: 0)
                 barSegments(period, groups: groups, scale: scale, height: height)
             }
@@ -240,35 +245,107 @@ struct FocusHistory: View {
         if period.total == 0 {
             Capsule().fill(Color.secondary.opacity(0.22)).frame(height: 2)
         } else {
-            VStack(spacing: 0) {
-                ForEach(groups, id: \.self) { group in
-                    if let seconds = period.totals[group], seconds > 0 {
-                        let opacity = groupFilter == nil || groupFilter == group ? 0.90 : 0.24
-                        Rectangle().fill(color(for: group).opacity(opacity))
-                            .frame(height: CGFloat(seconds / scale) * height)
-                    }
+            let active: [(group: String, seconds: Double)] = groups.compactMap { group in
+                guard let seconds = period.totals[group], seconds > 0 else { return nil }
+                return (group, seconds)
+            }
+            VStack(spacing: 2) {
+                ForEach(active, id: \.group) { item in
+                    let dimmed = groupFilter != nil && groupFilter != item.group
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(color(for: item.group).opacity(dimmed ? 0.18 : 0.78))
+                        .frame(height: max(10, CGFloat(item.seconds / scale) * height))
+                        .overlay(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .fill(color(for: item.group).opacity(dimmed ? 0.4 : 1))
+                                .frame(width: 4)
+                                .padding(.vertical, 4)
+                        }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 3))
         }
     }
 
-    private func activityGrid(_ periods: [Period]) -> some View {
-        let maximum = max(1, periods.map { displayedTotal($0) }.max() ?? 0)
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 7), spacing: 7) {
-            ForEach(periods.prefix(7)) { period in
-                Text(period.bucket.label).font(.caption2).foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+    private func activityGrid(_ periods: [Period], groups: [String]) -> some View {
+        let weeks = stride(from: 0, to: periods.count, by: 7).map { start in
+            Array(periods[start..<min(start + 7, periods.count)])
+        }
+        let selectedDays = weeks.first { $0.first?.id == selectedWeek } ?? []
+        let visibleWeeks = selectedWeek == nil ? weeks : [selectedDays]
+        return VStack(alignment: .leading, spacing: 9) {
+            if selectedWeek != nil {
+                HStack(spacing: 8) {
+                    Button {
+                        selectedWeek = nil
+                        selected = nil
+                    } label: {
+                        Label("All 4 weeks", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain)
+                    .buttonHover()
+                    Spacer()
+                    if let first = selectedDays.first, let last = selectedDays.last {
+                        Text(dateSpan(first.bucket.start, last.bucket.start))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.bottom, 2)
             }
-            ForEach(periods) { period in activityDay(period, maximum: maximum) }
+            if let week = visibleWeeks.first, !week.isEmpty {
+                if selectedWeek != nil {
+                    barChart(week, groups: groups)
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 7), spacing: 7) {
+                        ForEach(week) { period in
+                            Text(period.bucket.label)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    ForEach(Array(weeks.enumerated()), id: \.offset) { _, week in
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let first = week.first, let last = week.last {
+                                Button {
+                                    selectedWeek = first.id
+                                    selected = nil
+                                    showAllSessions = false
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text("Week · \(dateSpan(first.bucket.start, last.bucket.start))")
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .buttonHover()
+                                .accessibilityLabel("Show seven-day chart for week \(first.bucket.start.formatted(date: .abbreviated, time: .omitted))")
+                            }
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 7), spacing: 7) {
+                                ForEach(week) { period in activityDay(period) }
+                            }
+                        }
+                    }
+                }
+            }
         }
         .padding(12)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private func activityDay(_ period: Period, maximum: Double) -> some View {
+    private func activityDay(_ period: Period) -> some View {
         let total = displayedTotal(period)
-        let intensity = total == 0 ? 0 : 0.10 + total / maximum * 0.33
+        let visibleTotals = groupFilter.map { group in
+            period.totals[group].map { [(group: group, seconds: $0)] } ?? []
+        } ?? period.totals.compactMap { group, seconds in
+            seconds > 0 ? (group: group, seconds: seconds) : nil
+        }
+        let orderedTotals = visibleTotals.sorted { $0.seconds > $1.seconds }
+        let dominant = orderedTotals.first?.group
         let highlighted = selected == period.id
         let shape = RoundedRectangle(cornerRadius: 7)
         let borderColor = highlighted ? Color.accentColor : Color.clear
@@ -278,10 +355,29 @@ struct FocusHistory: View {
                     .font(.system(size: 13, weight: .semibold)).monospacedDigit()
                 Text(total > 0 ? durationText(total) : "–")
                     .font(.caption2).lineLimit(1).monospacedDigit()
+                GeometryReader { geometry in
+                    HStack(spacing: 2) {
+                        ForEach(orderedTotals, id: \.group) { item in
+                            Capsule()
+                                .fill(color(for: item.group))
+                                .frame(width: max(2, (geometry.size.width - CGFloat(max(0, orderedTotals.count - 1) * 2)) * item.seconds / max(total, 1)))
+                        }
+                    }
+                }
+                .frame(height: 4)
             }
-            .frame(maxWidth: .infinity, minHeight: 38)
-            .background(Color.primary.opacity(0.045), in: shape)
-            .background(Color.accentColor.opacity(intensity), in: shape)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(dominant.map { color(for: $0).opacity(0.24) } ?? Color.primary.opacity(0.045), in: shape)
+            .overlay(alignment: .leading) {
+                if let dominant {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(color(for: dominant))
+                        .frame(width: 3)
+                        .padding(.vertical, 5)
+                }
+            }
             .overlay { shape.strokeBorder(borderColor, lineWidth: 2) }
             .contentShape(Rectangle())
         }
@@ -342,8 +438,9 @@ struct FocusHistory: View {
     }
 
     private func sessionList(_ inspected: Period?, first: StatisticsBucket, last: StatisticsBucket) -> some View {
-        let start = inspected?.bucket.start ?? first.start
-        let stop = inspected?.bucket.end ?? last.end
+        let selectedWeekEnd = selectedWeek.flatMap { Calendar.current.date(byAdding: .day, value: 7, to: $0) }
+        let start = inspected?.bucket.start ?? selectedWeek ?? first.start
+        let stop = inspected?.bucket.end ?? selectedWeekEnd ?? last.end
         let sessions = store.sessions.filter {
             session in
             (showAllSessions || (session.start < stop && end(session) > start))
@@ -355,7 +452,7 @@ struct FocusHistory: View {
                 Spacer()
                 Toggle("Show all dates", isOn: $showAllSessions).toggleStyle(.checkbox)
             }
-            Text(showAllSessions ? "All dates" : inspected?.bucket.detail ?? range.rawValue)
+            Text(showAllSessions ? "All dates" : inspected?.bucket.detail ?? (selectedWeek.map { dateSpan($0, Calendar.current.date(byAdding: .day, value: 6, to: $0) ?? $0) } ?? range.rawValue))
                 .font(.caption).foregroundStyle(.secondary)
             if sessions.isEmpty {
                 Text(store.sessions.isEmpty ? "Completed study blocks will appear here." : "No sessions in this selection.")

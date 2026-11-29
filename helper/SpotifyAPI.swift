@@ -40,8 +40,8 @@ enum SpotifyAPI {
 
     static var isSignedIn: Bool { loadTokens() != nil }
 
-    static func signOut() {
-        saveTokens(nil)
+    static func signOut() throws {
+        try saveTokens(nil)
     }
 
     static func makeCodeVerifier() -> String {
@@ -92,7 +92,7 @@ enum SpotifyAPI {
             throw AuthError(message: "Spotify sign-in could not be verified. Try again.")
         }
         let tokens = try await exchangeCode(code, verifier: verifier, clientID: id)
-        saveTokens(tokens)
+        try saveTokens(tokens)
     }
 
     static func queue() async throws -> SpotifyQueue {
@@ -111,12 +111,12 @@ enum SpotifyAPI {
             return SpotifyQueue(currentlyPlaying: nil, upcoming: [])
         case 401:
             guard allowRefresh, var tokens = loadTokens() else {
-                saveTokens(nil)
+                try? saveTokens(nil)
                 throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
             }
             tokens.expiresAt = .distantPast
             let refreshed = try await refresh(tokens)
-            saveTokens(refreshed)
+            try saveTokens(refreshed)
             return try await loadQueue(allowRefresh: false)
         case 403:
             throw AuthError(message: "This Spotify account can’t read the queue. Check the app’s API access.")
@@ -157,7 +157,7 @@ enum SpotifyAPI {
         }
         if !tokens.isExpired { return tokens.accessToken }
         tokens = try await refresh(tokens)
-        saveTokens(tokens)
+        try saveTokens(tokens)
         return tokens.accessToken
     }
 
@@ -183,7 +183,7 @@ enum SpotifyAPI {
             if refreshed.refreshToken.isEmpty { refreshed.refreshToken = tokens.refreshToken }
             return refreshed
         } catch let error as AuthError where error.invalidGrant {
-            saveTokens(nil)
+            try? saveTokens(nil)
             throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
         } catch let error as AuthError {
             throw error
@@ -270,11 +270,19 @@ enum SpotifyAPI {
         return tokens
     }
 
-    private static func saveTokens(_ tokens: Tokens?) {
+    private static func saveTokens(_ tokens: Tokens?) throws {
         if let tokens {
-            guard writeSessionFile(tokens) else { return }
+            guard writeSessionFile(tokens) else {
+                throw AuthError(message: "Could not save Spotify sign-in. Check available disk space and file permissions, then try again.")
+            }
         } else {
-            try? FileManager.default.removeItem(at: sessionURL)
+            if FileManager.default.fileExists(atPath: sessionURL.path) {
+                do {
+                    try FileManager.default.removeItem(at: sessionURL)
+                } catch {
+                    throw AuthError(message: "Could not remove the saved Spotify sign-in: \(error.localizedDescription)")
+                }
+            }
         }
         deleteKeychainTokens()
     }

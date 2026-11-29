@@ -78,11 +78,18 @@ enum StatisticsRange: String, CaseIterable, Identifiable {
         switch self {
         case .week, .month:
             let count = self == .week ? 7 : 28
-            let daysPerBucket = 1
-            let end = calendar.date(byAdding: .day, value: 1, to: today)!
+            var bucketCalendar = calendar
+            if self == .month { bucketCalendar.firstWeekday = 2 }
+            let rangeStart: Date
+            if self == .month {
+                let currentWeekStart = bucketCalendar.dateInterval(of: .weekOfYear, for: today)?.start ?? today
+                rangeStart = bucketCalendar.date(byAdding: .day, value: -(count - 7), to: currentWeekStart)!
+            } else {
+                rangeStart = bucketCalendar.date(byAdding: .day, value: -(count - 1), to: today)!
+            }
             return (0..<count).map { index in
-                let start = calendar.date(byAdding: .day, value: -(count - index) * daysPerBucket, to: end)!
-                let stop = calendar.date(byAdding: .day, value: daysPerBucket, to: start)!
+                let start = bucketCalendar.date(byAdding: .day, value: index, to: rangeStart)!
+                let stop = bucketCalendar.date(byAdding: .day, value: 1, to: start)!
                 let label = start.formatted(.dateTime.weekday(.abbreviated))
                 return StatisticsBucket(start: start, end: stop, label: label)
             }
@@ -617,7 +624,7 @@ final class DashboardWindowState: ObservableObject {
     var resize: ((Bool, Bool, String) -> Void)?
     var wantsLargeWindow = false
     var wantsSpotifyWindow = false
-    var spotifyPosition = "right"
+    var spotifyPosition = "bottom"
 
     func requestSize(large: Bool, showsSpotify: Bool, spotifyPosition: String) {
         wantsLargeWindow = large
@@ -657,9 +664,10 @@ struct Dashboard: View {
     @ObservedObject var windowState: DashboardWindowState
     let isDemo: Bool
     let previewTimer: Bool
+    var snapshot = false
     @AppStorage("expandedFocusMode") private var expanded = false
     @AppStorage("showSpotify") private var showSpotify = true
-    @AppStorage("spotifyPosition") private var spotifyPosition = "right"
+    @AppStorage("spotifyPosition") private var spotifyPosition = "bottom"
     @AppStorage("spotifySplit") private var spotifySplit = 50.0
     @AppStorage("spotifyAlbumTint") private var spotifyAlbumTint = true
     @AppStorage("spotifyLargeArtwork") private var spotifyLargeArtwork = false
@@ -679,11 +687,12 @@ struct Dashboard: View {
     private var useLargeWindow: Bool { page == .history || largeTimer }
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
-    init(store: Store, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool) {
+    init(store: Store, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
         self.store = store
         self.windowState = windowState
         self.isDemo = isDemo
         self.previewTimer = previewTimer
+        self.snapshot = snapshot
         _page = State(initialValue: isDemo && !previewTimer ? .history : .timer)
         _range = State(initialValue: isDemo && CommandLine.arguments.contains("--preview-month") ? .month : .week)
     }
@@ -709,7 +718,7 @@ struct Dashboard: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: dashboardBackground))
-        .onAppear { updateWindowSize() }
+        .onAppear { if !snapshot { updateWindowSize() } }
         .onChange(of: useLargeWindow) { _ in updateWindowSize() }
         .onChange(of: useRegularSpotifyWindow) { _ in updateWindowSize() }
         .onChange(of: spotifyPosition) { _ in updateWindowSize() }
@@ -796,6 +805,7 @@ struct Dashboard: View {
                 Toggle("Show Spotify panel", isOn: $showSpotify)
                 if showSpotify {
                     Picker("Spotify position", selection: $spotifyPosition) {
+                        Text("Bottom").tag("bottom")
                         Text("Left").tag("left")
                         Text("Center").tag("center")
                         Text("Right").tag("right")
@@ -804,7 +814,7 @@ struct Dashboard: View {
                     Toggle("Tint panel from album art", isOn: $spotifyAlbumTint)
                     Toggle("Use large album artwork", isOn: $spotifyLargeArtwork)
 
-                    if spotifyPosition != "center" {
+                    if spotifyPosition != "center" && spotifyPosition != "bottom" {
                         HStack {
                             Text("Timer").font(.caption)
                             Spacer()
@@ -918,7 +928,17 @@ struct Dashboard: View {
             GeometryReader { geometry in
                 let contentWidth = max(0, geometry.size.width - 44)
                 ScrollView(.vertical) {
-                    if spotifyPosition == "center" {
+                    if spotifyPosition == "bottom" {
+                        VStack(spacing: 16) {
+                            compactTimerContent
+                                .frame(maxWidth: .infinity)
+                            SpotifyPanel(active: windowState.visible, isDemo: false)
+                                .frame(maxWidth: 760)
+                                .frame(height: 180)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 22)
+                    } else if spotifyPosition == "center" {
                         VStack(spacing: 20) {
                             compactTimerContent
                                 .frame(maxWidth: .infinity)
@@ -1108,6 +1128,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.titlebarAppearsTransparent = true
         if isDemo { window.appearance = NSAppearance(named: .darkAqua) }
+        if CommandLine.arguments.contains("--retina"),
+           let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor }) {
+            window.setFrame(screen.visibleFrame.insetBy(dx: 44, dy: 44), display: false)
+        }
         let hostingView = NSHostingView(rootView: Dashboard(store: store, windowState: windowState, isDemo: isDemo, previewTimer: previewTimer))
         hostingView.sizingOptions = []
         windowState.resize = { [weak self] large, showsSpotify, position in
@@ -1140,6 +1164,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.askForSubject(UUID()) } }
         if !CommandLine.arguments.contains("--background") { showWindow() }
+        if let index = CommandLine.arguments.firstIndex(of: "--write-frames"), index + 3 < CommandLine.arguments.count {
+            let directory = CommandLine.arguments[index + 1]
+            let count = Int(CommandLine.arguments[index + 2]) ?? 8
+            let interval = Double(CommandLine.arguments[index + 3]) ?? 0.3
+            writeDemoFrames(directory: directory, count: count, interval: interval)
+        }
         if let argument = CommandLine.arguments.firstIndex(where: { $0 == "--export-demo" || $0 == "--export-timer" }), argument + 1 < CommandLine.arguments.count {
             let destination = URL(fileURLWithPath: CommandLine.arguments[argument + 1])
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1191,8 +1221,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !window.styleMask.contains(.fullScreen) else { return }
         let showsSpotify = showsSpotify && !large
         let targetCentered = showsSpotify && position == "center"
+        let targetStacked = showsSpotify && (position == "center" || position == "bottom")
         let currentlyCentered = spotifyWindow && spotifyWindowPosition == "center"
-        guard large != largeWindow || showsSpotify != spotifyWindow || targetCentered != currentlyCentered else { return }
+        let currentlyStacked = spotifyWindow && (spotifyWindowPosition == "center" || spotifyWindowPosition == "bottom")
+        guard large != largeWindow || showsSpotify != spotifyWindow
+                || targetCentered != currentlyCentered || targetStacked != currentlyStacked else { return }
         if large {
             if !largeWindow && !spotifyWindow { compactFrame = window.frame }
             largeWindow = true
@@ -1207,7 +1240,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             spotifyWindow = true
             spotifyWindowPosition = position
             let screen = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
-            let size = targetCentered
+            let size = targetStacked
                 ? NSSize(width: min(760, screen.width - 40), height: min(660, screen.height - 40))
                 : NSSize(width: min(1000, screen.width - 40), height: min(480, screen.height - 40))
             let frame = NSRect(
@@ -1241,6 +1274,120 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) { setWindowVisible(true) }
     func windowDidMiniaturize(_ notification: Notification) { setWindowVisible(false) }
     func windowDidDeminiaturize(_ notification: Notification) { setWindowVisible(true) }
+
+    private func writeDemoFrames(directory: String, count: Int, interval: TimeInterval) {
+        let dir = URL(fileURLWithPath: directory, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let scale: CGFloat = 3
+        func tick(_ index: Int) {
+            MainActor.assumeIsolated {
+                guard let view = window.contentView else {
+                    print("FRAME_FAIL no-view")
+                    fflush(stdout)
+                    NSApp.terminate(nil)
+                    return
+                }
+                let bounds = view.bounds.size
+                guard index < count, bounds.width > 100, bounds.height > 100 else {
+                    print("WROTE \(min(index, count)) \(Int(bounds.width))x\(Int(bounds.height)) scale \(Int(scale))")
+                    fflush(stdout)
+                    NSApp.terminate(nil)
+                    return
+                }
+                guard let cg = rasterize(view, scale: scale), let framed = frameWindow(cg, scale: scale) else {
+                    print("FRAME_FAIL \(index)")
+                    fflush(stdout)
+                    NSApp.terminate(nil)
+                    return
+                }
+                let rep = NSBitmapImageRep(cgImage: framed)
+                if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.93]) {
+                    try? data.write(to: dir.appendingPathComponent(String(format: "%05d.jpg", index + 1)))
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + interval) { tick(index + 1) }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { tick(0) }
+    }
+
+    private func rasterize(_ view: NSView, scale: CGFloat) -> CGImage? {
+        let bounds = view.bounds
+        let pixelsWide = Int((bounds.width * scale).rounded())
+        let pixelsHigh = Int((bounds.height * scale).rounded())
+        guard pixelsWide > 0, pixelsHigh > 0,
+              let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelsWide,
+                pixelsHigh: pixelsHigh,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+              ) else { return nil }
+        rep.size = bounds.size
+        guard let pdfData = view.dataWithPDF(inside: bounds) as Data?,
+              let pdf = NSPDFImageRep(data: pdfData) else { return nil }
+        pdf.currentPage = 0
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSGraphicsContext.current?.imageInterpolation = .high
+            NSColor(calibratedWhite: 0.14, alpha: 1).setFill()
+            bounds.fill()
+            pdf.draw(in: bounds)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        return rep.cgImage
+    }
+
+    private func frameWindow(_ content: CGImage, scale: CGFloat) -> CGImage? {
+        let bar = Int((28 * scale).rounded())
+        let width = content.width
+        let height = content.height + bar
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(CGColor(gray: 0.14, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.draw(content, in: CGRect(x: 0, y: 0, width: content.width, height: content.height))
+        let titleY = CGFloat(content.height)
+        ctx.setFillColor(CGColor(gray: 0.14, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: titleY, width: CGFloat(width), height: CGFloat(bar)))
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.08))
+        ctx.setLineWidth(1)
+        ctx.move(to: CGPoint(x: 0, y: titleY))
+        ctx.addLine(to: CGPoint(x: CGFloat(width), y: titleY))
+        ctx.strokePath()
+        let lights: [(CGFloat, CGFloat, CGFloat)] = [(1, 0.373, 0.341), (0.996, 0.737, 0.180), (0.157, 0.784, 0.251)]
+        let radius = 6 * scale
+        var centerX = 20 * scale
+        let centerY = titleY + CGFloat(bar) / 2
+        for light in lights {
+            ctx.setFillColor(CGColor(red: light.0, green: light.1, blue: light.2, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: centerX - radius, y: centerY - radius, width: radius * 2, height: radius * 2))
+            centerX += 20 * scale
+        }
+        let title = "Focus" as NSString
+        let font = NSFont.systemFont(ofSize: 13 * scale, weight: .medium)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor(calibratedWhite: 0.93, alpha: 1),
+        ]
+        let titleSize = title.size(withAttributes: attributes)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        title.draw(
+            in: CGRect(x: (CGFloat(width) - titleSize.width) / 2, y: centerY - titleSize.height / 2, width: titleSize.width, height: titleSize.height),
+            withAttributes: attributes
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
 
     private func setWindowVisible(_ visible: Bool) {
         if windowState.visible != visible { windowState.visible = visible }
@@ -1289,13 +1436,19 @@ if CommandLine.arguments.contains("--self-test") {
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
     let s = Store(path: nil, archiveURL: path, startTimer: false)
     let start = Date(timeIntervalSince1970: 1800000000); let end = start.addingTimeInterval(3600)
+    let calendar = Calendar.current
     for range in StatisticsRange.allCases {
         let buckets = range.buckets(now: start)
         precondition(buckets.count == (range == .week ? 7 : range == .month ? 28 : 12))
-        precondition(buckets.last!.start <= start && buckets.last!.end > start)
+        precondition(buckets.first!.start <= start && buckets.last!.end > start)
         precondition(zip(buckets, buckets.dropFirst()).allSatisfy { $0.end == $1.start })
+        if range == .month {
+            precondition(Calendar.current.component(.weekday, from: buckets[0].start) == 2)
+            precondition((0..<4).allSatisfy { week in
+                calendar.dateComponents([.day], from: buckets[week * 7].start, to: buckets[week * 7 + 6].start).day == 6
+            })
+        }
     }
-    let calendar = Calendar.current
     let today = calendar.startOfDay(for: start)
     let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
     let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!

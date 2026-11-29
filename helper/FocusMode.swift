@@ -101,7 +101,7 @@ struct FocusMode: View {
     let musicEnabled: Bool
     let windowActive: Bool
     let isDemo: Bool
-    @AppStorage("spotifyPosition") private var spotifyPosition = "right"
+    @AppStorage("spotifyPosition") private var spotifyPosition = "bottom"
     @AppStorage("spotifySplit") private var spotifySplit = 50.0
 
     private var activeSession: Session? {
@@ -128,7 +128,16 @@ struct FocusMode: View {
     }
 
     @ViewBuilder private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
-        if spotifyPosition == "center" {
+        if spotifyPosition == "bottom" {
+            VStack(spacing: 16) {
+                timerSection(diameter: min(280, max(208, height * 0.34)))
+                    .frame(maxWidth: .infinity)
+                spotifyPanel(width: min(760, width - 44))
+                    .frame(maxWidth: 760)
+                    .frame(minHeight: 180)
+            }
+            .frame(height: height - 16)
+        } else if spotifyPosition == "center" {
             VStack(spacing: max(28, height * 0.06)) {
                 timerSection(diameter: min(324, max(208, height * 0.42)))
                     .frame(maxWidth: .infinity)

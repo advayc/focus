@@ -1000,8 +1000,12 @@ struct SpotifyAccountSheet: View {
             HStack {
                 if SpotifyAPI.isSignedIn {
                     Button("Sign Out") {
-                        SpotifyAPI.signOut()
-                        message = "Signed out of Spotify queue access."
+                        do {
+                            try SpotifyAPI.signOut()
+                            message = "Signed out of Spotify queue access."
+                        } catch {
+                            message = error.localizedDescription
+                        }
                     }
                     .disabled(busy)
                     .buttonHover()
@@ -1292,11 +1296,11 @@ struct SpotifyLyricsPanel: View {
         if isDemo {
             sourceName = "LRCLIB"
             payload = .synced([
-                SyncedLyricLine(id: 0, seconds: 0, text: "Still fight, and I don't know why"),
-                SyncedLyricLine(id: 1, seconds: 18, text: "If our love is tragedy, why are you my remedy?"),
-                SyncedLyricLine(id: 2, seconds: 36, text: "If our love's insanity, why are you my clarity?"),
-                SyncedLyricLine(id: 3, seconds: 54, text: "Why are you my clarity?"),
-                SyncedLyricLine(id: 4, seconds: 62, text: "Why are you my remedy?"),
+                SyncedLyricLine(id: 0, seconds: 0, text: "A quiet room, a page in the light"),
+                SyncedLyricLine(id: 1, seconds: 18, text: "One clear thought, and the noise drifts away"),
+                SyncedLyricLine(id: 2, seconds: 36, text: "The next small step is all I need"),
+                SyncedLyricLine(id: 3, seconds: 54, text: "I find my rhythm, line by line"),
+                SyncedLyricLine(id: 4, seconds: 62, text: "And let the morning take its time"),
             ])
             return
         }

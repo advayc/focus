@@ -2,11 +2,35 @@
 
 Focus is a macOS menu-bar app that blocks distracting websites and apps while you work. Set a timer, name your session, and see your progress over time. Your history stays on your Mac; Raycast integration is optional.
 
-![Focus demo](media/focus-demo.gif)
+<p align="center">
+  <img src="media/focus-demo.gif" alt="A guided walkthrough of starting a Focus block, playing Spotify, and reviewing statistics" width="900">
+</p>
 
 ## Install
 
-You need macOS 13 or later, Apple command-line developer tools, and [Rust and Cargo](https://rustup.rs/). Xcode and SelfControl are not required.
+### Homebrew
+
+On macOS 13 or later:
+
+```sh
+brew tap advayc/focus
+brew install --HEAD focus
+brew services start focus
+```
+
+To update, run `brew upgrade --HEAD focus` and `brew services restart focus`.
+
+### One-line installer
+
+For macOS 13 or later with Apple command-line developer tools:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
+```
+
+This builds the small native helper locally. Rust is installed automatically if `rustup` is available; Xcode and SelfControl are not required.
+
+### Build from source
 
 ```sh
 git clone https://github.com/advayc/focus.git
