@@ -3,36 +3,32 @@ import SwiftUI
 
 struct SpotifyMark: View {
     var body: some View {
-        GeometryReader { geometry in
-            let size = min(geometry.size.width, geometry.size.height)
-            ZStack {
-                Circle().fill(Color(red: 0.11, green: 0.73, blue: 0.33))
-                SpotifyGlyph()
-                    .stroke(Color.black.opacity(0.88), style: StrokeStyle(lineWidth: size * 0.11, lineCap: .round))
-                    .padding(size * 0.22)
+        Canvas { context, size in
+            let side = min(size.width, size.height)
+            let origin = CGPoint(x: (size.width - side) / 2, y: (size.height - side) / 2)
+            let bounds = CGRect(origin: origin, size: CGSize(width: side, height: side))
+            context.fill(Path(ellipseIn: bounds), with: .color(Color(red: 0.11, green: 0.73, blue: 0.33)))
+
+            let inset = side * 0.23
+            let area = bounds.insetBy(dx: inset, dy: inset)
+            let stroke = side * 0.085
+            let arcs: [(y: CGFloat, inset: CGFloat, lift: CGFloat)] = [
+                (0.30, 0.00, 0.20),
+                (0.52, 0.10, 0.16),
+                (0.74, 0.20, 0.12),
+            ]
+            for arc in arcs {
+                var path = Path()
+                let start = CGPoint(x: area.minX + area.width * arc.inset, y: area.minY + area.height * arc.y)
+                let end = CGPoint(x: area.maxX - area.width * arc.inset, y: start.y)
+                let control = CGPoint(x: area.midX, y: start.y - area.height * arc.lift)
+                path.move(to: start)
+                path.addQuadCurve(to: end, control: control)
+                context.stroke(path, with: .color(.black.opacity(0.9)), style: StrokeStyle(lineWidth: stroke, lineCap: .round))
             }
         }
         .aspectRatio(1, contentMode: .fit)
         .accessibilityHidden(true)
-    }
-}
-
-private struct SpotifyGlyph: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let arcs: [(y: CGFloat, start: CGFloat, end: CGFloat)] = [
-            (0.28, 0.08, 0.92),
-            (0.50, 0.16, 0.84),
-            (0.72, 0.24, 0.76),
-        ]
-        for arc in arcs {
-            let start = CGPoint(x: rect.minX + rect.width * arc.start, y: rect.minY + rect.height * arc.y)
-            let end = CGPoint(x: rect.minX + rect.width * arc.end, y: rect.minY + rect.height * arc.y)
-            let control = CGPoint(x: rect.midX, y: start.y - rect.height * 0.16)
-            path.move(to: start)
-            path.addQuadCurve(to: end, control: control)
-        }
-        return path
     }
 }
 
