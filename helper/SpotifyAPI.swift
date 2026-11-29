@@ -2,6 +2,7 @@ import AppKit
 import AuthenticationServices
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import ObjectiveC
 import Security
 
@@ -20,6 +21,7 @@ enum SpotifyAPI {
 
     struct AuthError: LocalizedError {
         let message: String
+        var invalidGrant = false
         var errorDescription: String? { message }
     }
 
@@ -94,19 +96,28 @@ enum SpotifyAPI {
     }
 
     static func queue() async throws -> SpotifyQueue {
+        try await loadQueue(allowRefresh: true)
+    }
+
+    private static func loadQueue(allowRefresh: Bool) async throws -> SpotifyQueue {
         let token = try await accessToken()
         var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/queue")!, timeoutInterval: 12)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        switch status {
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200:
             return try parseQueue(data)
         case 204, 404:
             return SpotifyQueue(currentlyPlaying: nil, upcoming: [])
         case 401:
-            saveTokens(nil)
-            throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
+            guard allowRefresh, var tokens = loadTokens() else {
+                saveTokens(nil)
+                throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
+            }
+            tokens.expiresAt = .distantPast
+            let refreshed = try await refresh(tokens)
+            saveTokens(refreshed)
+            return try await loadQueue(allowRefresh: false)
         case 403:
             throw AuthError(message: "This Spotify account can’t read the queue. Check the app’s API access.")
         case 429:
@@ -171,9 +182,13 @@ enum SpotifyAPI {
             ])
             if refreshed.refreshToken.isEmpty { refreshed.refreshToken = tokens.refreshToken }
             return refreshed
-        } catch {
+        } catch let error as AuthError where error.invalidGrant {
             saveTokens(nil)
             throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
+        } catch let error as AuthError {
+            throw error
+        } catch {
+            throw AuthError(message: "Could not refresh Spotify sign-in. Check your connection and try again.")
         }
     }
 
@@ -183,7 +198,12 @@ enum SpotifyAPI {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = formBody(fields)
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if status == 400 && body.contains("invalid_grant") {
+                throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.", invalidGrant: true)
+            }
             throw AuthError(message: "Spotify could not issue an access token. Check the Client ID and redirect URI.")
         }
         let payload = try JSONDecoder().decode(TokenResponse.self, from: data)
@@ -235,14 +255,65 @@ enum SpotifyAPI {
             .replacingOccurrences(of: "=", with: "")
     }
 
+    // Each helper install is ad-hoc signed, so a Keychain item named
+    // local.controltrack.tracker.spotify loses its Allow entry every time.
+    // The session file stays put across those installs.
+    private static var sessionURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Focus Ledger/spotify-session.json")
+    }
+
     private static func loadTokens() -> Tokens? {
-        let query: [String: Any] = [
+        if let tokens = readSessionFile() { return tokens }
+        guard let tokens = loadKeychainTokens() else { return nil }
+        if writeSessionFile(tokens) { deleteKeychainTokens() }
+        return tokens
+    }
+
+    private static func saveTokens(_ tokens: Tokens?) {
+        if let tokens {
+            guard writeSessionFile(tokens) else { return }
+        } else {
+            try? FileManager.default.removeItem(at: sessionURL)
+        }
+        deleteKeychainTokens()
+    }
+
+    private static func readSessionFile() -> Tokens? {
+        guard let data = try? Data(contentsOf: sessionURL),
+              let tokens = try? JSONDecoder().decode(Tokens.self, from: data),
+              !tokens.accessToken.isEmpty,
+              !tokens.refreshToken.isEmpty else { return nil }
+        return tokens
+    }
+
+    private static func writeSessionFile(_ tokens: Tokens) -> Bool {
+        guard let data = try? JSONEncoder().encode(tokens) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: sessionURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: sessionURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sessionURL.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func keychainQuery() -> [String: Any] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: tokenService,
             kSecAttrAccount as String: tokenAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
         ]
+    }
+
+    private static func loadKeychainTokens() -> Tokens? {
+        var query = keychainQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data,
@@ -252,22 +323,8 @@ enum SpotifyAPI {
         return tokens
     }
 
-    private static func saveTokens(_ tokens: Tokens?) {
-        let delete: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: tokenService,
-            kSecAttrAccount as String: tokenAccount,
-        ]
-        SecItemDelete(delete as CFDictionary)
-        guard let tokens, let data = try? JSONEncoder().encode(tokens) else { return }
-        let add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: tokenService,
-            kSecAttrAccount as String: tokenAccount,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        SecItemAdd(add as CFDictionary, nil)
+    private static func deleteKeychainTokens() {
+        SecItemDelete(keychainQuery() as CFDictionary)
     }
 
     private struct TokenResponse: Decodable {

@@ -58,26 +58,18 @@ struct FocusHistory: View {
             for (group, seconds) in period.totals { sums[group, default: 0] += seconds }
         }
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 15) {
-                    heading(summary: summary, first: first, last: last)
-                    if range == .month {
-                        activityGrid(periods)
-                    } else {
-                        barChart(periods, groups: groups)
-                    }
-                    if !totals.isEmpty { legend(totals, groups: groups) }
-                }
-                Divider()
+            VStack(alignment: .leading, spacing: 16) {
+                overviewCard(summary: summary, first: first, last: last, periods: periods, groups: groups, totals: totals)
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 32) {
-                        sessionList(inspected, first: first, last: last).frame(minWidth: 390, maxWidth: .infinity)
-                        groupTotals(groups: groups).frame(minWidth: 210, idealWidth: 260, maxWidth: 285)
+                    HStack(alignment: .top, spacing: 16) {
+                        panel { sessionList(inspected, first: first, last: last) }
+                            .frame(minWidth: 390, maxWidth: .infinity)
+                        panel { groupTotals(groups: groups) }
+                            .frame(minWidth: 210, idealWidth: 260, maxWidth: 285)
                     }
-                    VStack(alignment: .leading, spacing: 24) {
-                        sessionList(inspected, first: first, last: last)
-                        Divider()
-                        groupTotals(groups: groups)
+                    VStack(alignment: .leading, spacing: 16) {
+                        panel { sessionList(inspected, first: first, last: last) }
+                        panel { groupTotals(groups: groups) }
                     }
                 }
             }
@@ -92,8 +84,40 @@ struct FocusHistory: View {
         } message: { Text(calendarError ?? "") }
     }
 
+    private func overviewCard(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket, periods: [Period], groups: [String], totals: [String: Double]) -> some View {
+        panel {
+            VStack(alignment: .leading, spacing: 18) {
+                heading(summary: summary, first: first, last: last)
+                if range == .month {
+                    activityGrid(periods)
+                } else {
+                    barChart(periods, groups: groups)
+                }
+                if !totals.isEmpty { legend(totals, groups: groups) }
+            }
+        }
+    }
+
+    private func panel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .background {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.primary.opacity(0.035))
+                    }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            }
+    }
+
     private func heading(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Focus over time").font(.title.weight(.semibold))
@@ -107,14 +131,14 @@ struct FocusHistory: View {
                 .labelsHidden().frame(width: 150).accessibilityLabel("Time range")
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 22) {
+                HStack(spacing: 10) {
                     metric("Focused", durationText(summary.total))
                     metric("Daily average", durationText(summary.total / Double(summary.days)))
                     metric("Active days", "\(summary.activeDays) / \(summary.days)")
                     metric("Blocks", "\(summary.blocks)")
                     metric("Longest block", durationText(summary.longestBlock))
                 }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3), alignment: .leading, spacing: 12) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3), alignment: .leading, spacing: 10) {
                     metric("Focused", durationText(summary.total))
                     metric("Daily average", durationText(summary.total / Double(summary.days)))
                     metric("Active days", "\(summary.activeDays) / \(summary.days)")
@@ -126,11 +150,18 @@ struct FocusHistory: View {
     }
 
     private func metric(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(value).font(.title3.weight(.semibold)).monospacedDigit()
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        }
         .accessibilityElement(children: .combine)
     }
 
@@ -180,6 +211,8 @@ struct FocusHistory: View {
                 .accessibilityHidden(true)
             }
         }
+        .padding(12)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func barColumn(_ period: Period, groups: [String], scale: Double, height: CGFloat) -> some View {
@@ -228,6 +261,8 @@ struct FocusHistory: View {
             }
             ForEach(periods) { period in activityDay(period, maximum: maximum) }
         }
+        .padding(12)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func activityDay(_ period: Period, maximum: Double) -> some View {
@@ -343,7 +378,7 @@ struct FocusHistory: View {
                             }
                         }
                         .padding(.vertical, 9)
-                        Divider()
+                        Divider().opacity(0.55)
                     }
                 }
             }
@@ -364,7 +399,7 @@ struct FocusHistory: View {
             }
             ForEach(groups.filter { $0 != "Focus session" }.sorted { (totals[$0] ?? 0) > (totals[$1] ?? 0) }, id: \.self) { group in
                 GroupActions(name: group, duration: durationText(totals[group] ?? 0), color: color(for: group), rename: { editGroup(group) }, remove: { deleteGroup(group) })
-                Divider()
+                Divider().opacity(0.55)
             }
         }
     }

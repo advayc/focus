@@ -41,6 +41,8 @@ struct FocusMode: View {
     let musicEnabled: Bool
     let windowActive: Bool
     let isDemo: Bool
+    @AppStorage("spotifyPosition") private var spotifyPosition = "right"
+    @AppStorage("spotifySplit") private var spotifySplit = 50.0
 
     private var activeSession: Session? {
         guard store.running else { return nil }
@@ -51,15 +53,11 @@ struct FocusMode: View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 0) {
-                    timerSection(diameter: min(324, max(208, geometry.size.height * 0.46)))
-                        .padding(.top, 8)
-                    Spacer(minLength: max(56, geometry.size.height * 0.08))
                     if musicEnabled {
-                        SpotifyPanel(active: windowActive, isDemo: isDemo)
-                            .frame(maxWidth: 660)
-                            .padding(.bottom, 28)
+                        splitLayout(width: geometry.size.width, height: geometry.size.height)
                     } else {
-                        Spacer(minLength: 0)
+                        timerSection(diameter: min(324, max(208, geometry.size.height * 0.46)))
+                            .padding(.top, 8)
                     }
                 }
                 .padding(.horizontal, 22)
@@ -67,6 +65,55 @@ struct FocusMode: View {
                 .frame(minHeight: geometry.size.height)
             }
         }
+    }
+
+    private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
+        let timerWidth = max(300, (width - 8) * spotifySplit / 100)
+        let spotifyWidth = max(300, width - 8 - timerWidth)
+        return HStack(spacing: 0) {
+            if spotifyPosition == "left" {
+                spotifyPanel(width: spotifyWidth)
+                splitDivider(width: width)
+                timerSection(diameter: min(300, max(208, height * 0.42)))
+                    .frame(width: timerWidth)
+                    .frame(maxWidth: .infinity)
+            } else {
+                timerSection(diameter: min(300, max(208, height * 0.42)))
+                    .frame(width: timerWidth)
+                    .frame(maxWidth: .infinity)
+                splitDivider(width: width)
+                spotifyPanel(width: spotifyWidth)
+            }
+        }
+        .frame(height: height - 16)
+    }
+
+    private func spotifyPanel(width: CGFloat) -> some View {
+        SpotifyPanel(active: windowActive, isDemo: isDemo)
+            .frame(width: max(300, width * (1 - spotifySplit / 100)))
+            .frame(maxHeight: heightLimit)
+    }
+
+    private var heightLimit: CGFloat { 560 }
+
+    private func splitDivider(width: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.06))
+            .frame(width: 8)
+            .overlay(alignment: .center) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.primary.opacity(0.24))
+                    .frame(width: 3, height: 42)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        let timerWidth = max(300, width * (spotifySplit / 100)) + value.translation.width
+                        spotifySplit = min(70, max(30, Double(timerWidth / width * 100))).rounded()
+                    }
+            )
+            .help("Drag to resize the timer and Spotify areas")
     }
 
     private func timerSection(diameter: CGFloat) -> some View {

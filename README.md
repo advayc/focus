@@ -10,9 +10,9 @@ Start a block from the tracker or SelfControl, then name its subject when prompt
 
 Choose **Focus Mode** to expand the timer into a nearly full-screen window with a countdown ring and Spotify below it. Choose **Compact** to return to the small timer. Settings controls whether Spotify appears in Focus Mode.
 
-Click **Connect Spotify** and allow macOS Automation access when prompted. **Open Spotify** works before granting access. Use play/pause, stop and rewind, previous and next track, or drag the timeline to scrub. Pick songs in Spotify itself; the tracker shows and controls what’s already playing. **Lyrics** looks up the current track on LRCLIB and displays available lyrics in the tracker. Lyrics lookups send the track name, artist, album, and duration only when requested.
+Click **Connect Spotify** and allow macOS Automation access when prompted. **Open Spotify** works before granting access. Use play/pause, stop and rewind, previous and next track, or drag the timeline to scrub. Pick songs in Spotify itself; the tracker shows and controls what’s already playing. **Lyrics** looks up the current track on LRCLIB, then Musixmatch and PetitLyrics if those are still missing, and displays them in the tracker. Lyrics lookups send the track name, artist, album, and duration only when requested.
 
-**Queue** needs a one-time Spotify Web API sign-in. Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add redirect URI `local-controltrack-tracker://spotify-callback`, paste the Client ID into Focus Mode, then sign in. Tokens stay in the Keychain; playback controls still use the desktop app. The tracker stops checking the player when the window is hidden or you leave Focus Mode.
+**Queue** needs a one-time Spotify Web API sign-in. Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add redirect URI `local-controltrack-tracker://spotify-callback`, paste the Client ID into Focus Mode, then sign in. The queue sign-in stays in Focus Ledger on this Mac; playback controls still use the desktop app. The tracker stops checking the player when the window is hidden or you leave Focus Mode.
 
 ### Statistics and Calendar
 

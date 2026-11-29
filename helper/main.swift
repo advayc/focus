@@ -645,6 +645,31 @@ final class DashboardWindowState: ObservableObject {
     }
 }
 
+private struct HoverNavButton: View {
+    let title: String
+    let icon: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.callout.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(selected ? Color.primary.opacity(0.09) : Color.primary.opacity(hovered ? 0.07 : 0))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.12), value: hovered)
+        .onHover { hovered = $0 }
+    }
+}
+
 struct Dashboard: View {
     @ObservedObject var store: Store
     @ObservedObject var windowState: DashboardWindowState
@@ -652,6 +677,8 @@ struct Dashboard: View {
     let previewTimer: Bool
     @AppStorage("expandedFocusMode") private var expanded = false
     @AppStorage("showSpotify") private var showSpotify = true
+    @AppStorage("spotifyPosition") private var spotifyPosition = "right"
+    @AppStorage("spotifySplit") private var spotifySplit = 50.0
     @State private var page: Page
     @State private var range: StatisticsRange
     @State private var selectedPeriod: Date?
@@ -770,6 +797,31 @@ struct Dashboard: View {
                 Toggle("Expanded Focus Mode", isOn: $expanded)
                     .onChange(of: expanded) { _ in page = .timer }
                 Toggle("Show Spotify panel", isOn: $showSpotify)
+                if showSpotify {
+                    Picker("Spotify position", selection: $spotifyPosition) {
+                        Text("Left").tag("left")
+                        Text("Right").tag("right")
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        Text("Timer").font(.caption)
+                        Spacer()
+                        Text("\(Int(spotifySplit)) / \(Int(100 - spotifySplit))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("Spotify").font(.caption)
+                    }
+                    Slider(value: $spotifySplit, in: 30...70, step: 5)
+                        .accessibilityLabel("Timer and Spotify split")
+                        .accessibilityValue("\(Int(spotifySplit)) percent timer")
+                        HStack(spacing: 6) {
+                        splitPreset("1:1", 50)
+                        splitPreset("60/40", 60)
+                        splitPreset("70/30", 70)
+                    }
+                }
             }
 
             settingsSection("SelfControl") {
@@ -839,16 +891,17 @@ struct Dashboard: View {
         }
     }
 
+    private func splitPreset(_ title: String, _ value: Double) -> some View {
+        Button(title) { spotifySplit = value }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .help("Set layout to \(title)")
+    }
+
     private func navButton(_ title: String, icon: String, destination: Page) -> some View {
-        Button { page = destination } label: {
-            Label(title, systemImage: icon)
-                .font(.callout.weight(page == destination ? .semibold : .regular))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(page == destination ? Color.primary.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
+        HoverNavButton(title: title, icon: icon, selected: page == destination) {
+            page = destination
         }
-        .buttonStyle(.plain)
         .accessibilityAddTraits(page == destination ? .isSelected : [])
     }
 
@@ -1094,6 +1147,16 @@ if CommandLine.arguments.contains("--self-test") {
     let sample = SpotifyDesktop.parseSnapshot(#"{"playing", "Track, with \"quotes\"", "Artist", "Album", "spotify:track:1xt1TX045OgURfw0MAcVNF", "", 241000, 10.5}"#)
     precondition(sample?.track?.title == #"Track, with "quotes""# && sample?.track?.duration == 241 && sample?.playing == true)
     precondition(SpotifyDesktop.parseSnapshot(#"{"stopped", "", "", "", "", "", 0, 0}"#)?.state == "stopped")
+    let paused = SpotifyDesktop.notice(from: ["Player State": "Paused", "Name": "No Pole", "Artist": "Don Toliver", "Album": "Life of a Don", "Track ID": "spotify:track:abc", "Duration": 184000])
+    precondition(paused?.state == "paused" && paused?.position == nil && paused?.track?.duration == 184)
+    let playing = SpotifyPlayback(state: "playing", track: paused?.track?.withArtwork(URL(string: "https://example.com/a.jpg")), position: 12, captured: Date(timeIntervalSince1970: 0))
+    let held = SpotifyDesktop.merge(current: playing, notice: paused!, now: Date(timeIntervalSince1970: 5))
+    precondition(held.state == "paused" && held.position == 17 && held.track?.artwork?.host == "example.com")
+    let skipped = SpotifyDesktop.notice(from: ["Player State": "Playing", "Name": "Next", "Artist": "A", "Album": "", "Track ID": "spotify:track:next", "Duration": 90, "Playback Position": 1.5])
+    let moved = SpotifyDesktop.merge(current: held, notice: skipped!, now: Date(timeIntervalSince1970: 6))
+    precondition(moved.track?.title == "Next" && moved.position == 1.5 && moved.track?.duration == 90 && moved.track?.artwork == nil)
+    precondition(SpotifyDesktop.notice(from: [:]) == nil)
+    precondition(SpotifyDesktop.notice(from: ["Player State": "Stopped"])?.track == nil)
     let verifier = "sample-code-verifier-value-0123456789abcdef"
     precondition(SpotifyAPI.codeChallenge(for: verifier) == "0lncBWiFW8HaG5_bW4kIreuqqvDvFxqWmiOQvrgzkkc")
     precondition(SpotifyAPI.authorizationURL(clientID: "client", verifier: verifier, state: "state")?.absoluteString.contains("code_challenge_method=S256") == true)
@@ -1262,6 +1325,32 @@ if CommandLine.arguments.contains("--self-test") {
     let corruptStore = Store(path: nil, archiveURL: corruptPath, startTimer: false)
     corruptStore.apply(BlockState(running: true, end: end), now: start)
     precondition((try! Data(contentsOf: corruptPath)) == Data("not a valid archive".utf8))
+    let lyric = LyricsCatalog.parseLRC("[01:02.50] Hello\nnot a stamp\n[00:03] Next")
+    precondition(lyric.count == 2 && abs(lyric[0].seconds - 62.5) < 0.001 && lyric[0].text == "Hello" && lyric[1].text == "Next")
+    let musix = LyricsCatalog.parseMusixmatchSubtitle(#"[{"text":"One","time":{"total":1.25}},{"text":"Two","time":{"total":4}}]"#)
+    precondition(musix.count == 2 && abs(musix[0].seconds - 1.25) < 0.001 && musix[1].text == "Two")
+    var timing = Data(count: 0xCE)
+    timing[0x19] = 1
+    timing[0x1A] = 0x34
+    timing[0x1B] = 0x12
+    timing[0x38] = 1
+    var key = 0x1234
+    key = ((key & 0x3) | ((key & 0xC) << 2) | ((key & 0x30) >> 2) | ((key & 0xC0) << 2) | ((key & 0x300) >> 2) | ((key & 0xC00) << 2) | ((key & 0x3000) >> 2) | (key & 0xC000)) & 0xFFFF
+    let centiseconds = 250 ^ key
+    timing[0xCC] = UInt8(centiseconds & 0xFF)
+    timing[0xCD] = UInt8((centiseconds >> 8) & 0xFF)
+    let decoded = LyricsCatalog.decodePetitLineSync(timing: timing, text: "Hello")
+    precondition(decoded.count == 1 && decoded[0].text == "Hello" && abs(decoded[0].seconds - 2.5) < 0.001)
+    let wordSync = LyricsCatalog.parsePetitWordSync("<line><linestring>A &amp; B</linestring><word><starttime>1500</starttime></word></line>")
+    precondition(wordSync.count == 1 && wordSync[0].text == "A & B" && abs(wordSync[0].seconds - 1.5) < 0.001)
+    let swatch = NSImage(size: NSSize(width: 12, height: 12))
+    swatch.lockFocus()
+    NSColor(calibratedRed: 0.86, green: 0.18, blue: 0.12, alpha: 1).setFill()
+    NSRect(x: 0, y: 0, width: 12, height: 12).fill()
+    swatch.unlockFocus()
+    let wash = AlbumTint.palette(from: swatch)
+    precondition(wash?.tinted == true && (wash?.topR ?? 0) > (wash?.topB ?? 1) && (wash?.topG ?? 1) < (wash?.topR ?? 0))
+
     try? FileManager.default.removeItem(at: path.deletingLastPathComponent()); print("Self-test passed")
 } else {
     let app = NSApplication.shared; let delegate = Delegate(); app.delegate = delegate; app.run()

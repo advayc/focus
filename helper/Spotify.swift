@@ -1,36 +1,6 @@
 import AppKit
+import ApplicationServices
 import SwiftUI
-
-struct SpotifyMark: View {
-    var body: some View {
-        Canvas { context, size in
-            let side = min(size.width, size.height)
-            let origin = CGPoint(x: (size.width - side) / 2, y: (size.height - side) / 2)
-            let bounds = CGRect(origin: origin, size: CGSize(width: side, height: side))
-            context.fill(Path(ellipseIn: bounds), with: .color(Color(red: 0.11, green: 0.73, blue: 0.33)))
-
-            let inset = side * 0.23
-            let area = bounds.insetBy(dx: inset, dy: inset)
-            let stroke = side * 0.085
-            let arcs: [(y: CGFloat, inset: CGFloat, lift: CGFloat)] = [
-                (0.30, 0.00, 0.20),
-                (0.52, 0.10, 0.16),
-                (0.74, 0.20, 0.12),
-            ]
-            for arc in arcs {
-                var path = Path()
-                let start = CGPoint(x: area.minX + area.width * arc.inset, y: area.minY + area.height * arc.y)
-                let end = CGPoint(x: area.maxX - area.width * arc.inset, y: start.y)
-                let control = CGPoint(x: area.midX, y: start.y - area.height * arc.lift)
-                path.move(to: start)
-                path.addQuadCurve(to: end, control: control)
-                context.stroke(path, with: .color(.black.opacity(0.9)), style: StrokeStyle(lineWidth: stroke, lineCap: .round))
-            }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .accessibilityHidden(true)
-    }
-}
 
 struct SpotifyTrack: Equatable {
     let title: String
@@ -39,6 +9,10 @@ struct SpotifyTrack: Equatable {
     let uri: String
     let artwork: URL?
     let duration: Double
+
+    func withArtwork(_ artwork: URL?) -> SpotifyTrack {
+        SpotifyTrack(title: title, artist: artist, album: album, uri: uri, artwork: artwork, duration: duration)
+    }
 }
 
 struct SpotifyPlayback: Equatable {
@@ -60,73 +34,82 @@ enum SpotifyDesktop {
     static var running: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty }
 
     enum Command {
-        case toggle, stop, next, previous, seek(Int)
-
-        var script: String {
-            switch self {
-            case .toggle: return "playpause"
-            case .stop: return "pause\nset player position to 0"
-            case .next: return "next track"
-            case .previous: return "previous track"
-            case .seek(let seconds): return "set player position to \(seconds)"
-            }
-        }
+        case toggle, stop, next, previous, seek(Double)
     }
 
-    static var snapshotScript: String {
-        """
-        set playerStatus to player state as string
-        if playerStatus is "stopped" then return {playerStatus, "", "", "", "", "", 0, 0}
-        set playingTrack to current track
-        if playingTrack is missing value then return {playerStatus, "", "", "", "", "", 0, 0}
-        set cover to artwork url of playingTrack
-        if cover is missing value then set cover to ""
-        return {playerStatus, name of playingTrack, artist of playingTrack, album of playingTrack, spotify url of playingTrack, cover, duration of playingTrack, player position}
-        """
+    struct Notice: Equatable {
+        var state: String
+        var track: SpotifyTrack?
+        var position: Double?
     }
 
     struct ScriptError: LocalizedError {
-        let details: String
+        let code: Int
 
         var errorDescription: String? {
-            if details.contains("-1743") {
+            switch code {
+            case -1743:
                 return "Allow Spotify access under System Settings → Privacy & Security → Automation, then retry."
+            case -600, -609:
+                return "Open Spotify, then retry."
+            case -1712:
+                return "Spotify didn’t respond. If macOS is asking for access, choose Allow, then retry."
+            default:
+                return "Spotify didn’t respond. Check the desktop app and retry."
             }
-            if details.contains("-600") { return "Open Spotify, then retry." }
-            if details.contains("-1712") { return "Spotify didn’t respond. If macOS is asking for access, choose Allow, then retry." }
-            return "Spotify didn’t respond. Check the desktop app and retry."
         }
     }
 
-    static func run(_ script: String, timeout: Int = 10) async throws -> String {
-        try await Task.detached(priority: .utility) {
-            let process = Process()
-            let pipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-s", "s", "-e", """
-                with timeout of \(timeout) seconds
-                tell application id "\(identifier)"
-                if it is not running then error "Spotify isn’t running." number -600
-                \(script)
-                end tell
-                end timeout
-                """]
-            process.standardOutput = pipe
-            process.standardError = pipe
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            let output = String(decoding: data, as: UTF8.self)
-            guard process.terminationStatus == 0 else { throw ScriptError(details: output) }
-            return output.trimmingCharacters(in: .newlines)
-        }.value
+    /// Spotify posts this as soon as the track or transport changes. It is the fast path for the title.
+    static func notice(from userInfo: [AnyHashable: Any]?) -> Notice? {
+        guard let state = (userInfo?["Player State"] as? String)?.lowercased(),
+              state == "playing" || state == "paused" || state == "stopped" else { return nil }
+        guard state != "stopped" else { return Notice(state: state, track: nil, position: 0) }
+        let title = userInfo?["Name"] as? String ?? ""
+        guard !title.isEmpty else { return Notice(state: state, track: nil, position: seconds(userInfo?["Playback Position"]) ?? seconds(userInfo?["Position"])) }
+        let track = SpotifyTrack(
+            title: title,
+            artist: userInfo?["Artist"] as? String ?? "",
+            album: userInfo?["Album"] as? String ?? "",
+            uri: userInfo?["Track ID"] as? String ?? "",
+            artwork: nil,
+            duration: trackLength(userInfo?["Duration"])
+        )
+        return Notice(state: state, track: track, position: seconds(userInfo?["Playback Position"]) ?? seconds(userInfo?["Position"]))
     }
 
-    static func readPlayback(timeout: Int = 10) async throws -> SpotifyPlayback {
-        // AppleScript lists printed in source form preserve commas and line breaks inside quoted values.
-        let output = try await run(snapshotScript, timeout: timeout)
-        guard let playback = parseSnapshot(output) else { throw ScriptError(details: "") }
-        return playback
+    static func merge(current: SpotifyPlayback?, notice: Notice, now: Date = .now) -> SpotifyPlayback {
+        let sameTrack = same(current?.track, notice.track)
+        let position = notice.position ?? (sameTrack ? current?.position(at: now) ?? 0 : 0)
+        var track = notice.track
+        if track?.artwork == nil, sameTrack, let artwork = current?.track?.artwork {
+            track = track?.withArtwork(artwork)
+        }
+        return SpotifyPlayback(state: notice.state, track: track, position: position, captured: now)
+    }
+
+    private static func same(_ current: SpotifyTrack?, _ next: SpotifyTrack?) -> Bool {
+        guard let current, let next else { return false }
+        if !current.uri.isEmpty && !next.uri.isEmpty { return current.uri == next.uri }
+        return current.title == next.title && current.artist == next.artist
+    }
+
+    /// Track length arrives in milliseconds from the current desktop client. A short value is already seconds.
+    static func trackLength(_ value: Any?) -> Double {
+        guard let raw = seconds(value), raw > 0 else { return 0 }
+        return raw >= 1000 ? raw / 1000 : raw
+    }
+
+    private static func seconds(_ value: Any?) -> Double? {
+        let raw: Double?
+        switch value {
+        case let number as NSNumber: raw = number.doubleValue
+        case let number as Double: raw = number
+        case let number as Int: raw = Double(number)
+        default: raw = nil
+        }
+        guard let raw, raw.isFinite, raw >= 0 else { return nil }
+        return raw
     }
 
     static func parseSnapshot(_ output: String) -> SpotifyPlayback? {
@@ -181,88 +164,509 @@ enum SpotifyDesktop {
     }
 }
 
+/// Talks to the Spotify desktop app with Apple Events on one queue.
+/// A fresh osascript process was most of the old delay; a warm event is a few milliseconds.
+final class SpotifyBridge: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "local.focusledger.spotify")
+    private var specs: (state: NSAppleEventDescriptor, position: NSAppleEventDescriptor, name: NSAppleEventDescriptor, artist: NSAppleEventDescriptor, album: NSAppleEventDescriptor, duration: NSAppleEventDescriptor, uri: NSAppleEventDescriptor, art: NSAppleEventDescriptor)?
+
+    func read(timeout: TimeInterval = 1.2) async throws -> SpotifyPlayback {
+        try await enqueue { try self.readSync(timeout: timeout) }
+    }
+
+    func send(_ command: SpotifyDesktop.Command, timeout: TimeInterval = 1.2) async throws {
+        try await enqueue { try self.perform(command, timeout: timeout) }
+    }
+
+    private func enqueue<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do { continuation.resume(returning: try work()) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    private func prepare() throws {
+        if specs != nil { return }
+        let track = try specifier("pTrk")
+        specs = (
+            try specifier("pPlS"),
+            try specifier("pPos"),
+            try specifier("pnam", container: track),
+            try specifier("pArt", container: track),
+            try specifier("pAlb", container: track),
+            try specifier("pDur", container: track),
+            try specifier("spur", container: track),
+            try specifier("aUrl", container: track)
+        )
+    }
+
+    private func readSync(timeout: TimeInterval) throws -> SpotifyPlayback {
+        try prepare()
+        guard let specs else { throw SpotifyDesktop.ScriptError(code: -1712) }
+        let state = playerState(try get(specs.state, timeout: timeout))
+        if state == "stopped" { return SpotifyPlayback(state: state, track: nil, position: 0, captured: .now) }
+        let position = max(0, scalar(try get(specs.position, timeout: timeout)))
+        let title = (try? string(specs.name, timeout: timeout)) ?? ""
+        guard !title.isEmpty else { return SpotifyPlayback(state: state, track: nil, position: position, captured: .now) }
+        let duration = (try? get(specs.duration, timeout: timeout)).map { SpotifyDesktop.trackLength(scalar($0)) } ?? 0
+        let artwork = URL(string: (try? string(specs.art, timeout: timeout)) ?? "").flatMap { $0.scheme == "https" ? $0 : nil }
+        let track = SpotifyTrack(
+            title: title,
+            artist: (try? string(specs.artist, timeout: timeout)) ?? "",
+            album: (try? string(specs.album, timeout: timeout)) ?? "",
+            uri: (try? string(specs.uri, timeout: timeout)) ?? "",
+            artwork: artwork,
+            duration: duration
+        )
+        return SpotifyPlayback(state: state, track: track, position: position, captured: .now)
+    }
+
+    private func perform(_ command: SpotifyDesktop.Command, timeout: TimeInterval) throws {
+        try prepare()
+        switch command {
+        case .toggle: try emit("PlPs", timeout: timeout)
+        case .next: try emit("Next", timeout: timeout)
+        case .previous: try emit("Prev", timeout: timeout)
+        case .stop:
+            try emit("Paus", timeout: timeout)
+            try setPosition(0, timeout: timeout)
+        case .seek(let seconds): try setPosition(max(0, seconds), timeout: timeout)
+        }
+    }
+
+    private func emit(_ identifier: String, timeout: TimeInterval) throws {
+        _ = try send(try event(four("spfy"), four(identifier)), timeout: timeout)
+    }
+
+    private func setPosition(_ seconds: Double, timeout: TimeInterval) throws {
+        guard let specs else { throw SpotifyDesktop.ScriptError(code: -1712) }
+        let event = try event(AEEventClass(kAECoreSuite), AEEventID(kAESetData))
+        event.setParam(specs.position, forKeyword: keyDirectObject)
+        event.setParam(NSAppleEventDescriptor(double: seconds), forKeyword: keyAEData)
+        _ = try send(event, timeout: timeout)
+    }
+
+    private func get(_ object: NSAppleEventDescriptor, timeout: TimeInterval) throws -> NSAppleEventDescriptor {
+        let event = try event(AEEventClass(kAECoreSuite), AEEventID(kAEGetData))
+        event.setParam(object, forKeyword: keyDirectObject)
+        let reply = try send(event, timeout: timeout)
+        guard let direct = reply.paramDescriptor(forKeyword: keyDirectObject) else { throw SpotifyDesktop.ScriptError(code: -1712) }
+        return direct
+    }
+
+    private func string(_ object: NSAppleEventDescriptor, timeout: TimeInterval) throws -> String {
+        try get(object, timeout: timeout).stringValue ?? ""
+    }
+
+    private func send(_ event: NSAppleEventDescriptor, timeout: TimeInterval) throws -> NSAppleEventDescriptor {
+        do {
+            let options: NSAppleEventDescriptor.SendOptions = [.waitForReply, .neverInteract]
+            let reply = try event.sendEvent(options: options, timeout: timeout)
+            if let code = reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value, code != 0 {
+                throw SpotifyDesktop.ScriptError(code: Int(code))
+            }
+            return reply
+        } catch let error as SpotifyDesktop.ScriptError {
+            throw error
+        } catch {
+            throw SpotifyDesktop.ScriptError(code: (error as NSError).code)
+        }
+    }
+
+    /// Targeting the running process avoids launching Spotify as a side effect of an event.
+    private func event(_ klass: AEEventClass, _ identifier: AEEventID) throws -> NSAppleEventDescriptor {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: SpotifyDesktop.identifier).first,
+              app.processIdentifier > 0 else { throw SpotifyDesktop.ScriptError(code: -600) }
+        return NSAppleEventDescriptor(
+            eventClass: klass,
+            eventID: identifier,
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: app.processIdentifier),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+    }
+
+    private func specifier(_ code: String, container: NSAppleEventDescriptor? = nil) throws -> NSAppleEventDescriptor {
+        var key = AEDesc()
+        var raw = four(code)
+        guard AECreateDesc(typeType, &raw, MemoryLayout<OSType>.size, &key) == noErr else { throw SpotifyDesktop.ScriptError(code: -1712) }
+        var containerDesc = AEDesc()
+        if let container, let source = container.aeDesc {
+            guard AEDuplicateDesc(source, &containerDesc) == noErr else { throw SpotifyDesktop.ScriptError(code: -1712) }
+        } else if AECreateDesc(typeNull, nil, 0, &containerDesc) != noErr {
+            throw SpotifyDesktop.ScriptError(code: -1712)
+        }
+        var result = AEDesc()
+        let err = CreateObjSpecifier(typeProperty, &containerDesc, DescType(formPropertyID), &key, true, &result)
+        guard err == noErr else { throw SpotifyDesktop.ScriptError(code: Int(err)) }
+        return NSAppleEventDescriptor(aeDescNoCopy: &result)
+    }
+
+    private func playerState(_ descriptor: NSAppleEventDescriptor) -> String {
+        switch descriptor.enumCodeValue {
+        case four("kPSP"): return "playing"
+        case four("kPSp"): return "paused"
+        case four("kPSS"): return "stopped"
+        default: break
+        }
+        switch descriptor.stringValue {
+        case "kPSP", "playing", "Playing": return "playing"
+        case "kPSp", "paused", "Paused": return "paused"
+        default: return "stopped"
+        }
+    }
+
+    private func scalar(_ descriptor: NSAppleEventDescriptor) -> Double {
+        if let text = descriptor.stringValue, let value = Double(text), value.isFinite { return value }
+        if descriptor.doubleValue.isFinite, descriptor.doubleValue != 0 { return descriptor.doubleValue }
+        return Double(descriptor.int32Value)
+    }
+
+    private func four(_ text: String) -> OSType {
+        text.utf8.prefix(4).reduce(OSType(0)) { ($0 << 8) | OSType($1) }
+    }
+}
+
 @MainActor final class SpotifyController: ObservableObject {
     @Published private(set) var playback: SpotifyPlayback?
-    @Published private(set) var busy = false
     @Published private(set) var connecting = false
     @Published var message: String?
-    private var refreshing = false
-    private var refreshQueued = false
+    private let bridge = SpotifyBridge()
     private var enabled = false
-    private var pausedAfterError = false
+    private var epoch = 0
+    private var commandsInFlight = 0
+    private var noticeAt = Date.distantPast
+    private var artwork: [String: URL] = [:]
+    private var refreshTask: Task<Void, Never>?
 
     func setActive(_ active: Bool) {
         enabled = active
-        if !active { refreshQueued = false }
+        if !active { refreshTask?.cancel() }
     }
 
-    func refresh(force: Bool = false) async {
-        guard force || (enabled && !pausedAfterError) else { return }
-        if busy || refreshing {
-            refreshQueued = true
-            return
+    func refresh() async {
+        guard enabled else { return }
+        await pull(token: epoch)
+    }
+
+    func requestRefresh() {
+        guard enabled else { return }
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard !Task.isCancelled else { return }
+            await self?.refresh()
         }
-        repeat {
-            refreshQueued = false
-            guard SpotifyDesktop.running else {
-                playback = nil
-                return
-            }
-            refreshing = true
-            do {
-                playback = try await SpotifyDesktop.readPlayback(timeout: connecting ? 30 : 10)
-                pausedAfterError = false
-                message = nil
-            } catch {
-                playback = nil
-                message = error.localizedDescription
-                pausedAfterError = true
-            }
-            refreshing = false
-        } while enabled && refreshQueued && !pausedAfterError && !busy
     }
 
     func connect() async -> Bool {
-        guard !busy, !connecting else { return false }
+        guard !connecting else { return false }
         connecting = true
         defer { connecting = false }
-        busy = true
         if !SpotifyDesktop.running { message = await SpotifyDesktop.open(activate: false) }
-        busy = false
         guard SpotifyDesktop.running else {
             if message == nil { message = "Open Spotify, then retry." }
             return false
         }
-        await refresh(force: true)
-        return playback != nil
+        for attempt in 0..<12 {
+            do {
+                adopt(try await bridge.read(timeout: 2))
+                return true
+            } catch {
+                guard SpotifyDesktop.running, attempt < 11 else {
+                    message = error.localizedDescription
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        return false
     }
 
-    func perform(_ command: SpotifyDesktop.Command) async {
-        guard !busy else { return }
-        busy = true
-        do {
-            _ = try await SpotifyDesktop.run(command.script)
-            try? await Task.sleep(for: .milliseconds(350))
-            busy = false
-            await refresh(force: true)
-        } catch {
-            message = error.localizedDescription
-            pausedAfterError = true
-            busy = false
+    func perform(_ command: SpotifyDesktop.Command) {
+        epoch += 1
+        let token = epoch
+        let beforeURI = playback?.track?.uri ?? ""
+        let beforePosition = playback?.position(at: .now) ?? 0
+        applyOptimistic(command)
+        let expected = playback
+        commandsInFlight += 1
+        Task {
+            defer { commandsInFlight -= 1 }
+            let started = Date()
+            do {
+                try await bridge.send(command)
+            } catch {
+                guard token == epoch else { return }
+                message = error.localizedDescription
+                if let snap = try? await bridge.read(), token == epoch, !shouldKeepNotice(started: started, snap: snap) {
+                    adopt(snap)
+                }
+                return
+            }
+            // The event returns before Spotify publishes the new track. The button already moved.
+            await confirm(command, token: token, started: started, expected: expected, beforeURI: beforeURI, beforePosition: beforePosition)
         }
+    }
+
+    private func confirm(_ command: SpotifyDesktop.Command, token: Int, started: Date, expected: SpotifyPlayback?, beforeURI: String, beforePosition: Double) async {
+        try? await Task.sleep(for: .milliseconds(340))
+        guard token == epoch, let snap = try? await bridge.read(), token == epoch else { return }
+        if shouldKeepNotice(started: started, snap: snap) {
+            absorbArtwork(snap)
+            guard playback?.track?.artwork == nil else { return }
+            try? await Task.sleep(for: .milliseconds(180))
+            guard token == epoch, let later = try? await bridge.read(), token == epoch else { return }
+            if shouldKeepNotice(started: started, snap: later) { absorbArtwork(later) } else { adopt(later) }
+            return
+        }
+        if confirms(command, expected: expected, beforeURI: beforeURI, beforePosition: beforePosition, snap: snap) {
+            adopt(snap)
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(220))
+        guard token == epoch, let again = try? await bridge.read(), token == epoch else { return }
+        if shouldKeepNotice(started: started, snap: again) { absorbArtwork(again) } else { adopt(again) }
+    }
+
+    private func confirms(_ command: SpotifyDesktop.Command, expected: SpotifyPlayback?, beforeURI: String, beforePosition: Double, snap: SpotifyPlayback) -> Bool {
+        switch command {
+        case .toggle:
+            return snap.playing == (expected?.playing == true)
+        case .stop:
+            return !snap.playing && snap.position < 1.5
+        case .seek(let seconds):
+            let limit = snap.track?.duration ?? 0
+            let target = limit > 0 ? min(limit, max(0, seconds)) : max(0, seconds)
+            return abs(snap.position - target) < 1.5
+        case .next, .previous:
+            let uri = snap.track?.uri ?? ""
+            if !beforeURI.isEmpty && !uri.isEmpty && uri != beforeURI { return true }
+            return beforePosition > 3 && snap.position + 1 < beforePosition
+        }
+    }
+
+    func apply(_ notice: SpotifyDesktop.Notice) {
+        noticeAt = Date()
+        var notice = notice
+        if notice.track?.artwork == nil, let uri = notice.track?.uri, let cached = artwork[uri] {
+            notice.track = notice.track?.withArtwork(cached)
+        }
+        playback = SpotifyDesktop.merge(current: playback, notice: notice)
+        rememberArtwork(playback)
+        message = nil
+        if commandsInFlight == 0 && (playback?.track?.artwork == nil || notice.position == nil) {
+            requestRefresh()
+        }
+    }
+
+    private func pull(token: Int) async {
+        if commandsInFlight > 0 { return }
+        let started = Date()
+        do {
+            let snap = try await bridge.read()
+            guard token == epoch, enabled else { return }
+            if shouldKeepNotice(started: started, snap: snap) { return }
+            adopt(snap)
+        } catch {
+            guard token == epoch else { return }
+            if !SpotifyDesktop.running { playback = nil }
+            if playback == nil { message = error.localizedDescription }
+        }
+    }
+
+    private func shouldKeepNotice(started: Date, snap: SpotifyPlayback) -> Bool {
+        guard noticeAt > started, let current = playback else { return false }
+        if let left = current.track?.uri, let right = snap.track?.uri, !left.isEmpty, !right.isEmpty, left != right { return true }
+        return current.state != snap.state
+    }
+
+    private func absorbArtwork(_ snap: SpotifyPlayback) {
+        guard let current = playback, current.track?.artwork == nil, let art = snap.track?.artwork, sameTrack(current.track, snap.track) else { return }
+        playback = SpotifyPlayback(state: current.state, track: current.track?.withArtwork(art), position: current.position, captured: current.captured)
+        rememberArtwork(playback)
+    }
+
+    private func applyOptimistic(_ command: SpotifyDesktop.Command) {
+        let now = Date()
+        guard let current = playback else { return }
+        switch command {
+        case .toggle:
+            let state = current.playing ? "paused" : "playing"
+            playback = SpotifyPlayback(state: state, track: current.track, position: current.position(at: now), captured: now)
+        case .stop:
+            playback = SpotifyPlayback(state: "paused", track: current.track, position: 0, captured: now)
+        case .seek(let seconds):
+            let limit = current.track?.duration ?? 0
+            let position = limit > 0 ? min(limit, max(0, seconds)) : max(0, seconds)
+            playback = SpotifyPlayback(state: current.state, track: current.track, position: position, captured: now)
+        case .next, .previous:
+            break
+        }
+    }
+
+    private func adopt(_ snap: SpotifyPlayback) {
+        var snap = decorate(snap)
+        if let current = playback, current.playing, snap.playing, sameTrack(current.track, snap.track) {
+            let local = current.position(at: .now)
+            if abs(local - snap.position) < 0.75 {
+                snap = SpotifyPlayback(state: snap.state, track: snap.track, position: local, captured: .now)
+            }
+        }
+        playback = snap
+        rememberArtwork(snap)
+        message = nil
+    }
+
+    private func decorate(_ snap: SpotifyPlayback) -> SpotifyPlayback {
+        guard let track = snap.track, track.artwork == nil, !track.uri.isEmpty, let cached = artwork[track.uri] else { return snap }
+        return SpotifyPlayback(state: snap.state, track: track.withArtwork(cached), position: snap.position, captured: snap.captured)
+    }
+
+    private func rememberArtwork(_ snap: SpotifyPlayback?) {
+        if let uri = snap?.track?.uri, let art = snap?.track?.artwork, !uri.isEmpty { artwork[uri] = art }
+    }
+
+    private func sameTrack(_ current: SpotifyTrack?, _ next: SpotifyTrack?) -> Bool {
+        guard let current, let next else { return false }
+        if !current.uri.isEmpty && !next.uri.isEmpty { return current.uri == next.uri }
+        return current.title == next.title && current.artist == next.artist
+    }
+}
+
+private struct SpotifyHoverModifier: ViewModifier {
+    @State private var hovered = false
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hovered ? 0.10 : 0)))
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.12), value: hovered)
+            .onHover { hovered = $0 }
+    }
+}
+
+private extension View {
+    func spotifyHover() -> some View {
+        modifier(SpotifyHoverModifier())
+    }
+}
+
+struct AlbumPalette: Equatable {
+    var tinted: Bool
+    var topR: Double
+    var topG: Double
+    var topB: Double
+    var bottomR: Double
+    var bottomG: Double
+    var bottomB: Double
+    var accentR: Double
+    var accentG: Double
+    var accentB: Double
+
+    var top: Color { Color(red: topR, green: topG, blue: topB) }
+    var bottom: Color { Color(red: bottomR, green: bottomG, blue: bottomB) }
+    var accent: Color { Color(red: accentR, green: accentG, blue: accentB) }
+
+    static let neutral = AlbumPalette(
+        tinted: false,
+        topR: 0.16, topG: 0.16, topB: 0.17,
+        bottomR: 0.10, bottomG: 0.10, bottomB: 0.11,
+        accentR: 0.78, accentG: 0.78, accentB: 0.80
+    )
+}
+
+enum AlbumTint {
+    static func palette(from image: NSImage) -> AlbumPalette? {
+        let side = 28
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: side,
+            pixelsHigh: side,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: side * 4,
+            bitsPerPixel: 32
+        ), let pixels = rep.bitmapData else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        image.draw(in: NSRect(x: 0, y: 0, width: side, height: side), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+
+        struct Bucket {
+            var count = 0
+            var hue = 0.0
+            var saturation = 0.0
+        }
+        var buckets: [Int: Bucket] = [:]
+        for index in 0..<(side * side) {
+            let offset = index * 4
+            let alpha = Double(pixels[offset + 3]) / 255
+            if alpha < 0.55 { continue }
+            let color = NSColor(
+                calibratedRed: Double(pixels[offset]) / 255,
+                green: Double(pixels[offset + 1]) / 255,
+                blue: Double(pixels[offset + 2]) / 255,
+                alpha: 1
+            )
+            var hue: CGFloat = 0
+            var saturation: CGFloat = 0
+            var brightness: CGFloat = 0
+            var unused: CGFloat = 0
+            guard let rgb = color.usingColorSpace(.sRGB) else { continue }
+            rgb.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &unused)
+            if saturation < 0.16 || brightness < 0.12 || brightness > 0.94 { continue }
+            let key = Int((Double(hue) * 18).rounded()) % 18
+            var bucket = buckets[key, default: Bucket()]
+            bucket.count += 1
+            bucket.hue += Double(hue)
+            bucket.saturation += Double(saturation)
+            buckets[key] = bucket
+        }
+        guard let best = buckets.values.max(by: { Double($0.count) * $0.saturation < Double($1.count) * $1.saturation }),
+              best.count > 0 else { return nil }
+        let count = Double(best.count)
+        let hue = best.hue / count
+        // Keep the wash inside the card and softer than the timer ring, especially near blue.
+        var saturation = min(0.58, max(0.32, best.saturation / count * 0.86))
+        if hue > 0.54 && hue < 0.72 { saturation = min(saturation, 0.28) }
+        let top = rgb(hue: hue, saturation: saturation, brightness: 0.40)
+        let bottom = rgb(hue: hue, saturation: min(0.66, saturation + 0.08), brightness: 0.15)
+        let accent = rgb(hue: hue, saturation: min(0.46, saturation), brightness: 0.86)
+        return AlbumPalette(
+            tinted: true,
+            topR: top.0, topG: top.1, topB: top.2,
+            bottomR: bottom.0, bottomG: bottom.1, bottomB: bottom.2,
+            accentR: accent.0, accentG: accent.1, accentB: accent.2
+        )
+    }
+
+    private static func rgb(hue: Double, saturation: Double, brightness: Double) -> (Double, Double, Double) {
+        guard let color = NSColor(hue: hue, saturation: saturation, brightness: brightness, alpha: 1).usingColorSpace(.sRGB) else {
+            return (brightness, brightness, brightness)
+        }
+        return (color.redComponent, color.greenComponent, color.blueComponent)
     }
 }
 
 struct SpotifyPanel: View {
     let active: Bool
     let isDemo: Bool
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("spotifyConnected") private var connected = false
     @StateObject private var controller = SpotifyController()
-    @State private var lyricsTrack: SpotifyTrack?
+    @State private var showLyrics = false
     @State private var showQueue = false
     @State private var showSpotifyAccount = false
     @State private var openingSpotify = false
     @State private var scrubPosition: Double?
+    @State private var canvas = AlbumPalette.neutral
 
     private var playback: SpotifyPlayback? {
         if isDemo {
@@ -290,39 +694,49 @@ struct SpotifyPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Label {
-                    Text("Spotify")
-                } icon: {
-                    SpotifyMark().frame(width: 15, height: 15)
-                }
-                .font(.headline)
-                .labelStyle(.titleAndIcon)
+                Label("Spotify", systemImage: "music.note")
+                    .font(.headline)
+                    .labelStyle(.titleAndIcon)
                 Spacer()
                 if !isDemo {
                     Button {
                         if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
                     } label: { Label("Queue", systemImage: "list.bullet") }
                     .help(SpotifyAPI.isSignedIn ? "Show the Spotify queue" : "Sign in with Spotify to see the queue")
+                    .spotifyHover()
                 }
                 if playback?.track != nil {
                     Button {
-                        lyricsTrack = playback?.track
-                    } label: { Label("Lyrics", systemImage: "text.quote") }
-                        .disabled(isDemo)
-                        .help("Find this track’s lyrics with LRCLIB")
+                        withAnimation(.easeInOut(duration: 0.22)) { showLyrics.toggle() }
+                    } label: {
+                        Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
+                    }
+                    .help(showLyrics ? "Hide lyrics" : "Show synced lyrics for this track")
+                    .spotifyHover()
                 } else if !isDemo {
                     Button {
                         openSpotify()
                     } label: { Label("Open Spotify", systemImage: "arrow.up.right.square") }
                     .disabled(openingSpotify)
+                    .spotifyHover()
                 }
             }
             if let playback {
                 trackRow(playback)
                 if playback.track != nil {
-                    TimelineView(.animation(minimumInterval: 1, paused: !active || !playback.playing)) { context in
+                    TimelineView(.animation(minimumInterval: 0.2, paused: !active || !playback.playing)) { context in
                         playbackProgress(playback, at: context.date)
                     }
+                }
+                if showLyrics, let track = playback.track {
+                    SpotifyLyricsPanel(
+                        track: track,
+                        playback: playback,
+                        active: active,
+                        isDemo: isDemo,
+                        seek: { controller.perform(.seek($0)) }
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             } else {
                 HStack(spacing: 14) {
@@ -335,31 +749,52 @@ struct SpotifyPanel: View {
                     Button(controller.connecting ? "Connecting…" : connected ? "Reconnect" : "Connect Spotify") {
                         Task { if await controller.connect() { connected = true } }
                     }
-                    .disabled(controller.busy || controller.connecting)
+                    .disabled(controller.connecting)
+                    .spotifyHover()
                 }
             }
             if let message = controller.message {
                 Text(message).foregroundStyle(.red).font(.caption)
                 if playback != nil {
-                    Button("Retry connection") { Task { await controller.refresh(force: true) } }
+                    Button("Retry connection") { Task { await controller.refresh() } }
                 }
             }
         }
         .padding(18)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14))
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            if canvas.tinted {
+                shape.fill(LinearGradient(colors: [canvas.top, canvas.bottom], startPoint: .top, endPoint: .bottom))
+            } else {
+                shape.fill(.ultraThinMaterial)
+                    .background { shape.fill(Color.primary.opacity(0.035)) }
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(canvas.tinted ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+        }
+        .environment(\.colorScheme, canvas.tinted ? .dark : colorScheme)
         .task(id: activity) { await load() }
+        .task(id: canvasKey) { await loadCanvas() }
         .onDisappear { controller.setActive(false) }
         .onChange(of: controller.playback != nil) { if $0 { connected = true } }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { _ in
+        .onChange(of: playback?.track?.uri) { _ in
+            if playback?.track == nil { showLyrics = false }
+        }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
             guard active, connected, !isDemo else { return }
-            Task { await controller.refresh() }
+            if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
+                controller.apply(notice)
+            } else {
+                controller.requestRefresh()
+            }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
             guard active, connected, !isDemo,
                   (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == SpotifyDesktop.identifier else { return }
             Task { await controller.refresh() }
         }
-        .sheet(item: $lyricsTrack) { SpotifyLyrics(track: $0) }
         .sheet(isPresented: $showQueue) { SpotifyQueueSheet(isDemo: isDemo) }
         .sheet(isPresented: $showSpotifyAccount) {
             SpotifyAccountSheet(onSignedIn: { showSpotifyAccount = false; showQueue = true })
@@ -368,6 +803,28 @@ struct SpotifyPanel: View {
             guard !isDemo else { return }
             showSpotifyAccount = true
         }
+    }
+
+    private var canvasKey: String {
+        guard !isDemo else { return "demo" }
+        return playback?.track?.artwork?.absoluteString ?? "none"
+    }
+
+    private func loadCanvas() async {
+        guard active, !isDemo, let url = playback?.track?.artwork else {
+            canvas = .neutral
+            return
+        }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.cachePolicy = .returnCacheDataElseLoad
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled,
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let image = NSImage(data: data),
+                  let palette = AlbumTint.palette(from: image) else { return }
+            withAnimation(.easeInOut(duration: 0.45)) { canvas = palette }
+        } catch {}
     }
 
     private func openSpotify() {
@@ -428,14 +885,15 @@ struct SpotifyPanel: View {
             transportButton("forward.end.fill", label: "Next track", command: .next)
             if playback.track != nil { transportButton("stop.fill", label: "Stop and rewind", command: .stop) }
         }
-        .disabled(isDemo || controller.busy)
+        .disabled(isDemo)
     }
 
     private func transportButton(_ icon: String, label: String, command: SpotifyDesktop.Command) -> some View {
-        Button { Task { await controller.perform(command) } } label: {
+        Button { controller.perform(command) } label: {
             Image(systemName: icon).frame(width: 29, height: 21)
         }
         .buttonStyle(.bordered).help(label).accessibilityLabel(label)
+        .spotifyHover()
     }
 
     private func playbackProgress(_ playback: SpotifyPlayback, at date: Date) -> some View {
@@ -455,18 +913,19 @@ struct SpotifyPanel: View {
                         if scrubPosition == nil { scrubPosition = live }
                         return
                     }
-                    let target = Int((scrubPosition ?? live).rounded())
+                    let target = scrubPosition ?? live
                     scrubPosition = nil
                     guard !isDemo else { return }
-                    Task { await controller.perform(.seek(target)) }
+                    controller.perform(.seek(target))
                 }
             )
             .accessibilityLabel("Track position")
             .accessibilityValue("\(trackTime(shown)) of \(trackTime(duration))")
+            .tint(canvas.tinted ? canvas.accent : Color.accentColor)
             Text(trackTime(duration)).frame(minWidth: 34, alignment: .trailing)
         }
         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-        .disabled(isDemo || controller.busy || (playback.track?.duration ?? 0) == 0)
+        .disabled(isDemo || (playback.track?.duration ?? 0) == 0)
         .onChange(of: playback.track?.uri) { _ in scrubPosition = nil }
     }
 
@@ -657,65 +1116,166 @@ struct SpotifyQueueSheet: View {
     }
 }
 
-struct SpotifyLyrics: View {
-    private struct LyricsResponse: Decodable {
-        let instrumental: Bool
-        let plainLyrics: String?
-        let syncedLyrics: String?
-    }
+private enum LyricsPayload: Equatable {
+    case loading
+    case message(String)
+    case plain([String])
+    case synced([SyncedLyricLine])
+}
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var text = "Looking up lyrics…"
+struct SpotifyLyricsPanel: View {
     let track: SpotifyTrack
+    let playback: SpotifyPlayback
+    let active: Bool
+    let isDemo: Bool
+    let seek: (Double) -> Void
+
+    @State private var payload: LyricsPayload = .loading
+    @State private var sourceName = ""
+    @State private var hoveredLine: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(track.title).font(.title2.weight(.semibold)).lineLimit(2)
-            Text(track.artist).foregroundStyle(.secondary)
-            Divider()
-            ScrollView {
-                Text(text).font(.body).lineSpacing(5).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 0) {
+            Divider().opacity(0.45).padding(.bottom, 12)
+            Group {
+                switch payload {
+                case .loading:
+                    Text("Looking up lyrics…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                case .message(let text):
+                    Text(text)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                case .plain(let lines):
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 22, weight: .semibold, design: .default))
+                                    .foregroundStyle(Color.primary.opacity(0.92))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
+                case .synced(let lines):
+                    TimelineView(.animation(minimumInterval: 0.12, paused: !active || !playback.playing)) { context in
+                        syncedLyrics(lines, at: playback.position(at: context.date))
+                    }
+                }
             }
-            Divider()
-            HStack {
-                Text("Lyrics from LRCLIB").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            .frame(maxWidth: .infinity, minHeight: 220, idealHeight: 280, maxHeight: 340, alignment: .topLeading)
+            Text(sourceName.isEmpty ? " " : "Lyrics from \(sourceName)")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.top, 10)
+        }
+        .task(id: trackKey) { await loadLyrics() }
+    }
+
+    private var trackKey: String {
+        [track.uri, track.title, track.artist, track.album, String(Int(track.duration.rounded()))].joined(separator: "|")
+    }
+
+    private func syncedLyrics(_ lines: [SyncedLyricLine], at position: Double) -> some View {
+        let activeID = activeLineID(in: lines, at: position)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    ForEach(lines) { line in
+                        let isActive = line.id == activeID
+                        let isPast = line.seconds < (lines.first { $0.id == activeID }?.seconds ?? 0)
+                        Button {
+                            guard !isDemo else { return }
+                            seek(line.seconds)
+                        } label: {
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(size: isActive ? 26 : 20, weight: isActive ? .bold : .semibold, design: .default))
+                                .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(isPast ? 0.38 : 0.62))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 2)
+                                .padding(.horizontal, 8)
+                                .background {
+                                    if hoveredLine == line.id && !isActive {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.primary.opacity(0.06))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDemo)
+                        .help(isDemo ? line.text : "Jump to \(trackTime(line.seconds))")
+                        .accessibilityLabel(line.text)
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                        .onHover { hovering in hoveredLine = hovering ? line.id : (hoveredLine == line.id ? nil : hoveredLine) }
+                        .id(line.id)
+                        .animation(.easeInOut(duration: 0.18), value: isActive)
+                    }
+                }
+                .padding(.vertical, 10)
+                .padding(.trailing, 4)
+            }
+            .onChange(of: activeID) { id in
+                guard let id else { return }
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    proxy.scrollTo(id, anchor: .center)
+                }
+            }
+            .onAppear {
+                if let activeID {
+                    proxy.scrollTo(activeID, anchor: .center)
+                }
             }
         }
-        .padding(24)
-        .frame(width: 460, height: 420)
-        .task { await loadLyrics() }
+    }
+
+    private func activeLineID(in lines: [SyncedLyricLine], at position: Double) -> Int? {
+        guard !lines.isEmpty else { return nil }
+        var current = lines[0].id
+        for line in lines {
+            if line.seconds <= position + 0.05 { current = line.id } else { break }
+        }
+        return current
+    }
+
+    private func trackTime(_ seconds: Double) -> String {
+        let amount = Int(max(0, seconds))
+        return String(format: "%d:%02d", amount / 60, amount % 60)
     }
 
     private func loadLyrics() async {
-        var endpoint = URLComponents(string: "https://lrclib.net/api/get")!
-        endpoint.queryItems = [
-            URLQueryItem(name: "track_name", value: track.title),
-            URLQueryItem(name: "artist_name", value: track.artist),
-            URLQueryItem(name: "album_name", value: track.album)
-        ]
-        if track.duration > 0 && track.duration <= 3600 {
-            endpoint.queryItems?.append(URLQueryItem(name: "duration", value: String(Int(track.duration.rounded()))))
+        payload = .loading
+        sourceName = ""
+        if isDemo {
+            sourceName = "LRCLIB"
+            payload = .synced([
+                SyncedLyricLine(id: 0, seconds: 0, text: "Still fight, and I don't know why"),
+                SyncedLyricLine(id: 1, seconds: 18, text: "If our love is tragedy, why are you my remedy?"),
+                SyncedLyricLine(id: 2, seconds: 36, text: "If our love's insanity, why are you my clarity?"),
+                SyncedLyricLine(id: 3, seconds: 54, text: "Why are you my clarity?"),
+                SyncedLyricLine(id: 4, seconds: 62, text: "Why are you my remedy?"),
+            ])
+            return
         }
-        guard let url = endpoint.url else { text = "Could not look up this track."; return }
-        var request = URLRequest(url: url, timeoutInterval: 12)
-        request.setValue("SelfControlTracker/1.1 (macOS focus timer)", forHTTPHeaderField: "User-Agent")
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard !Task.isCancelled else { return }
-            switch (response as? HTTPURLResponse)?.statusCode {
-            case 200:
-                let lyrics = try JSONDecoder().decode(LyricsResponse.self, from: data)
-                let untimed = lyrics.syncedLyrics?.replacingOccurrences(of: #"(?m)^\s*\[\d+:\d+(?:\.\d+)?\]\s*"#, with: "", options: .regularExpression)
-                text = lyrics.instrumental ? "This track is instrumental." : lyrics.plainLyrics ?? untimed ?? "Lyrics are unavailable for this track."
-            case 404: text = "LRCLIB doesn’t have lyrics for this track. Check the Lyrics panel in Spotify."
-            case 429: text = "Lyrics lookup is rate limited. Try again later."
-            default: text = "The lyrics service is unavailable. Try again later."
-            }
-        } catch {
-            if !Task.isCancelled { text = "Could not load lyrics. Check your connection or try Spotify’s Lyrics panel." }
+        guard let document = await LyricsCatalog.lookup(title: track.title, artist: track.artist, album: track.album, duration: track.duration) else {
+            if !Task.isCancelled { payload = .message("Lyrics are unavailable for this track.") }
+            return
+        }
+        guard !Task.isCancelled else { return }
+        sourceName = document.source.rawValue
+        switch document.body {
+        case .instrumental:
+            payload = .message("This track is instrumental.")
+        case .synced(let lines):
+            payload = .synced(lines)
+        case .plain(let lines):
+            payload = .plain(lines)
         }
     }
 }
