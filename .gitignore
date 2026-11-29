@@ -1,4 +1,5 @@
 node_modules/
+blocker/target/
 dist/
 .build/
 .raycast/

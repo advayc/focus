@@ -1,11 +1,11 @@
-import { closeMainWindow, open, showToast, Toast } from "@raycast/api";
-import { selfControlPath } from "./lib/storage";
+import { closeMainWindow, showToast, Toast } from "@raycast/api";
+import { openFocus } from "./lib/storage";
 
 export default async function Command() {
   try {
-    await open(await selfControlPath());
+    await openFocus();
     await closeMainWindow();
   } catch (error) {
-    await showToast({ style: Toast.Style.Failure, title: "Could not open SelfControl", message: error instanceof Error ? error.message : undefined });
+    await showToast({ style: Toast.Style.Failure, title: "Could not open Focus", message: error instanceof Error ? error.message : undefined });
   }
 }

@@ -151,7 +151,7 @@ final class Store: ObservableObject {
     @Published var groupColors: [String: Int] = [:]
     @Published var customColors: [String: String] = [:]
     private var importedGroupFiles: Set<String> = []
-    @Published var status = "Connecting to SelfControl…"
+    @Published var status = "Ready for your next block"
     @Published var running = false
     @Published var readError: String? = nil
     @Published var startingBlock = false
@@ -159,9 +159,8 @@ final class Store: ObservableObject {
     private var archiveHealthy = true
     var onSessionStarted: ((UUID) -> Void)?
     let archiveURL: URL
-    let statePath: String?
-    init(path: String? = settingsPath(), archiveURL: URL? = nil, startTimer: Bool = true) {
-        self.statePath = path
+    init(path: String? = nil, archiveURL: URL? = nil, startTimer: Bool = true) {
+        _ = path
         self.archiveURL = archiveURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Focus Ledger/sessions.json")
         if FileManager.default.fileExists(atPath: self.archiveURL.path) {
             do {
@@ -189,41 +188,18 @@ final class Store: ObservableObject {
     }
     func startBlock(minutes: Int) {
         guard !startingBlock && !running else { return }
-        let cli = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/SelfControl.app/Contents/MacOS/selfcontrol-cli")
-        guard FileManager.default.isExecutableFile(atPath: cli.path) else { readError = "SelfControl could not be found."; return }
-        let defaults = UserDefaults(suiteName: "org.eyebeam.SelfControl")
-        let hosts = defaults?.stringArray(forKey: "Blocklist") ?? []
-        let allowlist = defaults?.bool(forKey: "BlockAsWhitelist") ?? false
-        guard !hosts.isEmpty || allowlist else { readError = "Add websites to your SelfControl blocklist first."; return }
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".selfcontrol")
-        do {
-            let data = try PropertyListSerialization.data(fromPropertyList: ["HostBlacklist": hosts, "BlockAsWhitelist": allowlist], format: .binary, options: 0)
-            try data.write(to: temp, options: .atomic)
-            let settingKeys = ["ClearCaches", "AllowLocalNetworks", "EvaluateCommonSubdomains", "IncludeLinkedDomains", "BlockSoundShouldPlay", "BlockSound", "EnableErrorReporting"]
-            var settings: [String: Any] = [:]
-            for key in settingKeys { if let value = defaults?.object(forKey: key) { settings[key] = value } }
-            let settingsJSON = String(data: try JSONSerialization.data(withJSONObject: settings), encoding: .utf8) ?? "{}"
-            let process = Process()
-            process.executableURL = cli
-            process.arguments = ["start", "--blocklist", temp.path, "--enddate", ISO8601DateFormatter().string(from: Date().addingTimeInterval(Double(minutes * 60))), "--settings", settingsJSON]
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { [weak self] process in
-                try? FileManager.default.removeItem(at: temp)
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.startingBlock = false
-                    self.poll()
-                    if process.terminationStatus != 0 { self.readError = "Could not start the block. Check SelfControl and try again." }
-                }
+        startingBlock = true
+        readError = nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            do {
+                try FocusBlock.start(minutes: minutes)
+                self.startingBlock = false
+                self.poll()
+            } catch {
+                self.startingBlock = false
+                self.readError = error.localizedDescription
             }
-            startingBlock = true
-            readError = nil
-            try process.run()
-        } catch {
-            startingBlock = false
-            try? FileManager.default.removeItem(at: temp)
-            readError = "Could not start SelfControl: \(error.localizedDescription)"
         }
     }
     @discardableResult func save() -> Bool {
@@ -239,24 +215,24 @@ final class Store: ObservableObject {
         guard archiveHealthy else { return }
         importLegacyGroups()
         processCommands()
-        guard let path = statePath else { status = "SelfControl unavailable"; readError = "Could not locate SelfControl's settings."; return }
         do {
-            let block = try readState(path: path)
+            let block = try FocusBlock.readStatus()
             if block == nil {
                 if status != "Ready for your next block" { status = "Ready for your next block" }
                 if running { running = false }
                 return
             }
+            if block!.running { FocusBlock.enforceRunningApps() }
             apply(block!, now: now)
-        } catch { status = "Connection unavailable"; readError = "Could not read SelfControl's state. History is preserved; tracking will retry." }
+        } catch { status = "Connection unavailable"; readError = "Could not read the block status. History is preserved; tracking will retry." }
     }
     func apply(_ block: BlockState, now: Date) {
         guard archiveHealthy else { return }
         if readError != nil { readError = nil }
         if block.running {
-            guard let end = block.end else { status = "Waiting for SelfControl…"; return }
+            guard let end = block.end else { status = "Waiting for the block to finish"; return }
             if !running { running = true }
-            let message = end > now ? "SelfControl block in progress" : "Waiting for SelfControl to finish"
+            let message = end > now ? "Block in progress" : "Waiting for the block to finish"
             if status != message { status = message }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 if sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
@@ -407,6 +383,8 @@ final class Store: ObservableObject {
                 case "renameGroup":
                     guard let oldName = command.oldName else { throw groupError("Choose a group to rename.") }
                     try renameGroup(oldName, to: command.name)
+                case "show":
+                    NotificationCenter.default.post(name: Notification.Name("FocusShowWindow"), object: nil)
                 default:
                     throw groupError("The tracker could not understand this request.")
                 }
@@ -693,6 +671,7 @@ struct Dashboard: View {
     @State private var scheduleBlock = false
     @State private var exportSessions = false
     @State private var showSettings = false
+    @State private var showBlocklist = false
     @State private var blockMinutes: Double = 35
 
     private enum Page { case timer, history, groups }
@@ -745,6 +724,9 @@ struct Dashboard: View {
         .sheet(isPresented: $exportSessions) {
             CalendarExportSheet(store: store)
         }
+        .sheet(isPresented: $showBlocklist) {
+            BlocklistEditor()
+        }
     }
 
     private var toolbar: some View {
@@ -759,14 +741,18 @@ struct Dashboard: View {
                     HStack(spacing: 8) {
                         Button { exportSessions = true } label: { Label("Export", systemImage: "square.and.arrow.up") }
                             .fixedSize()
+                            .buttonHover()
                         Button { scheduleBlock = true } label: { Label("Schedule", systemImage: "calendar.badge.plus") }
                             .fixedSize()
+                            .buttonHover()
                     }
                     HStack(spacing: 6) {
                         Button { exportSessions = true } label: { Image(systemName: "square.and.arrow.up") }
                             .accessibilityLabel("Export sessions to Calendar")
+                            .buttonHover()
                         Button { scheduleBlock = true } label: { Image(systemName: "calendar.badge.plus") }
                             .accessibilityLabel("Schedule Block")
+                            .buttonHover()
                     }
                 }
                 .disabled(isDemo)
@@ -782,6 +768,7 @@ struct Dashboard: View {
                 .help(largeTimer ? "Compact" : "Focus Mode")
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(isDemo)
+                .buttonHover()
             }
             Button {
                 showSettings.toggle()
@@ -790,6 +777,7 @@ struct Dashboard: View {
             }
             .accessibilityLabel("Settings")
             .help("Settings")
+            .buttonHover()
             .popover(isPresented: $showSettings) {
                 settingsPopover
             }
@@ -838,27 +826,29 @@ struct Dashboard: View {
                 }
             }
 
-            settingsSection("SelfControl") {
+            settingsSection("Block") {
                 Button {
                     showSettings = false
-                    openSelfControl()
+                    showBlocklist = true
                 } label: {
                     Label("Edit blocklist…", systemImage: "list.bullet.rectangle")
                 }
-                .help("Opens SelfControl so you can view or edit the blocked sites.")
+                .help("Choose the websites and apps this block closes.")
+                .buttonHover()
                 Button {
                     showSettings = false
-                    openSelfControl()
+                    promptExtend()
                 } label: {
-                    Label(store.running ? "Extend block in SelfControl…" : "Extend block…", systemImage: "goforward.plus")
+                    Label("Extend block…", systemImage: "goforward.plus")
                 }
                 .disabled(isDemo || !store.running)
                 .help(store.running
-                      ? "SelfControl manages extensions. Open it to add more time to the active block."
-                      : "Start a block first, then extend it from SelfControl.")
+                      ? "Add minutes to the block that is already running."
+                      : "Start a block first, then add more time here.")
+                .buttonHover()
                 Text(store.running
-                     ? "Blocks can only be extended from SelfControl while one is running."
-                     : "Start a block from the timer, then extend it in SelfControl if you need more time.")
+                     ? "Extra time is added to the end. A running block cannot be shortened from here."
+                     : "Start a block from the timer. You can add time while it is running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -871,6 +861,7 @@ struct Dashboard: View {
                         NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSpotifyAccount"), object: nil)
                     }
                     .help("Sign in with Spotify Web API to show the upcoming queue.")
+                    .buttonHover()
                 } else {
                     Text("Turn on the Spotify panel to connect queue access.")
                         .font(.caption)
@@ -880,6 +871,7 @@ struct Dashboard: View {
 
             settingsSection("Organization", showsDivider: false) {
                 Button("Manage groups") { page = .groups; showSettings = false }
+                    .buttonHover()
                 Button {
                     showSettings = false
                     page = .history
@@ -888,6 +880,7 @@ struct Dashboard: View {
                     Label("Export sessions…", systemImage: "square.and.arrow.up")
                 }
                 .disabled(isDemo)
+                .buttonHover()
             }
         }
         .toggleStyle(.checkbox)
@@ -910,6 +903,7 @@ struct Dashboard: View {
             .buttonStyle(.borderless)
             .controlSize(.small)
             .help("Set layout to \(title)")
+            .buttonHover()
     }
 
     private func navButton(_ title: String, icon: String, destination: Page) -> some View {
@@ -980,8 +974,10 @@ struct Dashboard: View {
                 Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
             }
             HStack(spacing: 12) {
-                Button("Open SelfControl") { openSelfControl() }
+                Button("Edit Blocklist") { showBlocklist = true }
+                    .buttonHover()
                 Button("Groups") { page = .groups }
+                    .buttonHover()
             }
             .padding(.top, 4)
         }
@@ -999,6 +995,7 @@ struct Dashboard: View {
                 Text("Groups").font(.title2.weight(.semibold))
                 Spacer()
                 Button("New Group") { groupEditor = GroupEditorRequest(original: nil) }
+                    .buttonHover()
             }
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -1019,9 +1016,30 @@ struct Dashboard: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private func openSelfControl() {
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: NSHomeDirectory() + "/Applications/SelfControl.app"),
-                                           configuration: NSWorkspace.OpenConfiguration())
+    private func promptExtend() {
+        let alert = NSAlert()
+        alert.messageText = "Add time to this block?"
+        alert.informativeText = "The minutes are added to the time still left. A block cannot be shortened."
+        alert.addButton(withTitle: "Extend")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
+        field.placeholderString = "Minutes"
+        field.stringValue = "15"
+        alert.accessoryView = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let minutes = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        guard (1...240).contains(minutes) else {
+            store.readError = "Enter between 1 and 240 minutes."
+            return
+        }
+        do {
+            try FocusBlock.extend(by: minutes)
+            store.readError = nil
+            store.poll()
+        } catch {
+            store.readError = error.localizedDescription
+        }
     }
 
     private func editGroup(_ name: String) { groupEditor = GroupEditorRequest(original: name) }
@@ -1051,6 +1069,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var spotifyWindowPosition = "right"
     private var compactFrame: NSRect?
     var statusItem: NSStatusItem?
+    private var showWindowObserver: NSObjectProtocol?
     override init() {
         let timerDemo = CommandLine.arguments.contains("--preview-timer") || CommandLine.arguments.contains("--export-timer")
         let demo = timerDemo || CommandLine.arguments.contains("--demo") || CommandLine.arguments.contains("--export-demo")
@@ -1083,7 +1102,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: isDemo && !previewTimer ? 440 : 330), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "SelfControl Tracker"; window.center(); window.delegate = self; window.isReleasedWhenClosed = false
+        window.title = "Focus"; window.center(); window.delegate = self; window.isReleasedWhenClosed = false
         window.backgroundColor = dashboardBackground
         window.isOpaque = true
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -1102,8 +1121,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.isVisible = true
             item.button?.image = menuBarIcon()
             item.button?.imagePosition = .imageOnly
-            item.button?.toolTip = "SelfControl Tracker"
-            item.button?.setAccessibilityLabel("Open SelfControl Tracker")
+            item.button?.toolTip = "Focus"
+            item.button?.setAccessibilityLabel("Open Focus")
             item.button?.target = self
             item.button?.action = #selector(toggleWindow)
             statusItem = item
@@ -1111,6 +1130,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSessionStarted"), object: nil)
                 self?.showWindow()
                 self?.askForSubject(id)
+                self?.showWindow()
+            }
+            showWindowObserver = NotificationCenter.default.addObserver(forName: Notification.Name("FocusShowWindow"), object: nil, queue: .main) { [weak self] _ in
                 self?.showWindow()
             }
             store.startMonitoring()
@@ -1142,7 +1164,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func askForSubject(_ id: UUID) {
-        let alert = NSAlert(); alert.messageText = "What are you focusing on?"; alert.informativeText = "Enter a subject or group for this SelfControl block."
+        let alert = NSAlert(); alert.messageText = "What are you focusing on?"; alert.informativeText = "Enter a subject or group for this block."
         alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Skip")
         let box = NSComboBox(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
         box.placeholderString = "Subject or group"

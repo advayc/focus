@@ -3,12 +3,12 @@
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>SelfControl Tracker Helper</string>
   <key>CFBundleIdentifier</key><string>local.controltrack.tracker</string>
-  <key>CFBundleName</key><string>SelfControl Tracker</string>
+  <key>CFBundleName</key><string>Focus</string>
   <key>CFBundleIconFile</key><string>SelfControlIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.1</string>
   <key>CFBundleVersion</key><string>2</string>
-  <key>NSAppleEventsUsageDescription</key><string>Allow SelfControl Tracker to show and control Spotify playback in Focus Mode.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Allow Focus to show and control Spotify playback in Focus Mode.</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -19,6 +19,7 @@
       <key>CFBundleURLSchemes</key>
       <array>
         <string>local-controltrack-tracker</string>
+        <string>local-focus</string>
       </array>
     </dict>
   </array>

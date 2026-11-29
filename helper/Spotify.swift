@@ -549,8 +549,8 @@ private struct SpotifyHoverModifier: ViewModifier {
     }
 }
 
-private extension View {
-    func spotifyHover() -> some View {
+extension View {
+    func buttonHover() -> some View {
         modifier(SpotifyHoverModifier())
     }
 }
@@ -705,7 +705,7 @@ struct SpotifyPanel: View {
                         if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
                     } label: { Label("Queue", systemImage: "list.bullet") }
                     .help(SpotifyAPI.isSignedIn ? "Show the Spotify queue" : "Sign in with Spotify to see the queue")
-                    .spotifyHover()
+                    .buttonHover()
                 }
                 if playback?.track != nil {
                     Button {
@@ -714,13 +714,13 @@ struct SpotifyPanel: View {
                         Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
                     }
                     .help(showLyrics ? "Hide lyrics" : "Show synced lyrics for this track")
-                    .spotifyHover()
+                    .buttonHover()
                 } else if !isDemo {
                     Button {
                         openSpotify()
                     } label: { Label("Open Spotify", systemImage: "arrow.up.right.square") }
                     .disabled(openingSpotify)
-                    .spotifyHover()
+                    .buttonHover()
                 }
             }
             if let playback {
@@ -752,13 +752,14 @@ struct SpotifyPanel: View {
                         Task { if await controller.connect() { connected = true } }
                     }
                     .disabled(controller.connecting)
-                    .spotifyHover()
+                    .buttonHover()
                 }
             }
             if let message = controller.message {
                 Text(message).foregroundStyle(.red).font(.caption)
                 if playback != nil {
                     Button("Retry connection") { Task { await controller.refresh() } }
+                        .buttonHover()
                 }
             }
         }
@@ -924,7 +925,7 @@ struct SpotifyPanel: View {
             Image(systemName: icon).frame(width: 29, height: 21)
         }
         .buttonStyle(.bordered).help(label).accessibilityLabel(label)
-        .spotifyHover()
+        .buttonHover()
     }
 
     private func playbackProgress(_ playback: SpotifyPlayback, at date: Date) -> some View {
@@ -989,6 +990,7 @@ struct SpotifyAccountSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             Button("Open Spotify Developer Dashboard") { NSWorkspace.shared.open(SpotifyAPI.dashboardURL) }
+                .buttonHover()
             TextField("Client ID", text: $clientID)
                 .textFieldStyle(.roundedBorder)
                 .disabled(busy)
@@ -1002,14 +1004,16 @@ struct SpotifyAccountSheet: View {
                         message = "Signed out of Spotify queue access."
                     }
                     .disabled(busy)
+                    .buttonHover()
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).buttonHover()
                 Button(busy ? "Signing In…" : SpotifyAPI.isSignedIn ? "Reauthorize" : "Sign In") {
                     Task { await signIn() }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(busy || clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonHover()
             }
         }
         .padding(24)
@@ -1051,6 +1055,7 @@ struct SpotifyQueueSheet: View {
                     Task { await load() }
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .disabled(loading || isDemo)
+                .buttonHover()
             }
             if let queue, !queue.upcoming.isEmpty || queue.currentlyPlaying != nil {
                 ScrollView {
@@ -1070,9 +1075,10 @@ struct SpotifyQueueSheet: View {
             HStack {
                 if !isDemo {
                     Button("Account…") { showAccount = true }
+                        .buttonHover()
                 }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).buttonHover()
             }
         }
         .padding(24)
@@ -1232,7 +1238,7 @@ struct SpotifyLyricsPanel: View {
                                 .padding(.vertical, 2)
                                 .padding(.horizontal, 8)
                                 .background {
-                                    if hoveredLine == line.id && !isActive {
+                                    if hoveredLine == line.id {
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .fill(Color.primary.opacity(0.06))
                                     }

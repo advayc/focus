@@ -1,4 +1,4 @@
-name: Swift
+name: Build
 
 on:
   push:
@@ -14,10 +14,16 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test blocker
+        run: cargo test --manifest-path blocker/Cargo.toml
       - name: Build helper
         run: |
-          swiftc -target "$(uname -m)-apple-macosx13.0" -O helper/main.swift \
-            -o "$RUNNER_TEMP/controltrack-helper" \
-            -framework SwiftUI -framework AppKit -framework IOKit
+          swiftc -target "$(uname -m)-apple-macosx13.0" -O helper/*.swift \
+            -o "$RUNNER_TEMP/focus-helper" \
+            -framework SwiftUI -framework AppKit -framework ApplicationServices \
+            -framework LocalAuthentication -framework IOKit \
+            -framework AuthenticationServices -framework Security \
+            -framework UniformTypeIdentifiers
       - name: Run helper self-test
-        run: '"$RUNNER_TEMP/controltrack-helper" --self-test'
+        run: '"$RUNNER_TEMP/focus-helper" --self-test'

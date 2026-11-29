@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { promisify } from "node:util";
 import { normalizeName, readSession, uniqueGroups, type Session } from "./model";
 
 export const root = path.join(os.homedir(), "Library", "Application Support", "Focus Ledger");
@@ -115,11 +117,19 @@ export async function renameSession(id: string, input: string): Promise<void> {
   await sendCommand({ type: "renameSession", id, name: validateName(input) });
 }
 
-export async function selfControlPath(): Promise<string> {
-  for (const candidate of [path.join(os.homedir(), "Applications", "SelfControl.app"), "/Applications/SelfControl.app"]) {
-    try { await fs.access(candidate); return candidate; } catch { /* Try the next application folder. */ }
+export async function openFocus(): Promise<void> {
+  const uid = process.getuid?.();
+  if (uid !== undefined) {
+    await promisify(execFile)("/bin/launchctl", ["kickstart", `gui/${uid}/local.focusledger.tracker`]).catch(() => undefined);
   }
-  throw new Error("SelfControl was not found in Applications.");
+  try {
+    await sendCommand({ type: "show", name: "Focus" });
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("The tracker has not responded")) {
+      throw new Error("Focus is not running. Run scripts/install-helper.sh from the project folder.");
+    }
+    throw error;
+  }
 }
 
 export async function deleteGroup(input: string): Promise<void> {

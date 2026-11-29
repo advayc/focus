@@ -14,9 +14,17 @@ staged_app="$stage_dir/SelfControl Tracker Helper.app"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources" "$stage_dir/sources"
 cp "$project_dir/helper/Info.plist" "$staged_app/Contents/Info.plist"
 cp "$project_dir/helper/SelfControlIcon.icns" "$staged_app/Contents/Resources/SelfControlIcon.icns"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "Rust is required to build the blocker. Install rustup, then run this installer again." >&2
+  exit 1
+fi
+cargo build --release --manifest-path "$project_dir/blocker/Cargo.toml"
+cp "$project_dir/blocker/target/release/focus-block" "$staged_app/Contents/MacOS/focus-block"
+chmod 755 "$staged_app/Contents/MacOS/focus-block"
+"$staged_app/Contents/MacOS/focus-block" self-test
 # Compile a snapshot. swiftc aborts if a source file changes while it is reading it.
 cp "$project_dir"/helper/*.swift "$stage_dir/sources/"
-swiftc -target "$(uname -m)-apple-macosx13.0" -O -whole-module-optimization "$stage_dir"/sources/*.swift -o "$staged_app/Contents/MacOS/SelfControl Tracker Helper" -framework SwiftUI -framework AppKit -framework ApplicationServices -framework LocalAuthentication -framework IOKit
+swiftc -target "$(uname -m)-apple-macosx13.0" -O -whole-module-optimization "$stage_dir"/sources/*.swift -o "$staged_app/Contents/MacOS/SelfControl Tracker Helper" -framework SwiftUI -framework AppKit -framework ApplicationServices -framework LocalAuthentication -framework IOKit -framework AuthenticationServices -framework Security -framework UniformTypeIdentifiers
 "$staged_app/Contents/MacOS/SelfControl Tracker Helper" --self-test
 xattr -d com.apple.FinderInfo "$staged_app" 2>/dev/null || true
 codesign --force --deep --sign - "$staged_app"
@@ -71,4 +79,4 @@ if ! launchctl bootstrap "gui/$(id -u)" "$agent_path"; then
   fi
   exit 1
 fi
-echo "SelfControl Tracker helper is installed and runs at login without a Dock icon."
+echo "Focus is installed and runs at login without a Dock icon."

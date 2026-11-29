@@ -1,8 +1,8 @@
 {
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "controltrack",
-  "title": "SelfControl Tracker",
-  "description": "Track SelfControl blocks by subject and see your focus statistics.",
+  "title": "Focus",
+  "description": "Block websites and apps, then track each session by subject.",
   "icon": "icon.png",
   "author": "local",
   "platforms": [
@@ -12,26 +12,26 @@
   "commands": [
     {
       "name": "focus",
-      "title": "SelfControl Tracker",
-      "description": "See the block status and access focus statistics and groups.",
+      "title": "Focus",
+      "description": "See the block status and open statistics or groups.",
       "mode": "view"
     },
     {
       "name": "start-block",
-      "title": "Open SelfControl",
-      "description": "Open SelfControl to start a block.",
+      "title": "Open Focus",
+      "description": "Open the Focus window.",
       "mode": "no-view"
     },
     {
       "name": "statistics",
-      "title": "SelfControl Statistics",
+      "title": "Focus Statistics",
       "description": "View focus time, subjects, and sessions.",
       "mode": "view"
     },
     {
       "name": "groups",
-      "title": "SelfControl Groups",
-      "description": "Create and view subjects for SelfControl blocks.",
+      "title": "Focus Groups",
+      "description": "Create and view subjects for focus blocks.",
       "mode": "view"
     }
   ],

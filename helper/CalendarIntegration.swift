@@ -39,7 +39,7 @@ struct FocusCalendarEvent {
     var ics: String { Self.calendar(events: [self]) }
 
     static func calendar(events: [FocusCalendarEvent]) -> String {
-        let lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SelfControl Tracker//Focus Calendar//EN"]
+        let lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Focus//Focus Calendar//EN"]
             + events.flatMap(\.eventLines)
             + ["END:VCALENDAR", ""]
         return lines.map { line in

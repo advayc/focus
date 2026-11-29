@@ -182,7 +182,7 @@ enum LyricsCatalog {
         }
         guard let url = endpoint.url else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 12)
-        request.setValue("SelfControlTracker/1.1 (macOS focus timer)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Focus/1.1 (macOS focus timer)", forHTTPHeaderField: "User-Agent")
         guard let (data, status) = try? await data(for: request), status == 200,
               let lyrics = try? JSONDecoder().decode(LRCLIBResponse.self, from: data) else { return nil }
         if lyrics.instrumental { return LyricDocument(source: .lrclib, body: .instrumental) }

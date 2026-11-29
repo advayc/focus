@@ -31,7 +31,7 @@ export function GroupForm({ original, onSaved }: { original?: string; onSaved: (
     <Form.Dropdown id="color" title="Color" value={color} onChange={setColor}>
       {["Blue", "Green", "Orange", "Purple", "Pink", "Teal"].map((name, index) => <Form.Dropdown.Item key={name} value={String(index)} title={name} />)}
     </Form.Dropdown>
-    <Form.Description text={original ? "Renaming a group also updates its existing sessions." : "This group will be offered when you start a SelfControl block."} />
+    <Form.Description text={original ? "Renaming a group also updates its existing sessions." : "This group will be offered when you start a block."} />
   </Form>;
 }
 

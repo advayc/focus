@@ -230,6 +230,7 @@ struct FocusHistory: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .buttonHover()
         .help(period.bucket.detail + " · " + durationText(period.total))
         .accessibilityLabel(period.bucket.detail + ", " + durationText(period.total))
         .accessibilityAddTraits(highlighted ? .isSelected : [])
@@ -285,6 +286,7 @@ struct FocusHistory: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .buttonHover()
         .help(period.bucket.detail + " · " + durationText(total))
         .accessibilityLabel(period.bucket.detail + ", " + durationText(total))
         .accessibilityAddTraits(highlighted ? .isSelected : [])
@@ -331,6 +333,7 @@ struct FocusHistory: View {
                             .foregroundStyle(groupFilter == nil || groupFilter == group ? Color.primary : Color.secondary)
                         }
                         .buttonStyle(.plain)
+                        .buttonHover()
                         .accessibilityAddTraits(groupFilter == group ? .isSelected : [])
                     }
                 }
