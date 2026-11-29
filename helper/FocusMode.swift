@@ -127,25 +127,35 @@ struct FocusMode: View {
         }
     }
 
-    private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
-        let timerWidth = max(300, (width - 8) * spotifySplit / 100)
-        let spotifyWidth = max(300, width - 8 - timerWidth)
-        return HStack(spacing: 0) {
-            if spotifyPosition == "left" {
-                spotifyPanel(width: spotifyWidth)
-                splitDivider(width: width, timerIsLeft: false)
-                timerSection(diameter: min(300, max(208, height * 0.42)))
-                    .frame(width: timerWidth)
+    @ViewBuilder private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
+        if spotifyPosition == "center" {
+            VStack(spacing: max(28, height * 0.06)) {
+                timerSection(diameter: min(324, max(208, height * 0.42)))
                     .frame(maxWidth: .infinity)
-            } else {
-                timerSection(diameter: min(300, max(208, height * 0.42)))
-                    .frame(width: timerWidth)
-                    .frame(maxWidth: .infinity)
-                splitDivider(width: width, timerIsLeft: true)
-                spotifyPanel(width: spotifyWidth)
+                spotifyPanel(width: min(660, width - 44))
+                    .frame(maxWidth: 660)
             }
+            .frame(height: height - 16)
+        } else {
+            let timerWidth = max(300, (width - 8) * spotifySplit / 100)
+            let spotifyWidth = max(300, width - 8 - timerWidth)
+            HStack(spacing: 0) {
+                if spotifyPosition == "left" {
+                    spotifyPanel(width: spotifyWidth)
+                    splitDivider(width: width, timerIsLeft: false)
+                    timerSection(diameter: min(300, max(208, height * 0.42)))
+                        .frame(width: timerWidth)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    timerSection(diameter: min(300, max(208, height * 0.42)))
+                        .frame(width: timerWidth)
+                        .frame(maxWidth: .infinity)
+                    splitDivider(width: width, timerIsLeft: true)
+                    spotifyPanel(width: spotifyWidth)
+                }
+            }
+            .frame(height: height - 16)
         }
-        .frame(height: height - 16)
     }
 
     private func spotifyPanel(width: CGFloat) -> some View {
