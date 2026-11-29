@@ -1,6 +1,8 @@
 node_modules/
 dist/
+.build/
 .raycast/
 .DS_Store
 *.log
 raycast-env.d.ts
+*.backup-*.disabled

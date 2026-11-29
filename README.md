@@ -4,15 +4,25 @@ A macOS companion for [SelfControl](https://selfcontrolapp.com/) with an optiona
 
 ## Use
 
-Start a block from the tracker or SelfControl, then name its subject when prompted. The tracker uses your existing SelfControl blocklist and settings. Click the menu-bar icon and choose View Statistics to see your weekly chart and history. Use Groups in the popup or Raycast to create, rename, delete, or choose a color for groups. Weekly bars are split by group color. Renaming updates their sessions; deleting keeps the history without a subject. Raycast can also rename individual sessions.
+Start a block from the tracker or SelfControl, then name its subject when prompted. The tracker uses your existing SelfControl blocklist and settings. Open the menu-bar popup to see the countdown, open **Statistics**, or manage **Groups**. Group names, colors, and session edits are shared with Raycast.
 
-The status dot is green above five minutes, amber in the last five, and red in the last minute. The helper starts at login, restarts if it exits, and opens the popup for new blocks. It has no Dock icon. Hover over a chart segment for that group’s time, or over a session to darken its group in the chart. Use the pencil and trash icons to edit groups, and expand Sessions for individual records.
+### Focus Mode and Spotify
 
-To correct a session’s group, open View Statistics, expand Sessions, and click the pencil next to that session. Choose an existing group, New group, or No group, then click Save. While a block is running, use the pencil beside the current group on the timer screen. Changing a session’s group preserves its dates and duration and updates the chart and group totals. Cancel leaves the session unchanged. The window can be resized down to 360 by 220 points.
+Choose **Focus Mode** to expand the timer into a nearly full-screen window with a countdown ring and Spotify below it. Choose **Compact** to return to the small timer. Settings controls whether Spotify appears in Focus Mode.
 
-![Compact statistics window showing example study times across a week, with totals by subject](media/weekly-view.png)
+Click **Connect Spotify** and allow macOS Automation access when prompted. **Open Spotify** works before granting access. Use play/pause, stop and rewind, previous and next track, or drag the timeline to scrub. Pick songs in Spotify itself; the tracker shows and controls what’s already playing. **Lyrics** looks up the current track on LRCLIB and displays available lyrics in the tracker. Lyrics lookups send the track name, artist, album, and duration only when requested.
 
-The chart shows fictional sessions in a resized popup.
+**Queue** needs a one-time Spotify Web API sign-in. Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), add redirect URI `local-controltrack-tracker://spotify-callback`, paste the Client ID into Focus Mode, then sign in. Tokens stay in the Keychain; playback controls still use the desktop app. The tracker stops checking the player when the window is hidden or you leave Focus Mode.
+
+### Statistics and Calendar
+
+**Statistics** shows stacked bars for the last 7 days or 12 months and an activity grid for the last 4 weeks. Select a day or month to see matching sessions, choose a group to filter, or turn on **Show all dates** to browse older entries. The overview follows the selected time range. Group totals show all recorded focus time.
+
+Use the pencil next to any session to change its group without changing its dates or duration. Renaming a group updates its sessions. Deleting a group keeps its sessions as unassigned.
+
+Click **Schedule** to pick a future study time and duration, or **Export** to send a date range of completed sessions into Apple Calendar. Click the calendar icon on a single completed session to add just that one. Calendar asks you to choose the destination calendar and confirm the import. A scheduled event is a reminder; start the SelfControl block from the timer when you are ready.
+
+**Settings** groups Focus, SelfControl, Spotify, and Organization. Edit the blocklist or extend an active block from SelfControl (its CLI cannot extend blocks). Export sessions and manage groups are also listed there.
 
 ## Setup
 
@@ -37,7 +47,7 @@ To stop tracking until the next login, run `launchctl bootout gui/$(id -u)/local
 
 ## Data and tests
 
-History and groups stay in `~/Library/Application Support/Focus Ledger/`; the extension sends no session data to a server, and this repository contains no personal history. SelfControl does not provide a full session history or block start times. The helper records a start when it detects a block, usually within two seconds, and follows timer extensions. It cannot recover blocks missed while it was stopped. SelfControl updates may change its internal settings format.
+History and groups stay in `~/Library/Application Support/Focus Ledger/`; the tracker sends no SelfControl session history to a server, and this repository contains no personal history. SelfControl does not provide a full session history or block start times. The helper records a start when it detects a block, usually within two seconds, and follows timer extensions. It cannot recover blocks missed while it was stopped. SelfControl updates may change its internal settings format.
 
 Run `npm test`, `npm run typecheck`, and `npm run build` to check the extension. `scripts/install-helper.sh` runs a helper self-test. These tests do not start a real block.
 

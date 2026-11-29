@@ -50,6 +50,9 @@ func readState(path: String) throws -> BlockState? {
     guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], let running = dict["BlockIsRunning"] as? Bool else { throw NSError(domain: "FocusLedger", code: 1, userInfo: [NSLocalizedDescriptionKey: "SelfControl's settings could not be read."]) }
     return BlockState(running: running, end: dict["BlockEndDate"] as? Date)
 }
+let minBlockMinutes = 5
+let maxBlockMinutes = 24 * 60
+
 func durationText(_ seconds: TimeInterval) -> String {
     let mins = max(0, Int(seconds / 60)); let h = mins / 60; let m = mins % 60
     return h > 0 ? "\(h)h \(m)m" : "\(m)m"
@@ -66,6 +69,81 @@ func countdownText(_ seconds: TimeInterval) -> String {
     let hours = total / 3600, minutes = (total % 3600) / 60, remainder = total % 60
     return String(format: "%02d:%02d:%02d", hours, minutes, remainder)
 }
+enum StatisticsRange: String, CaseIterable, Identifiable {
+    case week = "Last 7 days", month = "Last 4 weeks", year = "Last 12 months"
+    var id: String { rawValue }
+
+    func buckets(now: Date, calendar: Calendar = .current) -> [StatisticsBucket] {
+        let today = calendar.startOfDay(for: now)
+        switch self {
+        case .week, .month:
+            let count = self == .week ? 7 : 28
+            let daysPerBucket = 1
+            let end = calendar.date(byAdding: .day, value: 1, to: today)!
+            return (0..<count).map { index in
+                let start = calendar.date(byAdding: .day, value: -(count - index) * daysPerBucket, to: end)!
+                let stop = calendar.date(byAdding: .day, value: daysPerBucket, to: start)!
+                let label = start.formatted(.dateTime.weekday(.abbreviated))
+                return StatisticsBucket(start: start, end: stop, label: label)
+            }
+        case .year:
+            let currentMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: today))!
+            return (0..<12).map { index in
+                let start = calendar.date(byAdding: .month, value: index - 11, to: currentMonth)!
+                let end = calendar.date(byAdding: .month, value: 1, to: start)!
+                return StatisticsBucket(start: start, end: end, label: start.formatted(.dateTime.month(.abbreviated)))
+            }
+        }
+    }
+}
+struct StatisticsBucket: Identifiable {
+    let start: Date
+    let end: Date
+    let label: String
+    var id: Date { start }
+    var detail: String {
+        let lastDay = Calendar.current.date(byAdding: .day, value: -1, to: end)!
+        let first = start.formatted(date: .abbreviated, time: .omitted)
+        return Calendar.current.isDate(start, inSameDayAs: lastDay) ? first : first + " – " + lastDay.formatted(date: .abbreviated, time: .omitted)
+    }
+}
+struct StatisticsSummary {
+    let total: TimeInterval
+    let days: Int
+    let activeDays: Int
+    let blocks: Int
+    let longestBlock: TimeInterval
+
+    init(sessions: [Session], from start: Date, to end: Date, now: Date, calendar: Calendar = .current) {
+        let today = calendar.startOfDay(for: now)
+        days = max(1, (calendar.dateComponents([.day], from: calendar.startOfDay(for: start), to: today).day ?? 0) + 1)
+        var total: TimeInterval = 0
+        var activeDays = Set<Date>()
+        var blocks = 0
+        var longest: TimeInterval = 0
+        for session in sessions {
+            let stop = session.actualEnd ?? min(now, session.plannedEnd)
+            let overlapStart = max(start, session.start)
+            let overlapEnd = min(end, stop)
+            let seconds = overlapEnd.timeIntervalSince(overlapStart)
+            guard seconds > 0 else { continue }
+            total += seconds
+            blocks += 1
+            longest = max(longest, seconds)
+            var day = calendar.startOfDay(for: overlapStart)
+            while day < overlapEnd {
+                activeDays.insert(day)
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { break }
+                day = next
+            }
+        }
+        self.total = total
+        self.activeDays = activeDays.count
+        self.blocks = blocks
+        self.longestBlock = longest
+    }
+}
+
 final class Store: ObservableObject {
     @Published var sessions: [Session] = []
     @Published var nextName = ""
@@ -164,16 +242,22 @@ final class Store: ObservableObject {
         guard let path = statePath else { status = "SelfControl unavailable"; readError = "Could not locate SelfControl's settings."; return }
         do {
             let block = try readState(path: path)
-            if block == nil { status = "Ready for your next block"; running = false; return }
+            if block == nil {
+                if status != "Ready for your next block" { status = "Ready for your next block" }
+                if running { running = false }
+                return
+            }
             apply(block!, now: now)
         } catch { status = "Connection unavailable"; readError = "Could not read SelfControl's state. History is preserved; tracking will retry." }
     }
     func apply(_ block: BlockState, now: Date) {
         guard archiveHealthy else { return }
-        readError = nil
+        if readError != nil { readError = nil }
         if block.running {
             guard let end = block.end else { status = "Waiting for SelfControl…"; return }
-            running = true; status = end > now ? "SelfControl block in progress" : "Waiting for SelfControl to finish"
+            if !running { running = true }
+            let message = end > now ? "SelfControl block in progress" : "Waiting for SelfControl to finish"
+            if status != message { status = message }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 if sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
             } else {
@@ -184,7 +268,8 @@ final class Store: ObservableObject {
                 onSessionStarted?(session.id)
             }
         } else {
-            running = false; status = "Ready for your next block"
+            if running { running = false }
+            if status != "Ready for your next block" { status = "Ready for your next block" }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 sessions[i].actualEnd = max(sessions[i].start, min(now, sessions[i].plannedEnd)); save()
             }
@@ -336,6 +421,13 @@ final class Store: ObservableObject {
             }
         }
     }
+    func focus(group: String? = nil, from start: Date, to end: Date, now: Date = Date()) -> TimeInterval {
+        sessions.reduce(0) { total, session in
+            guard group == nil || sameGroup(session.name, group!) else { return total }
+            let stop = session.actualEnd ?? min(now, session.plannedEnd)
+            return total + max(0, min(end, stop).timeIntervalSince(max(start, session.start)))
+        }
+    }
     func focus(group: String, in day: Date, now: Date = Date()) -> TimeInterval {
         let calendar = Calendar.current
         let start = calendar.startOfDay(for: day)
@@ -422,32 +514,6 @@ struct GroupActions: View {
         }.padding(.horizontal, 6).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(hovered ? 0.08 : 0)))
         .animation(.easeOut(duration: 0.15), value: hovered).onHover { hovered = $0 }
-    }
-}
-struct ChartSegment: View {
-    let day: Date
-    let group: String
-    let seconds: TimeInterval
-    let maximum: TimeInterval
-    let color: Color
-    let sessionHovered: Bool
-    @Binding var inspectedDay: Date?
-    @Binding var inspectedGroup: String?
-    var body: some View {
-        ZStack(alignment: .leading) {
-            Rectangle().fill(color.opacity(0.32))
-            Rectangle().fill(color).frame(width: 3)
-        }
-            .brightness(sessionHovered ? -0.16 : 0)
-            .opacity(inspectedDay == day && inspectedGroup == group ? 0.7 : 1)
-            .frame(height: CGFloat(seconds / maximum) * 52)
-            .contentShape(Rectangle())
-            .onHover { over in
-                if over { inspectedDay = day; inspectedGroup = group }
-                else if inspectedDay == day && inspectedGroup == group { inspectedGroup = nil }
-            }
-            .onTapGesture { inspectedDay = day; inspectedGroup = group }
-            .help(group + ": " + durationText(seconds))
     }
 }
 struct GroupEditorRequest: Identifiable {
@@ -568,56 +634,288 @@ private let dashboardBackground = NSColor(name: nil) { appearance in
     return NSColor(calibratedWhite: 0.96, alpha: 1)
 }
 
-private struct DashboardButtonHover: ViewModifier {
-    @State private var hovered = false
-    func body(content: Content) -> some View {
-        content
-            .tint(hovered ? .accentColor : nil)
-            .scaleEffect(hovered ? 1.03 : 1)
-            .animation(.easeOut(duration: 0.15), value: hovered)
-            .onHover { hovered = $0 }
+final class DashboardWindowState: ObservableObject {
+    @Published var visible = false
+    var resize: ((Bool) -> Void)?
+    var wantsLargeWindow = false
+
+    func requestSize(large: Bool) {
+        wantsLargeWindow = large
+        resize?(large)
     }
 }
 
 struct Dashboard: View {
     @ObservedObject var store: Store
+    @ObservedObject var windowState: DashboardWindowState
     let isDemo: Bool
-    @State private var showHistory: Bool
-    init(store: Store, isDemo: Bool = false, previewTimer: Bool = false) {
-        self.store = store
-        self.isDemo = isDemo
-        _showHistory = State(initialValue: isDemo && !previewTimer)
-    }
-    @State private var now = Date()
-    @State private var showGroups = false
+    let previewTimer: Bool
+    @AppStorage("expandedFocusMode") private var expanded = false
+    @AppStorage("showSpotify") private var showSpotify = true
+    @State private var page: Page
+    @State private var range: StatisticsRange
+    @State private var selectedPeriod: Date?
+    @State private var groupFilter: String?
     @State private var groupEditor: GroupEditorRequest?
-    @State private var sessionsExpanded = false
-    @State private var inspectedDay: Date?
-    @State private var inspectedGroup: String?
-    @State private var hoveredSessionGroup: String?
+    @State private var scheduleBlock = false
+    @State private var exportSessions = false
+    @State private var showSettings = false
     @State private var blockMinutes: Double = 35
-    let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-    var remaining: TimeInterval? { store.sessions.first(where: { $0.actualEnd == nil }).map { max(0, $0.plannedEnd.timeIntervalSince(now)) } }
-    var statusColor: Color {
-        guard store.running, let seconds = remaining else { return .secondary }
-        return seconds <= 60 ? .red : seconds <= 300 ? .orange : .green
+
+    private enum Page { case timer, history, groups }
+    private var largeTimer: Bool { isDemo ? previewTimer : expanded }
+    private var useLargeWindow: Bool { page == .history || largeTimer }
+
+    init(store: Store, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool) {
+        self.store = store
+        self.windowState = windowState
+        self.isDemo = isDemo
+        self.previewTimer = previewTimer
+        _page = State(initialValue: isDemo && !previewTimer ? .history : .timer)
+        _range = State(initialValue: isDemo && CommandLine.arguments.contains("--preview-month") ? .month : .week)
     }
-    var remainingText: String {
-        guard let seconds = remaining else { return "" }
-        return countdownText(seconds)
-    }
-    var days: [Date] { (0..<7).reversed().compactMap { Calendar.current.date(byAdding: .day, value: -$0, to: now) } }
-    var groupTotals: [(name: String, seconds: TimeInterval)] {
-        var sums: [(name: String, seconds: TimeInterval)] = []
-        for session in store.sessions {
-            let name = session.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = name.isEmpty ? "Focus session" : name
-            let seconds = max(0, (session.actualEnd ?? min(now, session.plannedEnd)).timeIntervalSince(session.start))
-            if let index = sums.firstIndex(where: { sameGroup($0.name, key) }) { sums[index].seconds += seconds }
-            else { sums.append((name: key, seconds: seconds)) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            switch page {
+            case .timer:
+                if largeTimer {
+                    FocusMode(store: store, minutes: $blockMinutes, musicEnabled: showSpotify || isDemo,
+                              windowActive: windowState.visible, isDemo: isDemo)
+                } else { compactTimer }
+            case .history:
+                TimelineView(.animation(minimumInterval: 30, paused: !store.running || !windowState.visible)) { context in
+                    FocusHistory(store: store, isDemo: isDemo, now: max(context.date, Date()), editGroup: editGroup,
+                                 deleteGroup: deleteGroup, range: $range, selected: $selectedPeriod, groupFilter: $groupFilter)
+                }
+            case .groups:
+                groupManagement
+            }
         }
-        return sums.sorted { $0.seconds > $1.seconds }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: dashboardBackground))
+        .onAppear { windowState.requestSize(large: useLargeWindow) }
+        .onChange(of: useLargeWindow) { windowState.requestSize(large: $0) }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SelfControlTrackerSessionStarted"))) { _ in
+            page = .timer
+        }
+        .sheet(item: $groupEditor) { GroupEditor(store: store, original: $0.original) }
+        .sheet(isPresented: $scheduleBlock) {
+            CalendarPlanSheet(start: Calendar.current.date(byAdding: .hour, value: 1, to: .now) ?? .now,
+                              minutes: Int(blockMinutes))
+        }
+        .sheet(isPresented: $exportSessions) {
+            CalendarExportSheet(store: store)
+        }
     }
+
+    private var toolbar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                navButton("Timer", icon: "timer", destination: .timer)
+                navButton("Statistics", icon: "chart.bar", destination: .history)
+            }
+            Spacer(minLength: 0)
+            if page == .history {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Button { exportSessions = true } label: { Label("Export", systemImage: "square.and.arrow.up") }
+                            .fixedSize()
+                        Button { scheduleBlock = true } label: { Label("Schedule", systemImage: "calendar.badge.plus") }
+                            .fixedSize()
+                    }
+                    HStack(spacing: 6) {
+                        Button { exportSessions = true } label: { Image(systemName: "square.and.arrow.up") }
+                            .accessibilityLabel("Export sessions to Calendar")
+                        Button { scheduleBlock = true } label: { Image(systemName: "calendar.badge.plus") }
+                            .accessibilityLabel("Schedule Block")
+                    }
+                }
+                .disabled(isDemo)
+            }
+            if page == .timer {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Image(systemName: largeTimer ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .frame(width: 20)
+                }
+                .accessibilityLabel(largeTimer ? "Compact" : "Focus Mode")
+                .help(largeTimer ? "Compact" : "Focus Mode")
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(isDemo)
+            }
+            Button {
+                showSettings.toggle()
+            } label: {
+                Image(systemName: "gearshape").frame(width: 20)
+            }
+            .accessibilityLabel("Settings")
+            .help("Settings")
+            .popover(isPresented: $showSettings) {
+                settingsPopover
+            }
+        }
+        .padding(.horizontal, useLargeWindow ? 22 : 10)
+        .padding(.vertical, useLargeWindow ? 12 : 7)
+    }
+
+    private var settingsPopover: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Settings").font(.headline)
+
+            settingsSection("Focus") {
+                Toggle("Expanded Focus Mode", isOn: $expanded)
+                    .onChange(of: expanded) { _ in page = .timer }
+                Toggle("Show Spotify panel", isOn: $showSpotify)
+            }
+
+            settingsSection("SelfControl") {
+                Button {
+                    showSettings = false
+                    openSelfControl()
+                } label: {
+                    Label("Edit blocklist…", systemImage: "list.bullet.rectangle")
+                }
+                .help("Opens SelfControl so you can view or edit the blocked sites.")
+                Button {
+                    showSettings = false
+                    openSelfControl()
+                } label: {
+                    Label(store.running ? "Extend block in SelfControl…" : "Extend block…", systemImage: "goforward.plus")
+                }
+                .disabled(isDemo || !store.running)
+                .help(store.running
+                      ? "SelfControl manages extensions. Open it to add more time to the active block."
+                      : "Start a block first, then extend it from SelfControl.")
+                Text(store.running
+                     ? "Blocks can only be extended from SelfControl while one is running."
+                     : "Start a block from the timer, then extend it in SelfControl if you need more time.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            settingsSection("Spotify") {
+                if showSpotify {
+                    Button(SpotifyAPI.isSignedIn ? "Queue account…" : "Connect queue…") {
+                        showSettings = false
+                        NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSpotifyAccount"), object: nil)
+                    }
+                    .help("Sign in with Spotify Web API to show the upcoming queue.")
+                } else {
+                    Text("Turn on the Spotify panel to connect queue access.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            settingsSection("Organization", showsDivider: false) {
+                Button("Manage groups") { page = .groups; showSettings = false }
+                Button {
+                    showSettings = false
+                    page = .history
+                    exportSessions = true
+                } label: {
+                    Label("Export sessions…", systemImage: "square.and.arrow.up")
+                }
+                .disabled(isDemo)
+            }
+        }
+        .toggleStyle(.checkbox)
+        .padding(16)
+        .frame(width: 280, alignment: .leading)
+    }
+
+    private func settingsSection<Content: View>(_ title: String, showsDivider: Bool = true, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            content()
+            if showsDivider { Divider().padding(.top, 4) }
+        }
+    }
+
+    private func navButton(_ title: String, icon: String, destination: Page) -> some View {
+        Button { page = destination } label: {
+            Label(title, systemImage: icon)
+                .font(.callout.weight(page == destination ? .semibold : .regular))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(page == destination ? Color.primary.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(page == destination ? .isSelected : [])
+    }
+
+    private var compactTimer: some View {
+        VStack(spacing: 10) {
+            if store.running, let session = store.sessions.first(where: { $0.actualEnd == nil }) {
+                HStack(spacing: 6) {
+                    Circle().fill(store.displayColor(session.name)).frame(width: 8, height: 8)
+                    Text(session.name == "Focus session" ? "No group" : session.name).lineLimit(1)
+                    SessionGroupButton(store: store, session: session)
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                TimelineView(.animation(minimumInterval: 1, paused: !windowState.visible)) { context in
+                    let seconds = session.plannedEnd.timeIntervalSince(context.date)
+                    Text(countdownText(seconds))
+                        .font(.system(size: 42)).monospacedDigit().lineLimit(1)
+                }
+            } else {
+                Text(store.status).font(.headline)
+                BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
+            }
+            if let error = store.readError {
+                Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
+            }
+            HStack(spacing: 12) {
+                Button("Open SelfControl") { openSelfControl() }
+                Button("Groups") { page = .groups }
+            }
+            .padding(.top, 4)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var groupManagement: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Groups").font(.title2.weight(.semibold))
+                Spacer()
+                Button("New Group") { groupEditor = GroupEditorRequest(original: nil) }
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(store.groups(), id: \.self) { name in
+                        GroupActions(name: name, duration: nil, color: store.displayColor(name),
+                                     rename: { editGroup(name) }, remove: { deleteGroup(name) })
+                        Divider()
+                    }
+                    if store.groups().isEmpty {
+                        Text("Create a group to track focus time by subject.")
+                            .foregroundStyle(.secondary).padding(.vertical, 20)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 670)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private func openSelfControl() {
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: NSHomeDirectory() + "/Applications/SelfControl.app"),
+                                           configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    private func editGroup(_ name: String) { groupEditor = GroupEditorRequest(original: name) }
+
     private func deleteGroup(_ name: String) {
         let alert = NSAlert()
         alert.messageText = "Delete this group?"
@@ -625,161 +923,21 @@ struct Dashboard: View {
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
-            do { try store.deleteGroup(name) }
-            catch { let errorAlert = NSAlert(error: error); errorAlert.runModal() }
+            do {
+                try store.deleteGroup(name)
+                if groupFilter == name { groupFilter = nil }
+            } catch { NSAlert(error: error).runModal() }
         }
-    }
-    var body: some View {
-        VStack(spacing: 10) {
-            if showGroups {
-                HStack {
-                    Button("Back") { showGroups = false }
-                    Spacer()
-                    Text("Groups").font(.headline)
-                    Spacer()
-                    Button("New") { groupEditor = GroupEditorRequest(original: nil) }
-                }
-                if store.groups().isEmpty {
-                    Spacer(); Text("No groups yet").foregroundColor(.secondary); Spacer()
-                } else {
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            ForEach(store.groups(), id: \.self) { name in
-                                GroupActions(name: name, duration: nil, color: store.displayColor(name), rename: { groupEditor = GroupEditorRequest(original: name) }, remove: { deleteGroup(name) })
-                                Divider()
-                            }
-                        }
-                    }
-                }
-            } else if showHistory {
-                HStack {
-                    Button("Done") { showHistory = false }
-                    Spacer()
-                    Text(isDemo ? "Statistics · Example data" : "Statistics").font(.headline)
-                    Spacer()
-                    Text("\(store.sessions.count) sessions").font(.caption).foregroundColor(.secondary)
-                }
-                let values = days.map { store.focus(in: $0, now: now) }
-                let maximum = max(values.max() ?? 0, 3600)
-                HStack(alignment: .bottom, spacing: 8) {
-                    ForEach(Array(days.enumerated()), id: \.offset) { index, day in
-                        VStack(spacing: 3) {
-                            Text(durationText(values[index])).font(.caption2).foregroundColor(.secondary)
-                            VStack(spacing: 0) {
-                                ForEach(store.groups() + ["Focus session"], id: \.self) { group in
-                                    let seconds = store.focus(group: group, in: day, now: now)
-                                    if seconds > 0 {
-                                        ChartSegment(day: day, group: group, seconds: seconds, maximum: maximum, color: sameGroup(group, "Focus session") ? .secondary : store.displayColor(group), sessionHovered: hoveredSessionGroup.map { sameGroup($0, group) } ?? false, inspectedDay: $inspectedDay, inspectedGroup: $inspectedGroup)
-                                    }
-                                }
-                            }.frame(height: max(3, CGFloat(values[index] / maximum) * 52), alignment: .bottom)
-                             .background(Color.secondary.opacity(values[index] == 0 ? 0.15 : 0))
-                             .clipShape(RoundedRectangle(cornerRadius: 2))
-                            Text(day.formatted(.dateTime.weekday(.abbreviated))).font(.caption2).foregroundColor(.secondary)
-                        }.frame(maxWidth: .infinity).padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(inspectedDay == day ? 0.08 : 0)))
-                        .contentShape(Rectangle())
-                        .onHover { over in if over { inspectedDay = day } else if inspectedDay == day { inspectedDay = nil; inspectedGroup = nil } }
-                        .onTapGesture { inspectedDay = day }
-                        .help(day.formatted(date: .abbreviated, time: .omitted) + ": " + durationText(values[index]))
-                        .animation(.easeOut(duration: 0.15), value: inspectedDay)
-                    }
-                }.frame(height: 85, alignment: .bottom)
-                if let day = inspectedDay, let group = inspectedGroup {
-                    let seconds = store.focus(group: group, in: day, now: now)
-                    Text(day.formatted(date: .abbreviated, time: .omitted) + " · " + group + ": " + durationText(seconds))
-                        .font(.caption).foregroundColor(.secondary).lineLimit(2)
-                } else if let day = inspectedDay {
-                    Text(day.formatted(date: .abbreviated, time: .omitted) + " · " + durationText(store.focus(in: day, now: now)))
-                        .font(.caption).foregroundColor(.secondary)
-                } else {
-                    Text("Hover over a segment for details").font(.caption).foregroundColor(.secondary)
-                }
-                if store.sessions.isEmpty {
-                    Spacer(); Text("No sessions yet").foregroundColor(.secondary); Spacer()
-                } else {
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            HStack { Text("Subjects / Groups").fontWeight(.semibold); Spacer() }.padding(.vertical, 8)
-                            ForEach(groupTotals.filter { !sameGroup($0.name, "Focus session") }, id: \.name) { group in
-                                GroupActions(name: group.name, duration: durationText(group.seconds), color: store.displayColor(group.name), rename: { groupEditor = GroupEditorRequest(original: group.name) }, remove: { deleteGroup(group.name) })
-                            }
-                            Divider().padding(.vertical, 8)
-                            DisclosureGroup("Sessions (\(store.sessions.count))", isExpanded: $sessionsExpanded) {
-                            ForEach(store.sessions) { s in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(s.name).fontWeight(.medium).lineLimit(1).help(s.name)
-                                        Text(sessionTimeText(s)).font(.caption).foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    Text(durationText((s.actualEnd ?? min(now, s.plannedEnd)).timeIntervalSince(s.start))).monospacedDigit().foregroundColor(.secondary)
-                                    SessionGroupButton(store: store, session: s)
-                                }.padding(.vertical, 8)
-                                .onHover { over in
-                                    if over { hoveredSessionGroup = s.name }
-                                    else if hoveredSessionGroup == s.name { hoveredSessionGroup = nil }
-                                }
-                                Divider()
-                            }
-                            }.padding(.vertical, 4)
-                        }
-                    }
-                }
-            } else {
-                Spacer()
-                if !store.running {
-                    HStack(spacing: 6) {
-                        Circle().fill(statusColor).frame(width: 7, height: 7)
-                        Text("Ready for your next block")
-                    }
-                    Text(Int(blockMinutes) >= 60 ? durationText(blockMinutes * 60) : "\(Int(blockMinutes)) minutes").font(.callout).monospacedDigit()
-                    Slider(value: $blockMinutes, in: 5...300, step: 5).frame(maxWidth: .infinity).disabled(store.startingBlock)
-                    Button(store.startingBlock ? "Starting…" : "Start Block") { store.startBlock(minutes: Int(blockMinutes)) }
-                        .disabled(store.startingBlock).keyboardShortcut(.defaultAction)
-                }
-                if store.running && remaining != nil {
-                    if let session = store.sessions.first(where: { $0.actualEnd == nil }) {
-                        let name = session.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        HStack(spacing: 6) {
-                            Circle().fill(sameGroup(name, "Focus session") ? Color.secondary : store.displayColor(name)).frame(width: 8, height: 8)
-                            Text(name.isEmpty || sameGroup(name, "Focus session") ? "No group" : name).lineLimit(1)
-                            SessionGroupButton(store: store, session: session)
-                        }.font(.callout).foregroundColor(.secondary)
-                    }
-                    Text(remainingText)
-                        .font(.system(size: 42, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                }
-                if let error = store.readError { Text(error).font(.caption).foregroundColor(.red) }
-                HStack(spacing: 12) {
-                    Button("Open SelfControl") { NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: NSHomeDirectory() + "/Applications/SelfControl.app"), configuration: NSWorkspace.OpenConfiguration()) }
-                        .modifier(DashboardButtonHover())
-                    Button("Groups") { showGroups = true }
-                        .modifier(DashboardButtonHover())
-                    Button("View Statistics") { showHistory = true }
-                        .modifier(DashboardButtonHover())
-                }.padding(.top, 4)
-                Spacer()
-            }
-        }.padding(16).frame(minWidth: 360, maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
-        .background(Color(nsColor: dashboardBackground))
-        .onReceive(clock) { now = $0 }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SelfControlTrackerSessionStarted"))) { _ in
-            showHistory = false
-            showGroups = false
-        }
-        .sheet(item: $groupEditor) { request in GroupEditor(store: store, original: request.original) }
     }
 }
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store: Store
     let isDemo: Bool
     let previewTimer: Bool
+    let windowState = DashboardWindowState()
     var window: NSWindow!
+    private var largeWindow = false
+    private var compactFrame: NSRect?
     var statusItem: NSStatusItem?
     override init() {
         let timerDemo = CommandLine.arguments.contains("--preview-timer") || CommandLine.arguments.contains("--export-timer")
@@ -801,7 +959,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if timerDemo {
                 let now = Date()
-                exampleStore.sessions = [Session(name: "Example", start: now.addingTimeInterval(-45), plannedEnd: now.addingTimeInterval(15))]
+                exampleStore.sessions = [Session(name: "Example", start: now.addingTimeInterval(-510), plannedEnd: now.addingTimeInterval(1590))]
                 exampleStore.running = true
             }
             store = exampleStore
@@ -816,10 +974,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "SelfControl Tracker"; window.center(); window.delegate = self; window.isReleasedWhenClosed = false
         window.backgroundColor = dashboardBackground
         window.isOpaque = true
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.titlebarAppearsTransparent = true
         if isDemo { window.appearance = NSAppearance(named: .darkAqua) }
-        let hostingView = NSHostingView(rootView: Dashboard(store: store, isDemo: isDemo, previewTimer: previewTimer))
+        let hostingView = NSHostingView(rootView: Dashboard(store: store, windowState: windowState, isDemo: isDemo, previewTimer: previewTimer))
         hostingView.sizingOptions = []
+        windowState.resize = { [weak self] in self?.resizeWindow(large: $0) }
         window.contentView = hostingView
         window.contentMinSize = NSSize(width: 360, height: 220)
         if !isDemo {
@@ -883,19 +1043,95 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
-    @objc func showWindow() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    @objc func showWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        setWindowVisible(true)
+    }
     @objc func toggleWindow() { if window.isVisible && window.isKeyWindow { window.close() } else { showWindow() } }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
-    func windowWillClose(_ notification: Notification) { NSApp.setActivationPolicy(.accessory) }
+    private func resizeWindow(large: Bool) {
+        guard large != largeWindow, !window.styleMask.contains(.fullScreen) else { return }
+        largeWindow = large
+        if large {
+            compactFrame = window.frame
+            let available = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
+            let margin: CGFloat = isDemo ? 44 : 28
+            let frame = available.insetBy(dx: margin, dy: margin)
+            window.setFrame(frame, display: window.isVisible)
+        } else if let compactFrame {
+            window.setFrame(compactFrame, display: window.isVisible)
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
+        setWindowVisible(visible)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        resizeWindow(large: windowState.wantsLargeWindow)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { setWindowVisible(true) }
+    func windowDidMiniaturize(_ notification: Notification) { setWindowVisible(false) }
+    func windowDidDeminiaturize(_ notification: Notification) { setWindowVisible(true) }
+
+    private func setWindowVisible(_ visible: Bool) {
+        if windowState.visible != visible { windowState.visible = visible }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        setWindowVisible(false)
+        NSApp.setActivationPolicy(.accessory)
+    }
 }
 if CommandLine.arguments.contains("--self-test") {
     precondition(countdownText(15) == "00:00:15")
     precondition(countdownText(61) == "00:01:01")
     precondition(countdownText(3601) == "01:00:01")
+    let sample = SpotifyDesktop.parseSnapshot(#"{"playing", "Track, with \"quotes\"", "Artist", "Album", "spotify:track:1xt1TX045OgURfw0MAcVNF", "", 241000, 10.5}"#)
+    precondition(sample?.track?.title == #"Track, with "quotes""# && sample?.track?.duration == 241 && sample?.playing == true)
+    precondition(SpotifyDesktop.parseSnapshot(#"{"stopped", "", "", "", "", "", 0, 0}"#)?.state == "stopped")
+    let verifier = "sample-code-verifier-value-0123456789abcdef"
+    precondition(SpotifyAPI.codeChallenge(for: verifier) == "0lncBWiFW8HaG5_bW4kIreuqqvDvFxqWmiOQvrgzkkc")
+    precondition(SpotifyAPI.authorizationURL(clientID: "client", verifier: verifier, state: "state")?.absoluteString.contains("code_challenge_method=S256") == true)
+    let queueJSON = Data(#"{"currently_playing":{"type":"track","name":"Now","uri":"spotify:track:now","duration_ms":120000,"artists":[{"name":"A"}],"album":{"name":"Alb","images":[{"url":"https://example.com/a.jpg"}]}},"queue":[{"type":"track","name":"Next","uri":"spotify:track:next","duration_ms":180000,"artists":[{"name":"B"},{"name":"C"}],"album":{"name":"","images":[]}},{"type":"episode","name":"Skip me","uri":"spotify:episode:1"}]}"#.utf8)
+    let queue = try! SpotifyAPI.parseQueue(queueJSON)
+    precondition(queue.currentlyPlaying?.title == "Now" && queue.currentlyPlaying?.duration == 120)
+    precondition(queue.upcoming.count == 1 && queue.upcoming[0].artist == "B, C" && queue.upcoming[0].uri == "spotify:track:next")
+    let date = Date(timeIntervalSince1970: 0)
+    let title = "Read, write; review\n" + String(repeating: "é", count: 52)
+    let event = FocusCalendarEvent(id: UUID(), title: title, start: date, end: date.addingTimeInterval(1800))
+    precondition(event.ics.contains("DTSTART:19700101T000000Z\r\nDTEND:19700101T003000Z"))
+    precondition(event.ics.replacingOccurrences(of: "\r\n ", with: "").contains(#"SUMMARY:Read\, write\; review\n"#))
+    precondition(event.ics.components(separatedBy: "\r\n").allSatisfy { $0.utf8.count <= 75 })
+    let second = FocusCalendarEvent(id: UUID(), title: "Math", start: date.addingTimeInterval(3600), end: date.addingTimeInterval(5400))
+    let exported = FocusCalendarEvent.calendar(events: [event, second])
+    precondition(exported.components(separatedBy: "BEGIN:VEVENT").count == 3)
+    precondition(exported.contains("SUMMARY:Math"))
+
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
     let s = Store(path: nil, archiveURL: path, startTimer: false)
     let start = Date(timeIntervalSince1970: 1800000000); let end = start.addingTimeInterval(3600)
+    for range in StatisticsRange.allCases {
+        let buckets = range.buckets(now: start)
+        precondition(buckets.count == (range == .week ? 7 : range == .month ? 28 : 12))
+        precondition(buckets.last!.start <= start && buckets.last!.end > start)
+        precondition(zip(buckets, buckets.dropFirst()).allSatisfy { $0.end == $1.start })
+    }
+    let calendar = Calendar.current
+    let today = calendar.startOfDay(for: start)
+    let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+    let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
+    let crossing = Session(name: "Study", start: yesterday.addingTimeInterval(-1800), plannedEnd: yesterday.addingTimeInterval(1800), actualEnd: yesterday.addingTimeInterval(1800))
+    let ongoing = Session(name: "Study", start: today.addingTimeInterval(3600), plannedEnd: today.addingTimeInterval(10800))
+    let summary = StatisticsSummary(sessions: [crossing, ongoing], from: yesterday, to: tomorrow, now: today.addingTimeInterval(7200), calendar: calendar)
+    precondition(summary.days == 2 && summary.activeDays == 2 && summary.blocks == 2)
+    precondition(summary.total == 5400 && summary.longestBlock == 3600)
+    let emptySummary = StatisticsSummary(sessions: [], from: yesterday, to: tomorrow, now: today, calendar: calendar)
+    precondition(emptySummary.total == 0 && emptySummary.activeDays == 0 && emptySummary.blocks == 0)
     var prompts = 0; s.onSessionStarted = { _ in prompts += 1 }
     s.nextName = "Study"; s.apply(BlockState(running: true, end: end), now: start)
     precondition(s.sessions.count == 1 && s.sessions[0].name == "Study")
@@ -979,6 +1215,7 @@ if CommandLine.arguments.contains("--self-test") {
     let splitStart = Calendar.current.date(byAdding: .hour, value: 12, to: Calendar.current.startOfDay(for: start))!
     splitStore.sessions = [Session(name: "Study A", start: splitStart, plannedEnd: splitStart.addingTimeInterval(1200), actualEnd: splitStart.addingTimeInterval(1200)), Session(name: "Study B", start: splitStart, plannedEnd: splitStart.addingTimeInterval(1800), actualEnd: splitStart.addingTimeInterval(1800))]
     precondition(splitStore.focus(group: "Study A", in: splitStart) == 1200 && splitStore.focus(group: "Study B", in: splitStart) == 1800)
+    precondition(splitStore.focus(group: "Study A", from: splitStart.addingTimeInterval(600), to: splitStart.addingTimeInterval(1500)) == 600)
     let completed = splitStore.sessions[0]
     let dailyTotal = splitStore.focus(in: splitStart)
     splitStore.groupColors = ["Study A": 2, "Study B": 1]
