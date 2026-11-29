@@ -46,7 +46,7 @@ jobs:
             -framework Security \
             -framework UniformTypeIdentifiers
       - name: Self-test
-        run: "$RUNNER_TEMP/focus-helper" --self-test
+        run: '"$RUNNER_TEMP/focus-helper" --self-test'
 
   extension:
     name: Raycast
