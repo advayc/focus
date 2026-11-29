@@ -129,8 +129,12 @@ enum LyricsCatalog {
     }
 
     static func parsePetitWordSync(_ xml: String) -> [SyncedLyricLine] {
+        guard let expression = try? NSRegularExpression(pattern: #"<line(?:\s[^>]*)?>([\s\S]*?)</line>"#) else { return [] }
         var lines: [SyncedLyricLine] = []
-        for (index, part) in xml.components(separatedBy: "<line").dropFirst().enumerated() {
+        let range = NSRange(xml.startIndex..., in: xml)
+        for (index, match) in expression.matches(in: xml, range: range).enumerated() {
+            guard let body = Range(match.range(at: 1), in: xml) else { continue }
+            let part = String(xml[body])
             guard let text = xmlValue(part, tag: "linestring"),
                   let stamp = xmlValue(part, tag: "starttime"),
                   let milliseconds = Double(stamp) else { continue }
