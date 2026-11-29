@@ -674,6 +674,11 @@ struct Dashboard: View {
     @AppStorage("spotifyAlbumTint") private var spotifyAlbumTint = true
     @AppStorage("spotifyLargeArtwork") private var spotifyLargeArtwork = false
     @AppStorage("spotifyCenterLyrics") private var spotifyCenterLyrics = false
+    @AppStorage("focusTimerPosition") private var focusTimerPosition = 50.0
+    @AppStorage("focusSpotifyGap") private var focusSpotifyGap = 8.0
+    @AppStorage("focusBottomSpotifyGap") private var focusBottomSpotifyGap = 16.0
+    @AppStorage("focusDialScale") private var focusDialScale = 100.0
+    @AppStorage("focusSpotifyWidth") private var focusSpotifyWidth = 100.0
     @State private var page: Page
     @State private var range: StatisticsRange
     @State private var selectedPeriod: Date?
@@ -682,6 +687,7 @@ struct Dashboard: View {
     @State private var scheduleBlock = false
     @State private var exportSessions = false
     @State private var showSettings = false
+    @State private var showLayoutControls = false
     @State private var showBlocklist = false
     @State private var blockMinutes: Double = 35
 
@@ -770,6 +776,63 @@ struct Dashboard: View {
                 .disabled(isDemo)
             }
             if page == .timer {
+                let showsMusic = showSpotify || isDemo
+                let stacksMusic = showsMusic && (spotifyPosition == "bottom" || spotifyPosition == "center")
+                if largeTimer {
+                    Button { showLayoutControls.toggle() } label: {
+                        Label("Layout", systemImage: "slider.horizontal.3")
+                    }
+                    .help("Adjust the timer and Spotify layout")
+                    .buttonHover()
+                    .popover(isPresented: $showLayoutControls) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if stacksMusic {
+                                Slider(value: $focusTimerPosition, in: 20...80) {
+                                    Text("Timer position")
+                                } minimumValueLabel: {
+                                    Text("Higher")
+                                } maximumValueLabel: {
+                                    Text("Lower")
+                                }
+                            }
+                            Slider(value: $focusDialScale, in: 60...140, step: 5) {
+                                Text("Dial size")
+                            }
+                            .accessibilityValue("\(Int(focusDialScale)) percent")
+                            if stacksMusic {
+                                Slider(value: spotifyPosition == "bottom" ? $focusBottomSpotifyGap : $focusSpotifyGap,
+                                       in: 0...120) {
+                                    Text("Spotify gap")
+                                }
+                                Slider(value: $focusSpotifyWidth, in: 60...140, step: 5) {
+                                    Text("Spotify width")
+                                }
+                                .accessibilityValue("\(Int(focusSpotifyWidth)) percent")
+                            } else if showsMusic {
+                                Slider(value: $spotifySplit, in: 30...70) {
+                                    Text("Timer width")
+                                }
+                                .accessibilityValue("\(Int(spotifySplit)) percent")
+                            }
+                            Button("Reset Layout") {
+                                focusDialScale = 100
+                                if stacksMusic {
+                                    focusTimerPosition = 50
+                                    focusSpotifyWidth = 100
+                                    if spotifyPosition == "bottom" {
+                                        focusBottomSpotifyGap = 16
+                                    } else {
+                                        focusSpotifyGap = 8
+                                    }
+                                } else if showsMusic {
+                                    spotifySplit = 50
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .frame(width: 320)
+                    }
+                }
                 Button {
                     expanded.toggle()
                 } label: {

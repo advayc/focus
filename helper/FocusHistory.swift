@@ -252,15 +252,17 @@ struct FocusHistory: View {
             VStack(spacing: 2) {
                 ForEach(active, id: \.group) { item in
                     let dimmed = groupFilter != nil && groupFilter != item.group
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(color(for: item.group).opacity(dimmed ? 0.18 : 0.78))
+                    let tint = color(for: item.group)
+                    let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    shape
+                        .fill(tint.opacity(dimmed ? 0.10 : 0.26))
                         .frame(height: max(10, CGFloat(item.seconds / scale) * height))
                         .overlay(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(color(for: item.group).opacity(dimmed ? 0.4 : 1))
+                            Rectangle()
+                                .fill(tint.opacity(dimmed ? 0.35 : 1))
                                 .frame(width: 4)
-                                .padding(.vertical, 4)
                         }
+                        .clipShape(shape)
                 }
             }
         }

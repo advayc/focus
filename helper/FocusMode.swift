@@ -14,13 +14,14 @@ struct BlockStartControls: View {
                 Text(durationText(minutes * 60)).monospacedDigit()
             }
             .font(.callout)
+            // No `step:` — macOS draws a tick for every step, and 1-minute
+            // ticks across a multi-hour range render as a solid hairline.
             Slider(
                 value: Binding(
                     get: { minutes },
                     set: { minutes = Self.clamp($0) }
                 ),
-                in: Double(minBlockMinutes)...Double(maxBlockMinutes),
-                step: 1
+                in: Double(minBlockMinutes)...Double(maxBlockMinutes)
             )
             .accessibilityLabel("Block length")
             .accessibilityValue("\(Int(minutes)) minutes")
@@ -109,6 +110,11 @@ struct FocusMode: View {
     @AppStorage("spotifyPosition") private var spotifyPosition = "bottom"
     @AppStorage("spotifySplit") private var spotifySplit = 50.0
     @AppStorage("spotifyCenterLyrics") private var spotifyCenterLyrics = false
+    @AppStorage("focusTimerPosition") private var timerPosition = 50.0
+    @AppStorage("focusSpotifyGap") private var spotifyGap = 8.0
+    @AppStorage("focusBottomSpotifyGap") private var bottomSpotifyGap = 16.0
+    @AppStorage("focusDialScale") private var dialScale = 100.0
+    @AppStorage("focusSpotifyWidth") private var spotifyWidth = 100.0
 
     private var activeSession: Session? {
         guard store.running else { return nil }
@@ -117,20 +123,16 @@ struct FocusMode: View {
 
     var body: some View {
         GeometryReader { geometry in
-            ScrollView {
-                VStack(spacing: 0) {
-                    if musicEnabled {
-                        splitLayout(width: geometry.size.width, height: geometry.size.height)
-                    } else {
-                        timerSection(diameter: min(324, max(208, geometry.size.height * 0.46)))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.top, 8)
-                    }
+            Group {
+                if musicEnabled {
+                    splitLayout(width: geometry.size.width, height: geometry.size.height)
+                } else {
+                    timerSection(diameter: scaledDial(min(324, max(208, geometry.size.height * 0.46)), width: geometry.size.width - 44))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.horizontal, 22)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: geometry.size.height)
             }
+            .padding(.horizontal, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -138,57 +140,75 @@ struct FocusMode: View {
         // Horizontal padding is applied by the parent, so pane math must use the inset width.
         let available = max(0, width - 44)
         if spotifyPosition == "bottom" {
-            VStack(spacing: 12) {
-                Spacer(minLength: 4)
-                timerSection(diameter: min(280, max(208, height * 0.34)))
-                    .frame(maxWidth: .infinity)
-                Spacer(minLength: 8)
-                spotifyPanel(width: min(760, available), lyricsPlacement: .below)
-                    .frame(maxWidth: min(760, available))
-                    .frame(minHeight: 180)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: height - 16)
+            verticalTimerAndSpotify(
+                height: height,
+                diameter: scaledDial(min(280, max(208, height * 0.34)), width: available),
+                panelWidth: scaledPanelWidth(760, available: available),
+                lyricsPlacement: .below,
+                timerPosition: timerPosition,
+                spacing: bottomSpotifyGap
+            )
         } else if spotifyPosition == "center" {
             let sideLyrics = spotifyCenterLyrics
-            let panelWidth = min(sideLyrics ? 920 : 660, max(280, available))
-            VStack(spacing: 12) {
-                Spacer(minLength: 4)
-                timerSection(diameter: min(300, max(208, height * 0.38)))
-                    .frame(maxWidth: .infinity)
-                Spacer(minLength: 8)
-                spotifyPanel(
-                    width: panelWidth,
-                    lyricsPlacement: sideLyrics ? .trailing : .below
-                )
-                .frame(maxWidth: panelWidth)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: height - 16)
+            let panelWidth = scaledPanelWidth(sideLyrics ? 920 : 660, available: available)
+            let diameter = scaledDial(min(300, max(208, height * 0.38)), width: available)
+            verticalTimerAndSpotify(
+                height: height,
+                diameter: diameter,
+                panelWidth: panelWidth,
+                lyricsPlacement: sideLyrics ? .trailing : .below,
+                timerPosition: timerPosition,
+                spacing: spotifyGap
+            )
         } else {
             let widths = Self.sidePaneWidths(total: available, split: spotifySplit)
+            let diameter = scaledDial(min(300, max(208, height * 0.42)), width: widths.timer)
             HStack(spacing: 0) {
                 if spotifyPosition == "left" {
                     spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
                     splitDivider(width: available, timerIsLeft: false)
-                    timerSection(diameter: min(300, max(208, height * 0.42)))
+                    timerSection(diameter: diameter)
                         .frame(width: widths.timer)
+                        .frame(maxHeight: .infinity)
                 } else {
-                    timerSection(diameter: min(300, max(208, height * 0.42)))
+                    timerSection(diameter: diameter)
                         .frame(width: widths.timer)
+                        .frame(maxHeight: .infinity)
                     splitDivider(width: available, timerIsLeft: true)
                     spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .frame(height: height - 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+    }
+
+    private func scaledDial(_ diameter: CGFloat, width: CGFloat) -> CGFloat {
+        min(max(0, width), diameter * dialScale / 100)
+    }
+
+    private func scaledPanelWidth(_ width: CGFloat, available: CGFloat) -> CGFloat {
+        min(available, max(min(360, width), width * spotifyWidth / 100))
+    }
+
+    private func verticalTimerAndSpotify(height: CGFloat, diameter: CGFloat, panelWidth: CGFloat,
+                                         lyricsPlacement: SpotifyLyricsPlacement,
+                                         timerPosition: Double, spacing: CGFloat) -> some View {
+        ScrollView {
+            CenteredFocusLayout(viewportHeight: height, dialDiameter: diameter,
+                                timerPosition: timerPosition, spacing: spacing) {
+                timerSection(diameter: diameter)
+                    .fixedSize(horizontal: false, vertical: true)
+                spotifyPanel(width: panelWidth, lyricsPlacement: lyricsPlacement)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
         }
     }
 
     private func spotifyPanel(width: CGFloat, lyricsPlacement: SpotifyLyricsPlacement) -> some View {
         SpotifyPanel(active: windowActive, isDemo: isDemo, lyricsPlacement: lyricsPlacement)
             .frame(width: max(0, width), alignment: .topLeading)
-            .frame(maxHeight: heightLimit)
+            .frame(maxHeight: heightLimit, alignment: .top)
             .clipped()
     }
 
@@ -227,6 +247,34 @@ struct FocusMode: View {
                 Text(error).foregroundStyle(.red).font(.callout).multilineTextAlignment(.center)
             }
         }
+    }
+}
+
+private struct CenteredFocusLayout: Layout {
+    let viewportHeight: CGFloat
+    let dialDiameter: CGFloat
+    let timerPosition: Double
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let childProposal = ProposedViewSize(width: proposal.width, height: nil)
+        let timer = subviews[0].sizeThatFits(childProposal)
+        let spotify = subviews[1].sizeThatFits(childProposal)
+        return CGSize(width: proposal.width ?? max(timer.width, spotify.width),
+                      height: max(viewportHeight, timer.height + spacing + spotify.height + 24))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let childProposal = ProposedViewSize(width: bounds.width, height: nil)
+        let timerHeight = subviews[0].sizeThatFits(childProposal).height
+        let spotifyHeight = subviews[1].sizeThatFits(childProposal).height
+        let preferredTop = bounds.minY + viewportHeight * timerPosition / 100 - dialDiameter / 2
+        let lastFittingTop = bounds.maxY - timerHeight - spacing - spotifyHeight - 12
+        let top = max(bounds.minY + 12, min(preferredTop, lastFittingTop))
+
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: top), anchor: .top, proposal: childProposal)
+        subviews[1].place(at: CGPoint(x: bounds.midX, y: top + timerHeight + spacing),
+                          anchor: .top, proposal: childProposal)
     }
 }
 

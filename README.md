@@ -4,12 +4,12 @@ Focus is a macOS menu-bar app that blocks distracting websites and apps while yo
 
 <p align="center">
   <a href="media/focus-demo.mp4">
-    <img src="media/focus-demo.gif" alt="A guided walkthrough of starting a Focus block, playing Spotify, and reviewing statistics" width="900">
+    <img src="media/focus-demo.gif" alt="The current Focus timer with Spotify, followed by weekly statistics and the monthly activity calendar" width="900">
   </a>
 </p>
 
 <p align="center">
-  <a href="media/focus-demo.mp4">Watch the full demo video</a>
+  <a href="media/focus-demo.mp4">Watch the original demo video</a>
 </p>
 
 ## Install
