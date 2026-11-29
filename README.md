@@ -3,7 +3,13 @@
 Focus is a macOS menu-bar app that blocks distracting websites and apps while you work. Set a timer, name your session, and see your progress over time. Your history stays on your Mac; Raycast integration is optional.
 
 <p align="center">
-  <img src="media/focus-demo.gif" alt="A guided walkthrough of starting a Focus block, playing Spotify, and reviewing statistics" width="900">
+  <a href="media/focus-demo.mp4">
+    <img src="media/focus-demo.gif" alt="A guided walkthrough of starting a Focus block, playing Spotify, and reviewing statistics" width="900">
+  </a>
+</p>
+
+<p align="center">
+  <a href="media/focus-demo.mp4">Watch the full demo video</a>
 </p>
 
 ## Install

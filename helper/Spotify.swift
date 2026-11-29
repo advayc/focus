@@ -655,13 +655,20 @@ enum AlbumTint {
     }
 }
 
+enum SpotifyLyricsPlacement {
+    case below
+    case trailing
+}
+
 struct SpotifyPanel: View {
     let active: Bool
     let isDemo: Bool
+    var lyricsPlacement: SpotifyLyricsPlacement = .below
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("spotifyConnected") private var connected = false
     @AppStorage("spotifyAlbumTint") private var albumTintEnabled = true
     @AppStorage("spotifyLargeArtwork") private var largeArtwork = false
+    @AppStorage("spotifyCenterLyrics") private var centerLyricsPreferred = false
     @StateObject private var controller = SpotifyController()
     @State private var showLyrics = false
     @State private var showQueue = false
@@ -694,17 +701,94 @@ struct SpotifyPanel: View {
     }
 
     var body: some View {
+        Group {
+            if lyricsPlacement == .trailing, showLyrics, let playback, let track = playback.track {
+                HStack(alignment: .top, spacing: 16) {
+                    panelContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    SpotifyLyricsPanel(
+                        track: track,
+                        playback: playback,
+                        active: active,
+                        isDemo: isDemo,
+                        seek: { controller.perform(.seek($0)) }
+                    )
+                    .padding(18)
+                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background {
+                        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        shape.fill(.ultraThinMaterial)
+                            .background { shape.fill(Color.primary.opacity(0.035)) }
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+                }
+            } else {
+                panelContent
+            }
+        }
+        .task(id: activity) { await load() }
+        .task(id: canvasKey) { await loadCanvas() }
+        .onDisappear { controller.setActive(false) }
+        .onChange(of: controller.playback != nil) { if $0 { connected = true } }
+        .onChange(of: playback?.track?.uri) { _ in
+            if playback?.track == nil {
+                showLyrics = false
+            } else if lyricsPlacement == .trailing && centerLyricsPreferred {
+                showLyrics = true
+            }
+        }
+        .onChange(of: lyricsPlacement) { placement in
+            if placement == .trailing && centerLyricsPreferred && playback?.track != nil {
+                showLyrics = true
+            }
+        }
+        .onAppear {
+            if lyricsPlacement == .trailing && centerLyricsPreferred && playback?.track != nil {
+                showLyrics = true
+            }
+        }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
+            guard active, connected, !isDemo else { return }
+            if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
+                controller.apply(notice)
+            } else {
+                controller.requestRefresh()
+            }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
+            guard active, connected, !isDemo,
+                  (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == SpotifyDesktop.identifier else { return }
+            Task { await controller.refresh() }
+        }
+        .sheet(isPresented: $showQueue) { SpotifyQueueSheet(isDemo: isDemo) }
+        .sheet(isPresented: $showSpotifyAccount) {
+            SpotifyAccountSheet(onSignedIn: { showSpotifyAccount = false; showQueue = true })
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SelfControlTrackerSpotifyAccount"))) { _ in
+            guard !isDemo else { return }
+            showSpotifyAccount = true
+        }
+    }
+
+    private var panelContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Label("Spotify", systemImage: "music.note")
                     .font(.headline)
                     .labelStyle(.titleAndIcon)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 8)
                 if !isDemo {
                     Button {
                         if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
                     } label: { Label("Queue", systemImage: "list.bullet") }
                     .help(SpotifyAPI.isSignedIn ? "Show the Spotify queue" : "Sign in with Spotify to see the queue")
+                    .layoutPriority(1)
                     .buttonHover()
                 }
                 if playback?.track != nil {
@@ -713,16 +797,21 @@ struct SpotifyPanel: View {
                     } label: {
                         Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
                     }
-                    .help(showLyrics ? "Hide lyrics" : "Show synced lyrics for this track")
+                    .help(showLyrics
+                          ? (lyricsPlacement == .trailing ? "Hide side lyrics" : "Hide lyrics")
+                          : (lyricsPlacement == .trailing ? "Show lyrics on the right" : "Show synced lyrics for this track"))
+                    .layoutPriority(1)
                     .buttonHover()
                 } else if !isDemo {
                     Button {
                         openSpotify()
                     } label: { Label("Open Spotify", systemImage: "arrow.up.right.square") }
                     .disabled(openingSpotify)
+                    .layoutPriority(1)
                     .buttonHover()
                 }
             }
+            .frame(maxWidth: .infinity)
             if let playback {
                 trackRow(playback)
                 if playback.track != nil {
@@ -730,7 +819,7 @@ struct SpotifyPanel: View {
                         playbackProgress(playback, at: context.date)
                     }
                 }
-                if showLyrics, let track = playback.track {
+                if showLyrics, lyricsPlacement == .below, let track = playback.track {
                     SpotifyLyricsPanel(
                         track: track,
                         playback: playback,
@@ -763,6 +852,7 @@ struct SpotifyPanel: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(18)
         .background {
             let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -778,34 +868,6 @@ struct SpotifyPanel: View {
                 .strokeBorder(canvas.tinted && albumTintEnabled ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
         }
         .environment(\.colorScheme, canvas.tinted && albumTintEnabled ? .dark : colorScheme)
-        .task(id: activity) { await load() }
-        .task(id: canvasKey) { await loadCanvas() }
-        .onDisappear { controller.setActive(false) }
-        .onChange(of: controller.playback != nil) { if $0 { connected = true } }
-        .onChange(of: playback?.track?.uri) { _ in
-            if playback?.track == nil { showLyrics = false }
-        }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
-            guard active, connected, !isDemo else { return }
-            if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
-                controller.apply(notice)
-            } else {
-                controller.requestRefresh()
-            }
-        }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
-            guard active, connected, !isDemo,
-                  (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == SpotifyDesktop.identifier else { return }
-            Task { await controller.refresh() }
-        }
-        .sheet(isPresented: $showQueue) { SpotifyQueueSheet(isDemo: isDemo) }
-        .sheet(isPresented: $showSpotifyAccount) {
-            SpotifyAccountSheet(onSignedIn: { showSpotifyAccount = false; showQueue = true })
-        }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SelfControlTrackerSpotifyAccount"))) { _ in
-            guard !isDemo else { return }
-            showSpotifyAccount = true
-        }
     }
 
     private var canvasKey: String {
@@ -844,8 +906,14 @@ struct SpotifyPanel: View {
     @ViewBuilder private func trackRow(_ playback: SpotifyPlayback) -> some View {
         if largeArtwork {
             VStack(alignment: .leading, spacing: 14) {
-                trackArtwork(playback, size: 176)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                GeometryReader { geometry in
+                    let side = min(176, max(96, geometry.size.width))
+                    trackArtwork(playback, size: side)
+                        .frame(width: side, height: side)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .frame(height: 176)
+                .frame(maxWidth: .infinity)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(playback.track?.title ?? "Nothing playing")
                         .font(.title3.weight(.semibold))
@@ -858,6 +926,7 @@ struct SpotifyPanel: View {
                 .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
                 transport(playback)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             standardTrackRow(playback)
         }
@@ -932,8 +1001,10 @@ struct SpotifyPanel: View {
         let live = playback.position(at: date)
         let duration = max(1, playback.track?.duration ?? 0)
         let shown = scrubPosition ?? live
-        return HStack(spacing: 10) {
-            Text(trackTime(shown)).frame(minWidth: 34, alignment: .leading)
+        return HStack(spacing: 8) {
+            Text(trackTime(shown))
+                .frame(minWidth: 32, alignment: .leading)
+                .layoutPriority(1)
             Slider(
                 value: Binding(
                     get: { scrubPosition ?? live },
@@ -954,9 +1025,12 @@ struct SpotifyPanel: View {
             .accessibilityLabel("Track position")
             .accessibilityValue("\(trackTime(shown)) of \(trackTime(duration))")
             .tint(canvas.tinted && albumTintEnabled ? canvas.accent : Color.accentColor)
-            Text(trackTime(duration)).frame(minWidth: 34, alignment: .trailing)
+            Text(trackTime(duration))
+                .frame(minWidth: 32, alignment: .trailing)
+                .layoutPriority(1)
         }
         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity)
         .disabled(isDemo || (playback.track?.duration ?? 0) == 0)
         .onChange(of: playback.track?.uri) { _ in scrubPosition = nil }
     }

@@ -621,16 +621,18 @@ private let dashboardBackground = NSColor(name: nil) { appearance in
 
 final class DashboardWindowState: ObservableObject {
     @Published var visible = false
-    var resize: ((Bool, Bool, String) -> Void)?
+    var resize: ((Bool, Bool, String, Bool) -> Void)?
     var wantsLargeWindow = false
     var wantsSpotifyWindow = false
     var spotifyPosition = "bottom"
+    var spotifyCenterLyrics = false
 
-    func requestSize(large: Bool, showsSpotify: Bool, spotifyPosition: String) {
+    func requestSize(large: Bool, showsSpotify: Bool, spotifyPosition: String, centerLyrics: Bool = false) {
         wantsLargeWindow = large
         wantsSpotifyWindow = showsSpotify && !large
         self.spotifyPosition = spotifyPosition
-        resize?(large, wantsSpotifyWindow, spotifyPosition)
+        self.spotifyCenterLyrics = centerLyrics && spotifyPosition == "center"
+        resize?(large, wantsSpotifyWindow, spotifyPosition, self.spotifyCenterLyrics)
     }
 }
 
@@ -671,6 +673,7 @@ struct Dashboard: View {
     @AppStorage("spotifySplit") private var spotifySplit = 50.0
     @AppStorage("spotifyAlbumTint") private var spotifyAlbumTint = true
     @AppStorage("spotifyLargeArtwork") private var spotifyLargeArtwork = false
+    @AppStorage("spotifyCenterLyrics") private var spotifyCenterLyrics = false
     @State private var page: Page
     @State private var range: StatisticsRange
     @State private var selectedPeriod: Date?
@@ -804,15 +807,23 @@ struct Dashboard: View {
                     .onChange(of: expanded) { _ in page = .timer }
                 Toggle("Show Spotify panel", isOn: $showSpotify)
                 if showSpotify {
-                    Picker("Spotify position", selection: $spotifyPosition) {
-                        Text("Bottom").tag("bottom")
-                        Text("Left").tag("left")
-                        Text("Center").tag("center")
-                        Text("Right").tag("right")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Spotify position")
+                        Picker("Spotify position", selection: $spotifyPosition) {
+                            Text("Bottom").tag("bottom")
+                            Text("Left").tag("left")
+                            Text("Center").tag("center")
+                            Text("Right").tag("right")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
                     }
-                    .pickerStyle(.segmented)
                     Toggle("Tint panel from album art", isOn: $spotifyAlbumTint)
                     Toggle("Use large album artwork", isOn: $spotifyLargeArtwork)
+                    if spotifyPosition == "center" {
+                        Toggle("Show lyrics on the right", isOn: $spotifyCenterLyrics)
+                            .onChange(of: spotifyCenterLyrics) { _ in updateWindowSize() }
+                    }
 
                     if spotifyPosition != "center" && spotifyPosition != "bottom" {
                         HStack {
@@ -926,7 +937,6 @@ struct Dashboard: View {
     @ViewBuilder private var compactTimer: some View {
         if showSpotify && !isDemo {
             GeometryReader { geometry in
-                let contentWidth = max(0, geometry.size.width - 44)
                 ScrollView(.vertical) {
                     if spotifyPosition == "bottom" {
                         VStack(spacing: 16) {
@@ -939,31 +949,43 @@ struct Dashboard: View {
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, 22)
                     } else if spotifyPosition == "center" {
-                        VStack(spacing: 20) {
+                        VStack(spacing: 12) {
+                            Spacer(minLength: 4)
                             compactTimerContent
                                 .frame(maxWidth: .infinity)
-                            SpotifyPanel(active: windowState.visible, isDemo: false)
-                                .frame(maxWidth: 660)
+                            Spacer(minLength: 8)
+                            SpotifyPanel(
+                                active: windowState.visible,
+                                isDemo: false,
+                                lyricsPlacement: spotifyCenterLyrics ? .trailing : .below
+                            )
+                            .frame(maxWidth: spotifyCenterLyrics ? 920 : 660)
                         }
                         .frame(maxWidth: .infinity)
+                        .frame(minHeight: geometry.size.height)
                         .padding(.horizontal, 22)
                     } else {
-                        let timerWidth = max(300, (contentWidth - 12) * spotifySplit / 100)
-                        let spotifyWidth = max(300, contentWidth - 12 - timerWidth)
+                        let sideWidth = max(0, geometry.size.width - 44)
+                        let widths = FocusMode.sidePaneWidths(total: sideWidth, split: spotifySplit)
                         HStack(spacing: 0) {
                             if spotifyPosition == "left" {
                                 SpotifyPanel(active: windowState.visible, isDemo: false)
-                                    .frame(width: spotifyWidth)
-                                FocusSplitDivider(width: contentWidth, timerIsLeft: false, split: $spotifySplit)
-                                compactTimerContent.frame(width: timerWidth)
+                                    .frame(width: widths.spotify, alignment: .topLeading)
+                                    .clipped()
+                                FocusSplitDivider(width: sideWidth, timerIsLeft: false, split: $spotifySplit)
+                                compactTimerContent.frame(width: widths.timer)
                             } else {
-                                compactTimerContent.frame(width: timerWidth)
-                                FocusSplitDivider(width: contentWidth, timerIsLeft: true, split: $spotifySplit)
+                                compactTimerContent.frame(width: widths.timer)
+                                FocusSplitDivider(width: sideWidth, timerIsLeft: true, split: $spotifySplit)
                                 SpotifyPanel(active: windowState.visible, isDemo: false)
-                                    .frame(width: spotifyWidth)
+                                    .frame(width: widths.spotify, alignment: .topLeading)
+                                    .clipped()
                             }
                         }
+                        .frame(width: sideWidth, alignment: .center)
+                        .frame(maxWidth: .infinity)
                         .frame(minHeight: geometry.size.height)
+                        .padding(.horizontal, 22)
                     }
                 }
             }
@@ -1006,7 +1028,12 @@ struct Dashboard: View {
     }
 
     private func updateWindowSize() {
-        windowState.requestSize(large: useLargeWindow, showsSpotify: useRegularSpotifyWindow, spotifyPosition: spotifyPosition)
+        windowState.requestSize(
+            large: useLargeWindow,
+            showsSpotify: useRegularSpotifyWindow,
+            spotifyPosition: spotifyPosition,
+            centerLyrics: spotifyCenterLyrics
+        )
     }
 
     private var groupManagement: some View {
@@ -1087,6 +1114,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var largeWindow = false
     private var spotifyWindow = false
     private var spotifyWindowPosition = "right"
+    private var spotifySideLyrics = false
     private var compactFrame: NSRect?
     var statusItem: NSStatusItem?
     private var showWindowObserver: NSObjectProtocol?
@@ -1134,8 +1162,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let hostingView = NSHostingView(rootView: Dashboard(store: store, windowState: windowState, isDemo: isDemo, previewTimer: previewTimer))
         hostingView.sizingOptions = []
-        windowState.resize = { [weak self] large, showsSpotify, position in
-            self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position)
+        windowState.resize = { [weak self] large, showsSpotify, position, centerLyrics in
+            self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position, centerLyrics: centerLyrics)
         }
         window.contentView = hostingView
         window.contentMinSize = NSSize(width: 360, height: 220)
@@ -1217,19 +1245,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleWindow() { if window.isVisible && window.isKeyWindow { window.close() } else { showWindow() } }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
-    private func resizeWindow(large: Bool, showsSpotify: Bool, position: String) {
+    private func resizeWindow(large: Bool, showsSpotify: Bool, position: String, centerLyrics: Bool) {
         guard !window.styleMask.contains(.fullScreen) else { return }
         let showsSpotify = showsSpotify && !large
+        let sideLyrics = showsSpotify && position == "center" && centerLyrics
         let targetCentered = showsSpotify && position == "center"
         let targetStacked = showsSpotify && (position == "center" || position == "bottom")
         let currentlyCentered = spotifyWindow && spotifyWindowPosition == "center"
         let currentlyStacked = spotifyWindow && (spotifyWindowPosition == "center" || spotifyWindowPosition == "bottom")
         guard large != largeWindow || showsSpotify != spotifyWindow
-                || targetCentered != currentlyCentered || targetStacked != currentlyStacked else { return }
+                || targetCentered != currentlyCentered || targetStacked != currentlyStacked
+                || sideLyrics != spotifySideLyrics else { return }
         if large {
             if !largeWindow && !spotifyWindow { compactFrame = window.frame }
             largeWindow = true
             spotifyWindow = false
+            spotifySideLyrics = false
             let available = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
             let margin: CGFloat = isDemo ? 44 : 28
             let frame = available.insetBy(dx: margin, dy: margin)
@@ -1239,9 +1270,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             largeWindow = false
             spotifyWindow = true
             spotifyWindowPosition = position
+            spotifySideLyrics = sideLyrics
             let screen = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
+            let stackedWidth: CGFloat = sideLyrics ? 1100 : 760
             let size = targetStacked
-                ? NSSize(width: min(760, screen.width - 40), height: min(660, screen.height - 40))
+                ? NSSize(width: min(stackedWidth, screen.width - 40), height: min(660, screen.height - 40))
                 : NSSize(width: min(1000, screen.width - 40), height: min(480, screen.height - 40))
             let frame = NSRect(
                 x: screen.midX - size.width / 2,
@@ -1254,6 +1287,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             largeWindow = false
             spotifyWindow = false
             spotifyWindowPosition = "right"
+            spotifySideLyrics = false
             if let compactFrame { window.setFrame(compactFrame, display: window.isVisible) }
         }
     }
@@ -1267,7 +1301,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         resizeWindow(
             large: windowState.wantsLargeWindow,
             showsSpotify: windowState.wantsSpotifyWindow,
-            position: windowState.spotifyPosition
+            position: windowState.spotifyPosition,
+            centerLyrics: windowState.spotifyCenterLyrics
         )
     }
 

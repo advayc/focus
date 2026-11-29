@@ -17,14 +17,15 @@ struct BlockStartControls: View {
             Slider(
                 value: Binding(
                     get: { minutes },
-                    set: { minutes = (max(Double(minBlockMinutes), min(Double(maxBlockMinutes), $0)) / 5).rounded() * 5 }
+                    set: { minutes = Self.clamp($0) }
                 ),
-                in: Double(minBlockMinutes)...Double(maxBlockMinutes)
+                in: Double(minBlockMinutes)...Double(maxBlockMinutes),
+                step: 1
             )
             .accessibilityLabel("Block length")
             .accessibilityValue("\(Int(minutes)) minutes")
             Button(store.startingBlock ? "Starting…" : "Start Block") {
-                store.startBlock(minutes: Int(minutes))
+                store.startBlock(minutes: Int(minutes.rounded()))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -32,6 +33,10 @@ struct BlockStartControls: View {
         }
         .frame(maxWidth: 340)
         .disabled(store.startingBlock || disabled)
+    }
+
+    static func clamp(_ value: Double) -> Double {
+        min(Double(maxBlockMinutes), max(Double(minBlockMinutes), value.rounded()))
     }
 }
 
@@ -103,6 +108,7 @@ struct FocusMode: View {
     let isDemo: Bool
     @AppStorage("spotifyPosition") private var spotifyPosition = "bottom"
     @AppStorage("spotifySplit") private var spotifySplit = 50.0
+    @AppStorage("spotifyCenterLyrics") private var spotifyCenterLyrics = false
 
     private var activeSession: Session? {
         guard store.running else { return nil }
@@ -117,6 +123,7 @@ struct FocusMode: View {
                         splitLayout(width: geometry.size.width, height: geometry.size.height)
                     } else {
                         timerSection(diameter: min(324, max(208, geometry.size.height * 0.46)))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .padding(.top, 8)
                     }
                 }
@@ -128,49 +135,72 @@ struct FocusMode: View {
     }
 
     @ViewBuilder private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
+        // Horizontal padding is applied by the parent, so pane math must use the inset width.
+        let available = max(0, width - 44)
         if spotifyPosition == "bottom" {
-            VStack(spacing: 16) {
+            VStack(spacing: 12) {
+                Spacer(minLength: 4)
                 timerSection(diameter: min(280, max(208, height * 0.34)))
                     .frame(maxWidth: .infinity)
-                spotifyPanel(width: min(760, width - 44))
-                    .frame(maxWidth: 760)
+                Spacer(minLength: 8)
+                spotifyPanel(width: min(760, available), lyricsPlacement: .below)
+                    .frame(maxWidth: min(760, available))
                     .frame(minHeight: 180)
             }
+            .frame(maxWidth: .infinity)
             .frame(height: height - 16)
         } else if spotifyPosition == "center" {
-            VStack(spacing: max(28, height * 0.06)) {
-                timerSection(diameter: min(324, max(208, height * 0.42)))
+            let sideLyrics = spotifyCenterLyrics
+            let panelWidth = min(sideLyrics ? 920 : 660, max(280, available))
+            VStack(spacing: 12) {
+                Spacer(minLength: 4)
+                timerSection(diameter: min(300, max(208, height * 0.38)))
                     .frame(maxWidth: .infinity)
-                spotifyPanel(width: min(660, width - 44))
-                    .frame(maxWidth: 660)
+                Spacer(minLength: 8)
+                spotifyPanel(
+                    width: panelWidth,
+                    lyricsPlacement: sideLyrics ? .trailing : .below
+                )
+                .frame(maxWidth: panelWidth)
             }
+            .frame(maxWidth: .infinity)
             .frame(height: height - 16)
         } else {
-            let timerWidth = max(300, (width - 8) * spotifySplit / 100)
-            let spotifyWidth = max(300, width - 8 - timerWidth)
+            let widths = Self.sidePaneWidths(total: available, split: spotifySplit)
             HStack(spacing: 0) {
                 if spotifyPosition == "left" {
-                    spotifyPanel(width: spotifyWidth)
-                    splitDivider(width: width, timerIsLeft: false)
+                    spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
+                    splitDivider(width: available, timerIsLeft: false)
                     timerSection(diameter: min(300, max(208, height * 0.42)))
-                        .frame(width: timerWidth)
-                        .frame(maxWidth: .infinity)
+                        .frame(width: widths.timer)
                 } else {
                     timerSection(diameter: min(300, max(208, height * 0.42)))
-                        .frame(width: timerWidth)
-                        .frame(maxWidth: .infinity)
-                    splitDivider(width: width, timerIsLeft: true)
-                    spotifyPanel(width: spotifyWidth)
+                        .frame(width: widths.timer)
+                    splitDivider(width: available, timerIsLeft: true)
+                    spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
             .frame(height: height - 16)
         }
     }
 
-    private func spotifyPanel(width: CGFloat) -> some View {
-        SpotifyPanel(active: windowActive, isDemo: isDemo)
-            .frame(width: max(300, width))
+    private func spotifyPanel(width: CGFloat, lyricsPlacement: SpotifyLyricsPlacement) -> some View {
+        SpotifyPanel(active: windowActive, isDemo: isDemo, lyricsPlacement: lyricsPlacement)
+            .frame(width: max(0, width), alignment: .topLeading)
             .frame(maxHeight: heightLimit)
+            .clipped()
+    }
+
+    /// Keeps timer + divider + Spotify inside `total` without overflowing when the window is narrow.
+    static func sidePaneWidths(total: CGFloat, split: Double, divider: CGFloat = 12, minPane: CGFloat = 260) -> (timer: CGFloat, spotify: CGFloat) {
+        let usable = max(0, total - divider)
+        guard usable > 0 else { return (0, 0) }
+        var timer = usable * split / 100
+        if usable >= minPane * 2 {
+            timer = min(max(minPane, timer), usable - minPane)
+        }
+        return (timer.rounded(.down), (usable - timer).rounded(.down))
     }
 
     private var heightLimit: CGFloat { 560 }
@@ -183,13 +213,13 @@ struct FocusMode: View {
         VStack(spacing: 12) {
             if let session = activeSession {
                 TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
-                    FocusDial(session: session, minutes: minutes, now: context.date, diameter: diameter,
+                    FocusDial(session: session, minutes: $minutes, now: context.date, diameter: diameter,
                               groupName: session.name, groupColor: store.displayColor(session.name))
                 }
                 SessionGroupButton(store: store, session: session)
                     .frame(maxWidth: 380)
             } else {
-                FocusDial(session: nil, minutes: minutes, now: .now, diameter: diameter,
+                FocusDial(session: nil, minutes: $minutes, now: .now, diameter: diameter,
                           groupName: nil, groupColor: .secondary)
                 BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running)
             }
@@ -202,15 +232,19 @@ struct FocusMode: View {
 
 struct FocusDial: View {
     let session: Session?
-    let minutes: Double
+    @Binding var minutes: Double
     let now: Date
     let diameter: CGFloat
     let groupName: String?
     let groupColor: Color
 
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var fieldFocused: Bool
+
     private var remaining: TimeInterval { session.map { max(0, $0.plannedEnd.timeIntervalSince(now)) } ?? minutes * 60 }
     private var fraction: Double {
-        guard let session else { return 0 }
+        guard let session else { return 1 }
         return min(1, remaining / max(1, session.plannedEnd.timeIntervalSince(session.start)))
     }
     private var accent: Color {
@@ -224,7 +258,7 @@ struct FocusDial: View {
         return text.hasPrefix("00:") ? String(text.dropFirst(3)) : text
     }
     private var caption: String {
-        guard session != nil else { return "Ready to focus" }
+        guard session != nil else { return editing ? "Type minutes or mm:ss" : "Ready to focus" }
         let name = groupName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if name.isEmpty || name == "Focus session" { return "No group" }
         return name
@@ -238,11 +272,28 @@ struct FocusDial: View {
                 .stroke(accent, style: StrokeStyle(lineWidth: 8, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             VStack(spacing: 8) {
-                Text(time)
-                    .font(.system(size: diameter * 0.245, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                if session == nil && editing {
+                    TextField("35:00", text: $draft)
+                        .font(.system(size: diameter * 0.245, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .multilineTextAlignment(.center)
+                        .textFieldStyle(.plain)
+                        .focused($fieldFocused)
+                        .onSubmit { commitEdit(keepEditing: false) }
+                        .onExitCommand { cancelEdit() }
+                        .onChange(of: draft) { _ in applyDraftIfValid() }
+                } else {
+                    Text(time)
+                        .font(.system(size: diameter * 0.245, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard session == nil else { return }
+                            beginEdit()
+                        }
+                }
                 HStack(spacing: 6) {
                     if session != nil {
                         Circle().fill(groupColor).frame(width: 7, height: 7)
@@ -253,8 +304,97 @@ struct FocusDial: View {
             .padding(.horizontal, 28)
         }
         .frame(width: diameter, height: diameter)
+        .onChange(of: fieldFocused) { focused in
+            if editing && !focused { commitEdit(keepEditing: false) }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(caption)
         .accessibilityValue(session == nil ? "\(Int(minutes)) minutes" : time + " remaining")
+        .accessibilityAddTraits(session == nil ? .isButton : [])
+        .accessibilityHint(session == nil ? "Double tap to edit duration" : "")
+        .accessibilityAction {
+            guard session == nil else { return }
+            beginEdit()
+        }
+    }
+
+    private func beginEdit() {
+        draft = Self.editText(for: minutes)
+        editing = true
+        DispatchQueue.main.async { fieldFocused = true }
+    }
+
+    private func cancelEdit() {
+        editing = false
+        fieldFocused = false
+        draft = ""
+    }
+
+    private func applyDraftIfValid() {
+        guard let value = Self.parseMinutes(draft, allowPartial: true) else { return }
+        if minutes != value { minutes = value }
+    }
+
+    private func commitEdit(keepEditing: Bool) {
+        if let value = Self.parseMinutes(draft, allowPartial: false) {
+            minutes = value
+        }
+        if !keepEditing { cancelEdit() }
+    }
+
+    static func editText(for minutes: Double) -> String {
+        let total = max(0, Int(minutes.rounded()))
+        let hours = total / 60
+        let mins = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:00", hours, mins)
+        }
+        return String(format: "%d:00", mins)
+    }
+
+    static func parseMinutes(_ text: String, allowPartial: Bool = false) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        let compact = trimmed.replacingOccurrences(of: " ", with: "")
+
+        // Support "90m", "1h", "1h30", "1h30m".
+        let value: Double
+        if compact.contains("h") {
+            guard let hIndex = compact.firstIndex(of: "h"),
+                  let hours = Double(compact[..<hIndex]) else { return nil }
+            var rest = String(compact[compact.index(after: hIndex)...])
+            if rest.hasSuffix("m") { rest.removeLast() }
+            let mins = rest.isEmpty ? 0 : Double(rest)
+            guard let mins else { return nil }
+            value = hours * 60 + mins
+        } else if compact.contains(":") {
+            let parts = compact.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            let numbers = parts.compactMap(Double.init)
+            guard numbers.count == parts.count, !numbers.isEmpty else { return nil }
+            switch numbers.count {
+            case 2:
+                // mm:ss as shown on the dial for durations under an hour
+                guard numbers[1] >= 0, numbers[1] < 60 else { return nil }
+                value = numbers[0] + numbers[1] / 60
+            case 3:
+                // hh:mm:ss
+                guard numbers[1] >= 0, numbers[1] < 60, numbers[2] >= 0, numbers[2] < 60 else { return nil }
+                value = numbers[0] * 60 + numbers[1] + numbers[2] / 60
+            default:
+                return nil
+            }
+        } else {
+            var numeric = compact
+            if numeric.hasSuffix("m") { numeric.removeLast() }
+            guard let parsed = Double(numeric) else { return nil }
+            value = parsed
+        }
+
+        let rounded = value.rounded()
+        if allowPartial {
+            guard rounded >= Double(minBlockMinutes), rounded <= Double(maxBlockMinutes) else { return nil }
+            return rounded
+        }
+        return BlockStartControls.clamp(value)
     }
 }
