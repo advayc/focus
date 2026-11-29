@@ -35,6 +35,61 @@ struct BlockStartControls: View {
     }
 }
 
+private struct SplitDivider: View {
+    let width: CGFloat
+    @Binding var split: Double
+    @State private var hovered = false
+    @State private var dragging = false
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .frame(width: 12)
+            .overlay(alignment: .center) {
+                if hovered || dragging {
+                    HStack(spacing: 1) {
+                        Image(systemName: "chevron.left")
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 36)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                hovered = hovering
+                if hovering {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: hovered)
+            .animation(.easeOut(duration: 0.12), value: dragging)
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        dragging = true
+                        let timerWidth = max(300, width * (split / 100)) + value.translation.width
+                        split = min(70, max(30, Double(timerWidth / width * 100))).rounded()
+                    }
+                    .onEnded { _ in
+                        dragging = false
+                    }
+            )
+            .help("Drag to resize the timer and Spotify areas")
+    }
+}
+
 struct FocusMode: View {
     @ObservedObject var store: Store
     @Binding var minutes: Double
@@ -97,23 +152,7 @@ struct FocusMode: View {
     private var heightLimit: CGFloat { 560 }
 
     private func splitDivider(width: CGFloat) -> some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.06))
-            .frame(width: 8)
-            .overlay(alignment: .center) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.primary.opacity(0.24))
-                    .frame(width: 3, height: 42)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 1)
-                    .onChanged { value in
-                        let timerWidth = max(300, width * (spotifySplit / 100)) + value.translation.width
-                        spotifySplit = min(70, max(30, Double(timerWidth / width * 100))).rounded()
-                    }
-            )
-            .help("Drag to resize the timer and Spotify areas")
+        SplitDivider(width: width, split: $spotifySplit)
     }
 
     private func timerSection(diameter: CGFloat) -> some View {
