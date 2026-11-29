@@ -5,35 +5,67 @@ struct BlockStartControls: View {
     @ObservedObject var store: Store
     @Binding var minutes: Double
     var disabled = false
+    var dialEditingAvailable = false
+
+    private struct ScalePoint {
+        let position: Double
+        let minutes: Double
+    }
+
+    private static let durationScale = [
+        ScalePoint(position: 0, minutes: Double(minBlockMinutes)),
+        ScalePoint(position: 0.12, minutes: 60),
+        ScalePoint(position: 0.85, minutes: 600),
+        ScalePoint(position: 1, minutes: Double(maxBlockMinutes))
+    ]
+
+    private var sliderPosition: Binding<Double> {
+        Binding(
+            get: { Self.interpolate(minutes, from: \.minutes, to: \.position) },
+            set: { position in
+                let value = Self.interpolate(position, from: \.position, to: \.minutes)
+                minutes = Self.clamp(value > 600 ? (value / 15).rounded() * 15 : value)
+            }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 10) {
-            HStack {
-                Text("Block length").foregroundStyle(.secondary)
-                Spacer()
-                Text(durationText(minutes * 60)).monospacedDigit()
+            Stepper(value: $minutes, in: Double(minBlockMinutes)...Double(maxBlockMinutes), step: 1) {
+                HStack {
+                    Text("Block length").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(durationText(minutes * 60)).monospacedDigit()
+                }
             }
             .font(.callout)
-            // No `step:` — macOS draws a tick for every step, and 1-minute
-            // ticks across a multi-hour range render as a solid hairline.
-            Slider(
-                value: Binding(
-                    get: { minutes },
-                    set: { minutes = Self.clamp($0) }
-                ),
-                in: Double(minBlockMinutes)...Double(maxBlockMinutes)
-            )
-            .accessibilityLabel("Block length")
+            .accessibilityLabel("Block length, one-minute adjustment")
             .accessibilityValue("\(Int(minutes)) minutes")
+            Slider(value: sliderPosition, in: 0...1)
+                .accessibilityLabel("Block length")
+                .accessibilityValue("\(Int(minutes)) minutes")
             Button(store.startingBlock ? "Starting…" : "Start Block") {
                 store.startBlock(minutes: Int(minutes.rounded()))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
+            .keyboardShortcut(dialEditingAvailable ? nil : .defaultAction)
         }
-        .frame(maxWidth: 340)
+        .frame(maxWidth: dialEditingAvailable ? 560 : 340)
         .disabled(store.startingBlock || disabled)
+    }
+
+    private static func interpolate(
+        _ value: Double,
+        from input: KeyPath<ScalePoint, Double>,
+        to output: KeyPath<ScalePoint, Double>
+    ) -> Double {
+        for (lower, upper) in zip(durationScale, durationScale.dropFirst()) {
+            guard value <= upper[keyPath: input] else { continue }
+            let fraction = (value - lower[keyPath: input]) / (upper[keyPath: input] - lower[keyPath: input])
+            return lower[keyPath: output] + fraction * (upper[keyPath: output] - lower[keyPath: output])
+        }
+        return durationScale[durationScale.count - 1][keyPath: output]
     }
 
     static func clamp(_ value: Double) -> Double {
@@ -241,7 +273,7 @@ struct FocusMode: View {
             } else {
                 FocusDial(session: nil, minutes: $minutes, now: .now, diameter: diameter,
                           groupName: nil, groupColor: .secondary)
-                BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running)
+                BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running, dialEditingAvailable: true)
             }
             if let error = store.readError {
                 Text(error).foregroundStyle(.red).font(.callout).multilineTextAlignment(.center)
@@ -306,7 +338,7 @@ struct FocusDial: View {
         return text.hasPrefix("00:") ? String(text.dropFirst(3)) : text
     }
     private var caption: String {
-        guard session != nil else { return editing ? "Type minutes or mm:ss" : "Ready to focus" }
+        guard session != nil else { return editing ? "Minutes, 1h30m, or h:mm:ss" : "Ready to focus" }
         let name = groupName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if name.isEmpty || name == "Focus session" { return "No group" }
         return name
@@ -327,9 +359,8 @@ struct FocusDial: View {
                         .multilineTextAlignment(.center)
                         .textFieldStyle(.plain)
                         .focused($fieldFocused)
-                        .onSubmit { commitEdit(keepEditing: false) }
+                        .onSubmit { commitEdit() }
                         .onExitCommand { cancelEdit() }
-                        .onChange(of: draft) { _ in applyDraftIfValid() }
                 } else {
                     Text(time)
                         .font(.system(size: diameter * 0.245, weight: .medium, design: .rounded))
@@ -353,7 +384,7 @@ struct FocusDial: View {
         }
         .frame(width: diameter, height: diameter)
         .onChange(of: fieldFocused) { focused in
-            if editing && !focused { commitEdit(keepEditing: false) }
+            if editing && !focused { commitEdit() }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(caption)
@@ -378,16 +409,11 @@ struct FocusDial: View {
         draft = ""
     }
 
-    private func applyDraftIfValid() {
-        guard let value = Self.parseMinutes(draft, allowPartial: true) else { return }
-        if minutes != value { minutes = value }
-    }
-
-    private func commitEdit(keepEditing: Bool) {
-        if let value = Self.parseMinutes(draft, allowPartial: false) {
+    private func commitEdit() {
+        if let value = Self.parseMinutes(draft) {
             minutes = value
         }
-        if !keepEditing { cancelEdit() }
+        cancelEdit()
     }
 
     static func editText(for minutes: Double) -> String {
@@ -400,7 +426,7 @@ struct FocusDial: View {
         return String(format: "%d:00", mins)
     }
 
-    static func parseMinutes(_ text: String, allowPartial: Bool = false) -> Double? {
+    static func parseMinutes(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
@@ -438,11 +464,7 @@ struct FocusDial: View {
             value = parsed
         }
 
-        let rounded = value.rounded()
-        if allowPartial {
-            guard rounded >= Double(minBlockMinutes), rounded <= Double(maxBlockMinutes) else { return nil }
-            return rounded
-        }
+        guard value.isFinite else { return nil }
         return BlockStartControls.clamp(value)
     }
 }
