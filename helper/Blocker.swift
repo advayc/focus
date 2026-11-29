@@ -168,7 +168,9 @@ struct BlocklistEditor: View {
                     HStack {
                         Text((app as NSString).lastPathComponent).lineLimit(1)
                         Spacer()
-                        Button("Remove") { apps.removeAll { $0 == app } }.buttonStyle(.borderless)
+                        Button("Remove") { apps.removeAll { $0 == app } }
+                            .buttonStyle(.borderless)
+                            .buttonHover()
                     }
                 }
             }
