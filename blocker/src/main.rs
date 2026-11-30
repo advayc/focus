@@ -128,6 +128,12 @@ fn start(args: &[String]) -> Result<(), String> {
     }
     let list = read_blocklist(Path::new(&blocklist_path))?;
     let built = plan(&list, &resolve_host)?;
+    if let Some(previous) = read_session()? {
+        if previous.end > now_secs() {
+            return Err("A focus block is already running.".into());
+        }
+        clear(false)?;
+    }
     install_libexec()?;
     let mut session = Session {
         end,
@@ -156,6 +162,9 @@ fn extend(args: &[String]) -> Result<(), String> {
     let request = read_request(args)?;
     let end = request.end.ok_or("Choose how many minutes to add.")?;
     let mut session = read_session()?.ok_or("There is no block to extend.")?;
+    if session.end <= now_secs() {
+        return Err("This block has ended. Start a new block.".into());
+    }
     if end <= session.end {
         return Err("Extensions have to move the end later.".into());
     }
@@ -215,14 +224,12 @@ fn clear(emergency: bool) -> Result<(), String> {
         if let Some(token) = &session.pf_token {
             let _ = Command::new("/sbin/pfctl").args(["-X", token]).status();
         }
-        let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{DAEMON_LABEL}")]).status();
-        let _ = fs::remove_file(DAEMON_PLIST);
-        let _ = fs::remove_file(SESSION_PATH);
         write_status(session, false, &[])?;
-    } else {
-        let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{DAEMON_LABEL}")]).status();
-        let _ = fs::remove_file(DAEMON_PLIST);
+        fs::remove_file(SESSION_PATH).map_err(|error| format!("Could not remove the finished block: {error}"))?;
     }
+    let _ = fs::remove_file(DAEMON_PLIST);
+    // When the daemon calls clear, bootout can terminate this process.
+    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{DAEMON_LABEL}")]).status();
     Ok(())
 }
 

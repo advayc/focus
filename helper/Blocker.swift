@@ -82,7 +82,8 @@ enum FocusBlock {
     }
 
     static func activeApps() -> [String] {
-        guard let data = try? Data(contentsOf: statusURL), let status = try? JSONDecoder().decode(FocusStatus.self, from: data), status.running else { return [] }
+        guard let data = try? Data(contentsOf: statusURL), let status = try? JSONDecoder().decode(FocusStatus.self, from: data),
+              status.running, status.end.map({ $0 > Date().timeIntervalSince1970 }) ?? true else { return [] }
         return status.apps
     }
 
@@ -96,7 +97,7 @@ enum FocusBlock {
     }
 
     static func extend(by minutes: Int) throws {
-        guard let state = try readStatus(), state.running, let end = state.end else { throw FocusBlockError("Start a block before extending it.") }
+        guard let state = try readStatus(), state.isActive(at: Date()), let end = state.end else { throw FocusBlockError("Start a block before extending it.") }
         try run(command: "extend", end: Int(end.addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970))
     }
 

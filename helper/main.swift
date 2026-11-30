@@ -18,7 +18,14 @@ struct Archive: Codable {
     var groupColors: [String: Int]? = nil
     var customColors: [String: String]? = nil
 }
-struct BlockState { var running: Bool; var end: Date? }
+struct BlockState {
+    var running: Bool
+    var end: Date?
+
+    func isActive(at now: Date) -> Bool {
+        running && (end.map { $0 > now } ?? true)
+    }
+}
 struct TrackerCommand: Decodable { var type: String; var id: UUID?; var name: String; var oldName: String?; var response: Bool?; var colorIndex: Int? }
 struct CommandResponse: Encodable { var ok: Bool; var error: String? }
 func groupError(_ message: String) -> NSError {
@@ -213,18 +220,17 @@ final class Store: ObservableObject {
                 if running { running = false }
                 return
             }
-            if block!.running { FocusBlock.enforceRunningApps() }
+            if block!.isActive(at: now) { FocusBlock.enforceRunningApps() }
             apply(block!, now: now)
         } catch { status = "Connection unavailable"; readError = "Could not read the block status. History is preserved; tracking will retry." }
     }
     func apply(_ block: BlockState, now: Date) {
         guard archiveHealthy else { return }
         if readError != nil { readError = nil }
-        if block.running {
+        if block.isActive(at: now) {
             guard let end = block.end else { status = "Waiting for the block to finish"; return }
             if !running { running = true }
-            let message = end > now ? "Block in progress" : "Waiting for the block to finish"
-            if status != message { status = message }
+            if status != "Block in progress" { status = "Block in progress" }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 if sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
             } else {
@@ -238,6 +244,7 @@ final class Store: ObservableObject {
             if running { running = false }
             if status != "Ready for your next block" { status = "Ready for your next block" }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
+                if block.running, let end = block.end { sessions[i].plannedEnd = end }
                 sessions[i].actualEnd = max(sessions[i].start, min(now, sessions[i].plannedEnd)); save()
             }
         }
@@ -1557,8 +1564,11 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(s.sessions.count == 1 && s.sessions[0].name == "Study")
     s.apply(BlockState(running: true, end: end.addingTimeInterval(600)), now: start.addingTimeInterval(10))
     precondition(s.sessions.count == 1 && s.sessions[0].plannedEnd == end.addingTimeInterval(600) && prompts == 1)
-    s.apply(BlockState(running: false, end: nil), now: end.addingTimeInterval(620))
-    precondition(s.sessions[0].actualEnd == end.addingTimeInterval(600))
+    let expiredBlock = BlockState(running: true, end: end.addingTimeInterval(600))
+    s.apply(expiredBlock, now: end.addingTimeInterval(600))
+    precondition(!s.running && s.sessions[0].actualEnd == expiredBlock.end)
+    s.apply(expiredBlock, now: end.addingTimeInterval(620))
+    precondition(s.sessions.count == 1 && prompts == 1)
     try! s.addGroup("Calculus")
     let restored = Store(archiveURL: path, startTimer: false)
     precondition(restored.sessions.count == 1 && restored.sessions[0].name == "Study")
