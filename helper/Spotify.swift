@@ -1129,7 +1129,7 @@ struct SpotifyAccountSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Spotify Queue").font(.title2.weight(.semibold))
-            Text("Create a free Spotify developer app, then paste its Client ID here. Add this redirect URI exactly. Reauthorize if you signed in before queue editing; Focus asks to add songs, reorder Up Next, and read recently played tracks.")
+            Text("Play, skip, volume, and lyrics use the Spotify app on this Mac. That does not need a Client ID. A Client ID is only for the queue: upcoming tracks, reorder, and add from recently played. Create a free app in the Spotify developer dashboard, add this redirect URI, paste the Client ID, then sign in.")
                 .foregroundStyle(.secondary)
             Text(SpotifyAPI.redirectURI)
                 .font(.system(.callout, design: .monospaced))

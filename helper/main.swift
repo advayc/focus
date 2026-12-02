@@ -173,6 +173,7 @@ final class Store: ObservableObject {
     private var timer: Timer?
     private var archiveHealthy = true
     var onSessionStarted: ((UUID) -> Void)?
+    var onSessionEnded: ((Session) -> Void)?
     let archiveURL: URL
     init(archiveURL: URL? = nil, startTimer: Bool = true) {
         self.archiveURL = archiveURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Focus Ledger/sessions.json")
@@ -308,10 +309,13 @@ final class Store: ObservableObject {
         } else {
             if running { running = false }
             if status != "Ready for your next block" { status = "Ready for your next block" }
+            var ended: Session?
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 if block.running, let end = block.end { sessions[i].plannedEnd = end }
                 sessions[i].actualEnd = max(sessions[i].start, min(now, sessions[i].plannedEnd)); save()
+                ended = sessions[i]
             }
+            if let ended { onSessionEnded?(ended) }
         }
     }
     func setSessionGroup(_ id: UUID, to input: String) throws {
@@ -780,7 +784,7 @@ struct Dashboard: View {
             switch page {
             case .timer:
                 if largeTimer {
-                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, musicEnabled: showSpotify || isDemo,
+                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, timerMode: timerMode, musicEnabled: showSpotify || isDemo,
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
             case .history:
@@ -827,11 +831,12 @@ struct Dashboard: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: useLargeWindow ? 12 : 7) {
             HStack(spacing: 4) {
                 navButton("Timer", icon: "timer", destination: .timer)
                 navButton("Statistics", icon: "chart.bar", destination: .history)
             }
+            .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 0)
             if page == .history {
                 ViewThatFits(in: .horizontal) {
@@ -856,6 +861,17 @@ struct Dashboard: View {
                 .disabled(isDemo)
             }
             if page == .timer {
+                TimerModePicker(mode: $timerMode)
+                    .disabled(isDemo || store.running || store.startingBlock || pomodoro.cycle.isActive)
+                Button { showBlocklist = true } label: {
+                    Image(systemName: "list.bullet.rectangle").frame(width: 20)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Edit blocklist")
+                .help("Edit the apps and websites blocked by both timers")
+                .disabled(isDemo)
+                .buttonHover()
+
                 let showsMusic = showSpotify || isDemo
                 let stacksMusic = showsMusic && (spotifyPosition == "bottom" || spotifyPosition == "center")
                 if largeTimer {
@@ -875,10 +891,7 @@ struct Dashboard: View {
                                     Text("Lower")
                                 }
                             }
-                            Slider(value: $focusDialScale, in: 60...140, step: 5) {
-                                Text("Dial size")
-                            }
-                            .accessibilityValue("\(Int(focusDialScale)) percent")
+                            TimerSizeSlider()
                             if stacksMusic {
                                 Slider(value: spotifyPosition == "bottom" ? $focusBottomSpotifyGap : $focusSpotifyGap,
                                        in: 0...120) {
@@ -919,6 +932,7 @@ struct Dashboard: View {
                     Image(systemName: largeTimer ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                         .frame(width: 20)
                 }
+                .buttonStyle(.borderless)
                 .accessibilityLabel(largeTimer ? "Compact" : "Focus Mode")
                 .help(largeTimer ? "Compact" : "Focus Mode")
                 .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -936,6 +950,7 @@ struct Dashboard: View {
             } label: {
                 Image(systemName: page == .settings || showSettings ? "gearshape.fill" : "gearshape").frame(width: 20)
             }
+            .buttonStyle(.borderless)
             .accessibilityLabel("Settings")
             .help(settingsAsOverlay ? "Open settings overlay" : "Open settings popup")
             .buttonHover()
@@ -1078,6 +1093,14 @@ struct Dashboard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            settingsSection("End sound") {
+                SessionEndSoundControls(showsHeading: false)
+                Text("Plays with the green finish HUD when a block or Pomodoro phase ends.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             settingsSection("Spotify") {
                 if showSpotify {
                     Button(SpotifyAPI.isSignedIn ? "Queue account…" : "Connect queue…") {
@@ -1142,6 +1165,10 @@ struct Dashboard: View {
         .accessibilityAddTraits(page == destination ? .isSelected : [])
     }
 
+    private var showsPomodoro: Bool {
+        pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive))
+    }
+
     @ViewBuilder private var compactTimer: some View {
         if showSpotify && !isDemo {
             GeometryReader { geometry in
@@ -1197,6 +1224,12 @@ struct Dashboard: View {
                     }
                 }
             }
+        } else if showsPomodoro {
+            GeometryReader { geometry in
+                ScrollView {
+                    compactTimerContent.frame(minHeight: geometry.size.height)
+                }
+            }
         } else {
             compactTimerContent
         }
@@ -1204,8 +1237,8 @@ struct Dashboard: View {
 
     private var compactTimerContent: some View {
         VStack(spacing: 10) {
-            if pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
-                PomodoroPanel(store: store, pomodoro: pomodoro, mode: $timerMode, disabled: isDemo, windowActive: windowState.visible)
+            if showsPomodoro {
+                PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo, windowActive: windowState.visible)
             } else if store.running, let session = store.sessions.first(where: { $0.actualEnd == nil }) {
                 HStack(spacing: 6) {
                     Circle().fill(store.displayColor(session.name)).frame(width: 8, height: 8)
@@ -1220,21 +1253,15 @@ struct Dashboard: View {
                 }
                 BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
             } else {
-                TimerModePicker(mode: $timerMode)
-                    .disabled(isDemo)
                 Text(store.status).font(.headline)
                 BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
             }
             if let error = store.readError {
                 Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
             }
-            HStack(spacing: 12) {
-                Button("Edit Blocklist") { showBlocklist = true }
-                    .buttonHover()
-                Button("Groups") { page = .groups }
-                    .buttonHover()
-            }
-            .padding(.top, 4)
+            Button("Groups") { page = .groups }
+                .buttonHover()
+                .padding(.top, 4)
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1394,12 +1421,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.showWindow()
             }
             store.startMonitoring()
+            store.onSessionEnded = { [weak self] session in
+                guard let self, !self.pomodoro.cycle.isActive else { return }
+                SessionFinish.announce(title: SessionFinish.hudTitle(sessionName: session.name), playSound: true)
+            }
             pomodoro.onAlert = { [weak self] in self?.showWindow() }
             pomodoro.activate()
             FocusUpdate.scheduleAutomaticCheck()
             if store.running { showWindow() }
         }
         if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.askForSubject(UUID()) } }
+        if CommandLine.arguments.contains("--preview-finish") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                SessionFinish.announce(title: "Session finished", playSound: true)
+            }
+        }
         if !CommandLine.arguments.contains("--background") { showWindow() }
         if let index = CommandLine.arguments.firstIndex(of: "--write-frames"), index + 3 < CommandLine.arguments.count {
             let directory = CommandLine.arguments[index + 1]
@@ -1648,6 +1684,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 if CommandLine.arguments.contains("--self-test") {
     precondition(FocusUpdate.isNewer("1.2.0", than: "1.1"))
     precondition(!FocusUpdate.isNewer("1.2.0", than: "1.2.0"))
+    precondition(!FocusInstall.shouldAdopt(running: FocusInstall.installedApp, arguments: ["Focus"], environment: [:]))
+    precondition(!FocusInstall.shouldAdopt(running: URL(fileURLWithPath: "/tmp/Focus.app"), arguments: ["Focus", "--self-test"], environment: [:]))
+    precondition(FocusInstall.shouldAdopt(running: URL(fileURLWithPath: "/tmp/Focus.app"), arguments: ["Focus"], environment: [:]))
     precondition(countdownText(15) == "00:00:15")
     precondition(countdownText(61) == "00:01:01")
     precondition(countdownText(3601) == "01:00:01")
@@ -1761,15 +1800,16 @@ if CommandLine.arguments.contains("--self-test") {
     let emptySummary = StatisticsSummary(sessions: [], from: yesterday, to: tomorrow, now: today, calendar: calendar)
     precondition(emptySummary.total == 0 && emptySummary.activeDays == 0 && emptySummary.blocks == 0)
     var prompts = 0; s.onSessionStarted = { _ in prompts += 1 }
+    var ended = 0; s.onSessionEnded = { _ in ended += 1 }
     s.nextName = "Study"; s.apply(BlockState(running: true, end: end), now: start)
     precondition(s.sessions.count == 1 && s.sessions[0].name == "Study" && s.nextName == "Study")
     s.apply(BlockState(running: true, end: end.addingTimeInterval(600)), now: start.addingTimeInterval(10))
-    precondition(s.sessions.count == 1 && s.sessions[0].plannedEnd == end.addingTimeInterval(600) && prompts == 1)
+    precondition(s.sessions.count == 1 && s.sessions[0].plannedEnd == end.addingTimeInterval(600) && prompts == 1 && ended == 0)
     let expiredBlock = BlockState(running: true, end: end.addingTimeInterval(600))
     s.apply(expiredBlock, now: end.addingTimeInterval(600))
-    precondition(!s.running && s.sessions[0].actualEnd == expiredBlock.end)
+    precondition(!s.running && s.sessions[0].actualEnd == expiredBlock.end && ended == 1)
     s.apply(expiredBlock, now: end.addingTimeInterval(620))
-    precondition(s.sessions.count == 1 && prompts == 1)
+    precondition(s.sessions.count == 1 && prompts == 1 && ended == 1)
     try! s.addGroup("Calculus")
     let restored = Store(archiveURL: path, startTimer: false)
     precondition(restored.sessions.count == 1 && restored.sessions[0].name == "Study")
@@ -1933,6 +1973,11 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(FocusBlocklistInput.sites(from: "Reddit.com\nreddit.com") == ["Reddit.com"])
     precondition(FocusBlocklistInput.appName(for: "/tmp/Notes.app") == "Notes")
     PomodoroController.selfTest()
+    precondition(SessionFinish.hudTitle(sessionName: "Focus session") == "Session finished")
+    precondition(SessionFinish.hudTitle(sessionName: "  ") == "Session finished")
+    precondition(SessionFinish.hudTitle(sessionName: "Math") == "Math finished")
+    let hud = SessionFinish.hudFrame(in: NSRect(x: 0, y: 0, width: 1440, height: 900), size: NSSize(width: 200, height: 44))
+    precondition(abs(hud.midX - 720) < 0.001 && hud.minY == 72 && hud.width == 200 && hud.height == 44)
     precondition(BlockedAppFeedback.resourceName == "Blocked")
     precondition(FileManager.default.fileExists(atPath: BlockedAppFeedback.soundPath))
     precondition(BlockedAppFeedback.soundPath.hasSuffix("Blocked.wav") || BlockedAppFeedback.soundPath == BlockedAppFeedback.fallbackPath)
@@ -1973,6 +2018,7 @@ if CommandLine.arguments.contains("--self-test") {
 
     try? FileManager.default.removeItem(at: path.deletingLastPathComponent()); print("Self-test passed")
 } else {
+    FocusInstall.adoptPersistentInstall()
     let arguments = CommandLine.arguments
     let isPreview = arguments.contains { $0 == "--demo" || $0.hasPrefix("--preview-") || $0.hasPrefix("--export-") }
     var instanceLock: Int32 = -1

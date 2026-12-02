@@ -139,12 +139,25 @@ if [ "$want_zip" -eq 1 ]; then
   /usr/bin/ditto "$app" "$bundle/Focus.app"
   /bin/cp "$project_dir/scripts/install-app.sh" "$bundle/install-app.sh"
   chmod 755 "$bundle/install-app.sh"
+  cat > "$bundle/How to open.txt" <<'EOF'
+Open Focus.app.
+
+If macOS says it cannot be opened:
+1. Close that warning.
+2. Right-click Focus.app.
+3. Choose Open, then Open again.
+
+Focus appears in the menu bar and starts at login. You do not need Homebrew, Xcode, or Terminal.
+
+If right-click Open still fails, double-click "Install Focus.command".
+EOF
   cat > "$bundle/Install Focus.command" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
 echo "Installing Focus…"
-/bin/bash ./install-app.sh "$(pwd)/Focus.app"
+/usr/bin/xattr -cr "./Focus.app" 2>/dev/null || true
+FOCUS_OPEN=1 /bin/bash ./install-app.sh "$(pwd)/Focus.app"
 echo
 echo "Focus is in the menu bar. You can close this window."
 EOF
@@ -156,4 +169,12 @@ EOF
     /usr/bin/shasum -a 256 Focus.zip > Focus.zip.sha256
   )
   echo "Wrote $app_dir/Focus.zip"
+
+  dmg="$stage/dmg"
+  mkdir -p "$dmg"
+  /usr/bin/ditto "$app" "$dmg/Focus.app"
+  /bin/cp "$bundle/How to open.txt" "$dmg/How to open.txt"
+  rm -f "$app_dir/Focus.dmg"
+  /usr/bin/hdiutil create -volname "Focus" -srcfolder "$dmg" -ov -format UDZO "$app_dir/Focus.dmg" >/dev/null
+  echo "Wrote $app_dir/Focus.dmg"
 fi

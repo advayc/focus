@@ -25,4 +25,5 @@ jobs:
           files: |
             dist/Focus.zip
             dist/Focus.zip.sha256
+            dist/Focus.dmg
           generate_release_notes: true

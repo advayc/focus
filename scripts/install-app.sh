@@ -142,5 +142,10 @@ if ! launchctl bootstrap "gui/$uid" "$agent_path"; then
   exit 1
 fi
 
+if [ "${FOCUS_OPEN:-0}" = "1" ]; then
+  /bin/sleep 0.4
+  /usr/bin/open "$app_path" >/dev/null 2>&1 || true
+fi
+
 echo "Focus is installed and runs at login from the menu bar."
 echo "Open it from the menu bar icon. macOS will ask for an administrator password the first time you start a block."
