@@ -263,7 +263,12 @@ final class PomodoroController: ObservableObject {
 
     private func announce() {
         alarm.play(defaults: defaults)
+        SessionFinish.showHUD(title: finishHUDTitle)
         onAlert?()
+    }
+
+    private var finishHUDTitle: String {
+        cycle.phase.isBreak ? "Focus complete" : "Break complete"
     }
 
     private func update(_ change: (inout PomodoroCycle) -> Void) {
@@ -343,7 +348,7 @@ final class PomodoroController: ObservableObject {
     }
 }
 
-/// Owns its sound instance so volume and repeat settings apply only to Pomodoro.
+/// Owns its sound instance so overlapping end chimes do not share volume or repeat state.
 final class PomodoroAlarm: NSObject, NSSoundDelegate {
     static let choices = ["None", "Glass", "Ping", "Pop", "Purr", "Tink", "Hero"]
     static let defaultSound = "Glass"
@@ -392,14 +397,58 @@ struct TimerModePicker: View {
     @Binding var mode: String
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            choices
+                .pickerStyle(.segmented)
+                .frame(width: 154)
+            choices
+                .pickerStyle(.menu)
+                .fixedSize()
+        }
+        .help("Run one block, or alternate focus blocks with breaks.")
+    }
+
+    private var choices: some View {
         Picker("Timer mode", selection: $mode) {
             Text("Block").tag("block")
             Text("Pomodoro").tag("pomodoro")
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(maxWidth: 220)
-        .help("Run one block, or alternate focus blocks with breaks.")
+    }
+}
+
+struct SessionEndSoundControls: View {
+    var showsHeading = true
+    @AppStorage(PomodoroSettings.Key.alarm) private var alarm = PomodoroAlarm.defaultSound
+    @AppStorage(PomodoroSettings.Key.volume) private var volume = 0.75
+    @AppStorage(PomodoroSettings.Key.repeats) private var repeats = 1
+    @State private var preview = PomodoroAlarm()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if showsHeading {
+                Text("End sound").font(.subheadline.weight(.semibold))
+            }
+            Picker("Sound", selection: $alarm) {
+                ForEach(PomodoroAlarm.choices, id: \.self) { Text($0).tag($0) }
+            }
+            Group {
+                Slider(value: $volume, in: 0...1) { Text("Volume") }
+                    .accessibilityValue("\(Int(volume * 100)) percent")
+                Stepper(value: $repeats, in: 1...5, step: 1) {
+                    HStack {
+                        Text("Play sound").foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(repeats) ×").monospacedDigit()
+                    }
+                }
+                .accessibilityLabel("Play sound")
+                .accessibilityValue("\(repeats) times")
+                Button("Preview sound") { preview.play() }
+            }
+            .disabled(alarm == "None")
+        }
+        .onDisappear { preview.stop() }
     }
 }
 
@@ -412,10 +461,6 @@ struct PomodoroSettingsEditor: View {
 
     @AppStorage(PomodoroSettings.Key.autoStartBreaks) private var autoStartBreaks = true
     @AppStorage(PomodoroSettings.Key.display) private var display = PomodoroDisplay.digits
-    @AppStorage(PomodoroSettings.Key.alarm) private var alarm = PomodoroAlarm.defaultSound
-    @AppStorage(PomodoroSettings.Key.volume) private var volume = 0.75
-    @AppStorage(PomodoroSettings.Key.repeats) private var repeats = 1
-    @State private var preview = PomodoroAlarm()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -423,6 +468,7 @@ struct PomodoroSettingsEditor: View {
             Picker("Timer display", selection: $display) {
                 ForEach(PomodoroDisplay.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
+            TimerSizeSlider()
             Divider()
             Text("Timer lengths").font(.subheadline.weight(.semibold))
             row("Focus", value: $focus, range: PomodoroSettings.focusRange, step: 5, unit: "min")
@@ -433,21 +479,10 @@ struct PomodoroSettingsEditor: View {
             Toggle("Auto-start focus rounds", isOn: $autoStart)
                 .help("Each focus round may ask for your administrator password.")
             Divider()
-            Text("End sound").font(.subheadline.weight(.semibold))
-            Picker("Sound", selection: $alarm) {
-                ForEach(PomodoroAlarm.choices, id: \.self) { Text($0).tag($0) }
-            }
-            Group {
-                Slider(value: $volume, in: 0...1) { Text("Volume") }
-                    .accessibilityValue("\(Int(volume * 100)) percent")
-                row("Play sound", value: $repeats, range: 1...5, step: 1, unit: "×")
-                Button("Preview sound") { preview.play() }
-            }
-            .disabled(alarm == "None")
+            SessionEndSoundControls()
         }
         .padding(16)
         .frame(width: 320)
-        .onDisappear { preview.stop() }
     }
 
     private func row(_ title: String, value: Binding<Int>, range: ClosedRange<Int>, step: Int, unit: String) -> some View {
@@ -504,7 +539,6 @@ struct PomodoroProgress: View {
 struct PomodoroPanel: View {
     @ObservedObject var store: Store
     @ObservedObject var pomodoro: PomodoroController
-    @Binding var mode: String
     var disabled = false
     var large = false
     var diameter: CGFloat = 260
@@ -515,6 +549,7 @@ struct PomodoroPanel: View {
     @AppStorage(PomodoroSettings.Key.rounds) private var rounds = PomodoroSettings.standard.roundsBeforeLongBreak
     @AppStorage(PomodoroSettings.Key.display) private var display = PomodoroDisplay.digits
     @State private var selection: PomodoroPhase = .focus
+    @AppStorage("focusDialScale") private var timerScale = 100.0
     @State private var editing = false
 
     private var cycle: PomodoroCycle { pomodoro.cycle }
@@ -552,8 +587,6 @@ struct PomodoroPanel: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                TimerModePicker(mode: $mode)
-                    .disabled(cycle.isActive || store.startingBlock)
                 Button {
                     display = display == .digits ? .dial : .digits
                 } label: {
@@ -568,7 +601,6 @@ struct PomodoroPanel: View {
                 }
                 .accessibilityLabel("Pomodoro settings")
                 .help("Pomodoro settings")
-                .popover(isPresented: $editing) { PomodoroSettingsEditor() }
             }
             .buttonStyle(.borderless)
 
@@ -587,30 +619,44 @@ struct PomodoroPanel: View {
                         .font(.callout.weight(.semibold))
                 }
 
-                if let end {
-                    TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
-                        let remaining = max(0, end.timeIntervalSince(context.date))
-                        let duration = start.map { end.timeIntervalSince($0) } ?? length
-                        clock(remaining: remaining, progress: min(1, remaining / max(1, duration)))
+                Button { editing = true } label: {
+                    if let end {
+                        TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
+                            let remaining = max(0, end.timeIntervalSince(context.date))
+                            let duration = start.map { end.timeIntervalSince($0) } ?? length
+                            clock(remaining: remaining, progress: min(1, remaining / max(1, duration)))
+                        }
+                    } else {
+                        clock(remaining: length, progress: 1)
                     }
-                } else {
-                    clock(remaining: length, progress: 1)
                 }
-
-                if focusSession == nil { breakOrStartControls }
+                .buttonStyle(.plain)
+                .help("Click the timer to change its duration, display, or size")
+                .accessibilityHint("Opens Pomodoro settings")
+                .popover(isPresented: $editing) { PomodoroSettingsEditor() }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, large ? 18 : 9)
+            .padding(.vertical, large ? 18 : 0)
             .frame(maxWidth: 440)
 
             if let session = focusSession {
                 HStack {
                     PomodoroProgress(cycle: cycle, rounds: roundCount)
+                    if !sameGroup(session.name, "Focus session") {
+                        Circle().fill(store.displayColor(session.name)).frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                        Text(session.name).font(.callout).lineLimit(1)
+                    }
                     SessionGroupButton(store: store, session: session)
                 }
                 BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
-            } else if phase == .focus {
-                BlockGroupPicker(store: store).frame(maxWidth: 340)
+            } else {
+                if phase == .focus {
+                    BlockGroupPicker(store: store)
+                        .frame(maxWidth: 340)
+                        .disabled(store.startingBlock)
+                }
+                breakOrStartControls
             }
             if cycle.isActive && cycle.standaloneBreak != true {
                 HStack(spacing: 10) {
@@ -666,7 +712,8 @@ struct PomodoroPanel: View {
     private func clock(remaining: TimeInterval, progress: Double) -> some View {
         let seconds = max(0, Int(ceil(remaining)))
         let time = String(format: "%02d:%02d", seconds / 60, seconds % 60)
-        let size: CGFloat = large ? max(100, min(diameter - 24, 220)) : 85
+        let scale = min(140, max(60, timerScale)) / 100
+        let size: CGFloat = large ? min(diameter * 0.8, 320) : 85 * scale
         return ZStack {
             if display == .dial {
                 Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 4)
@@ -677,12 +724,12 @@ struct PomodoroPanel: View {
                     .rotationEffect(.degrees(-90))
             }
             Text(time)
-                .font(.system(size: display == .dial ? (large ? size * 0.23 : 21) : (large ? 76 : 49), weight: .semibold, design: .rounded))
+                .font(.system(size: display == .dial ? size * 0.24 : (large ? 76 : 49) * scale, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
         }
-        .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 100 : 58))
+        .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 100 : 58) * scale)
         .accessibilityLabel("Time remaining")
         .accessibilityValue("\(seconds / 60) minutes, \(seconds % 60) seconds")
     }

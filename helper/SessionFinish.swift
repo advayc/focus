@@ -39,16 +39,15 @@ enum SessionFinish {
             ?? NSScreen.screens.first
         guard let screen else { return }
         state.title = title
-        state.appeared = false
+        state.appeared = true
         let panel = panel ?? FinishPanel(state: state)
         self.panel = panel
         panel.layoutHUD()
         panel.setFrame(hudFrame(in: screen.visibleFrame, size: panel.hudSize), display: true)
+        state.appeared = false
         panel.alphaValue = 1
         panel.orderFrontRegardless()
         DispatchQueue.main.async {
-            panel.layoutHUD()
-            panel.setFrame(hudFrame(in: screen.visibleFrame, size: panel.hudSize), display: true)
             withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
                 state.appeared = true
             }
@@ -127,14 +126,14 @@ private final class FinishPanel: NSPanel {
         becomesKeyOnlyIfNeeded = true
         appearance = NSAppearance(named: .darkAqua)
         level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle, .stationary]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         hosting.sizingOptions = [.intrinsicContentSize]
         contentView = hosting
     }
 
     var hudSize: NSSize {
         let size = hosting.fittingSize
-        return NSSize(width: max(1, size.width), height: max(1, size.height))
+        return NSSize(width: max(180, size.width), height: max(52, size.height))
     }
 
     func layoutHUD() {

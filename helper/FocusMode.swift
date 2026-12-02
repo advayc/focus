@@ -96,27 +96,34 @@ struct BlockGroupPicker: View {
     }
 
     private var current: String { store.rememberedGroup() }
-    private var currentColor: Color {
-        current.isEmpty ? Color.secondary.opacity(0.45) : store.displayColor(current)
-    }
     private var currentTitle: String { current.isEmpty ? "Group" : current }
 
     var body: some View {
-        Menu {
-            item("No group", selected: current.isEmpty) { store.rememberGroup("") }
-            ForEach(groupChoices, id: \.self) { name in
-                item(name, selected: sameGroup(name, current)) { store.rememberGroup(name) }
+        HStack(spacing: 5) {
+            if !current.isEmpty {
+                Circle()
+                    .fill(store.displayColor(current))
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
             }
-        } label: {
-            label
+            Menu {
+                item("No group", selected: current.isEmpty) { store.rememberGroup("") }
+                ForEach(groupChoices, id: \.self) { name in
+                    item(name, selected: sameGroup(name, current)) { store.rememberGroup(name) }
+                }
+            } label: {
+                Text(currentTitle)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.visible)
+            .help("Choose a group")
+            .accessibilityLabel("Group")
+            .accessibilityValue(current.isEmpty ? "No group" : current)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
         .fixedSize(horizontal: style == .caption, vertical: true)
         .frame(maxWidth: style == .row ? .infinity : nil)
-        .help("Choose a group")
-        .accessibilityLabel("Group")
-        .accessibilityValue(current.isEmpty ? "No group" : current)
     }
 
     private func item(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -126,35 +133,6 @@ struct BlockGroupPicker: View {
             } else {
                 Text(title)
             }
-        }
-    }
-
-    @ViewBuilder private var label: some View {
-        switch style {
-        case .caption:
-            HStack(spacing: 6) {
-                Circle().fill(currentColor).frame(width: 7, height: 7)
-                Text(currentTitle)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-        case .row:
-            HStack(spacing: 8) {
-                Circle().fill(currentColor).frame(width: 8, height: 8)
-                Text("Group").foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                Text(current.isEmpty ? "No group" : current)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .font(.callout)
-            .contentShape(Rectangle())
         }
     }
 }
@@ -250,6 +228,7 @@ struct FocusMode: View {
     @ObservedObject var store: Store
     @ObservedObject var pomodoro: PomodoroController
     @Binding var minutes: Double
+    let timerMode: String
     let musicEnabled: Bool
     let windowActive: Bool
     let isDemo: Bool
@@ -261,7 +240,6 @@ struct FocusMode: View {
     @AppStorage("focusBottomSpotifyGap") private var bottomSpotifyGap = 16.0
     @AppStorage("focusDialScale") private var dialScale = 100.0
     @AppStorage("focusSpotifyWidth") private var spotifyWidth = 100.0
-    @AppStorage("timerMode") private var timerMode = "block"
 
     private var activeSession: Session? {
         guard store.running else { return nil }
@@ -379,7 +357,7 @@ struct FocusMode: View {
     private func timerSection(diameter: CGFloat) -> some View {
         VStack(spacing: 12) {
             if pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
-                PomodoroPanel(store: store, pomodoro: pomodoro, mode: $timerMode, disabled: isDemo,
+                PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo,
                               large: true, diameter: diameter, windowActive: windowActive)
             } else if let session = activeSession {
                 TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
@@ -395,8 +373,6 @@ struct FocusMode: View {
                           groupName: group.isEmpty ? nil : group,
                           groupColor: group.isEmpty ? .secondary : store.displayColor(group),
                           picksGroup: true)
-                TimerModePicker(mode: $timerMode)
-                    .disabled(isDemo)
                 BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running, dialEditingAvailable: true)
             }
             if let error = store.readError {
@@ -434,6 +410,23 @@ private struct CenteredFocusLayout: Layout {
     }
 }
 
+struct TimerSizeSlider: View {
+    @AppStorage("focusDialScale") private var scale = 100.0
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Slider(value: $scale, in: 60...140, step: 5) {
+                Text("Timer size")
+            }
+            .accessibilityValue("\(Int(scale)) percent")
+            Text("\(Int(scale))%")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 struct FocusDial: View {
     @ObservedObject var store: Store
     let session: Session?
@@ -445,6 +438,7 @@ struct FocusDial: View {
     var picksGroup = false
 
     @AppStorage("focusDialColor") private var dialColor = "007AFF"
+    @State private var showDialSettings = false
     @State private var editing = false
     @State private var draft = ""
     @FocusState private var fieldFocused: Bool
@@ -528,6 +522,26 @@ struct FocusDial: View {
             .padding(.horizontal, 28)
         }
         .frame(width: diameter, height: diameter)
+        .overlay(alignment: .bottom) {
+            if !editing {
+                Button { showDialSettings.toggle() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dial settings")
+                .help("Dial settings")
+                .popover(isPresented: $showDialSettings) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Dial settings").font(.headline)
+                        TimerSizeSlider()
+                    }
+                    .padding(16)
+                    .frame(width: 270)
+                }
+                .padding(.bottom, diameter * 0.10)
+            }
+        }
         .onChange(of: fieldFocused) { focused in
             if editing && !focused { commitEdit() }
         }
