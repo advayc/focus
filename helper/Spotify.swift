@@ -178,6 +178,19 @@ final class SpotifyBridge: @unchecked Sendable {
         try await enqueue { try self.perform(command, timeout: timeout) }
     }
 
+    func volume() async throws -> Double {
+        try await enqueue { try self.scalar(self.get(self.specifier("pVol"), timeout: 1.2)) }
+    }
+
+    func setVolume(_ value: Double) async throws {
+        try await enqueue {
+            let event = try self.event(AEEventClass(kAECoreSuite), AEEventID(kAESetData))
+            event.setParam(try self.specifier("pVol"), forKeyword: keyDirectObject)
+            event.setParam(NSAppleEventDescriptor(int32: Int32(value.rounded())), forKeyword: keyAEData)
+            _ = try self.send(event, timeout: 1.2)
+        }
+    }
+
     private func enqueue<T>(_ work: @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
@@ -670,6 +683,9 @@ struct SpotifyPanel: View {
     @AppStorage("spotifyLargeArtwork") private var largeArtwork = false
     @AppStorage("spotifyCenterLyrics") private var centerLyricsPreferred = false
     @StateObject private var controller = SpotifyController()
+    @State private var volume = 50.0
+    @State private var volumeTask: Task<Void, Never>?
+    private let volumeBridge = SpotifyBridge()
     @State private var showLyrics = false
     @State private var showQueue = false
     @State private var showSpotifyAccount = false
@@ -980,12 +996,24 @@ struct SpotifyPanel: View {
     }
 
     private func transport(_ playback: SpotifyPlayback) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 3) {
             transportButton("backward.end.fill", label: "Previous track", command: .previous)
             transportButton(playback.playing ? "pause.fill" : "play.fill", label: playback.playing ? "Pause" : "Play", command: .toggle)
             transportButton("forward.end.fill", label: "Next track", command: .next)
             if playback.track != nil { transportButton("stop.fill", label: "Stop and rewind", command: .stop) }
+            Spacer(minLength: 8)
+            Image(systemName: "speaker.fill").foregroundStyle(.secondary)
+            Slider(value: $volume, in: 0...100, onEditingChanged: { editing in
+                if !editing { volumeTask?.cancel(); volumeTask = Task { try? await volumeBridge.setVolume(volume) } }
+            })
+            .frame(minWidth: 120, idealWidth: 200, maxWidth: 220)
+            .accessibilityLabel("Spotify volume")
+            .onChange(of: volume) { value in
+                volumeTask?.cancel()
+                volumeTask = Task { try? await Task.sleep(nanoseconds: 100_000_000); if !Task.isCancelled { try? await volumeBridge.setVolume(value) } }
+            }
         }
+        .task { if !isDemo, let current = try? await volumeBridge.volume() { volume = current } }
         .disabled(isDemo)
     }
 

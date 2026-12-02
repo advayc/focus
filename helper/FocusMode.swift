@@ -318,6 +318,7 @@ struct FocusDial: View {
     let groupName: String?
     let groupColor: Color
 
+    @AppStorage("focusDialColor") private var dialColor = "007AFF"
     @State private var editing = false
     @State private var draft = ""
     @FocusState private var fieldFocused: Bool
@@ -328,10 +329,8 @@ struct FocusDial: View {
         return min(1, remaining / max(1, session.plannedEnd.timeIntervalSince(session.start)))
     }
     private var accent: Color {
-        guard session != nil else { return .accentColor }
-        if remaining <= 60 { return .red }
-        if remaining <= 300 { return .orange }
-        return .accentColor
+        let value = UInt(dialColor, radix: 16) ?? 0x007AFF
+        return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
     }
     private var time: String {
         let text = countdownText(remaining)

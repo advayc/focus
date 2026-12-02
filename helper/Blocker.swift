@@ -84,7 +84,7 @@ enum FocusBlock {
     static func activeApps() -> [String] {
         guard let data = try? Data(contentsOf: statusURL), let status = try? JSONDecoder().decode(FocusStatus.self, from: data),
               status.running, status.end.map({ $0 > Date().timeIntervalSince1970 }) ?? true else { return [] }
-        return status.apps
+        return Array(Set(status.apps + load().apps))
     }
 
     static func start(minutes: Int) throws {
@@ -107,7 +107,7 @@ enum FocusBlock {
             let bundle = bundleIdentifier(for: app)
             guard !bundle.isEmpty, !protectedApps.contains(bundle.lowercased()) else { continue }
             for item in running where item.bundleIdentifier?.caseInsensitiveCompare(bundle) == .orderedSame {
-                if item.terminate() == false { item.forceTerminate() }
+                item.forceTerminate()
             }
         }
     }

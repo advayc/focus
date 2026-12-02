@@ -677,14 +677,15 @@ struct Dashboard: View {
     @State private var groupEditor: GroupEditorRequest?
     @State private var scheduleBlock = false
     @State private var exportSessions = false
+    @AppStorage("focusDialColor") private var dialColor = "007AFF"
     @State private var showSettings = false
     @State private var showLayoutControls = false
     @State private var showBlocklist = false
     @State private var blockMinutes: Double = 35
 
-    private enum Page { case timer, history, groups }
+    private enum Page { case timer, history, groups, settings }
     private var largeTimer: Bool { isDemo ? previewTimer : expanded }
-    private var useLargeWindow: Bool { page == .history || largeTimer }
+    private var useLargeWindow: Bool { page == .history || page == .settings || (page == .timer && largeTimer) }
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
     init(store: Store, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
@@ -714,6 +715,8 @@ struct Dashboard: View {
                 }
             case .groups:
                 groupManagement
+            case .settings:
+                ScrollView { settingsPopover.frame(maxWidth: 620, alignment: .leading).frame(maxWidth: .infinity) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -837,16 +840,14 @@ struct Dashboard: View {
                 .buttonHover()
             }
             Button {
-                showSettings.toggle()
+                page = page == .settings ? .timer : .settings
             } label: {
                 Image(systemName: "gearshape").frame(width: 20)
             }
             .accessibilityLabel("Settings")
             .help("Settings")
             .buttonHover()
-            .popover(isPresented: $showSettings) {
-                settingsPopover
-            }
+
         }
         .padding(.horizontal, useLargeWindow ? 22 : 10)
         .padding(.vertical, useLargeWindow ? 12 : 7)
@@ -857,6 +858,16 @@ struct Dashboard: View {
             Text("Settings").font(.headline)
 
             settingsSection("Focus") {
+                ColorPicker("Timer dial color", selection: Binding(
+                    get: {
+                        let value = UInt(dialColor, radix: 16) ?? 0x007AFF
+                        return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
+                    },
+                    set: { color in
+                        guard let rgb = NSColor(color).usingColorSpace(.deviceRGB) else { return }
+                        dialColor = String(format: "%02X%02X%02X", Int((rgb.redComponent * 255).rounded()), Int((rgb.greenComponent * 255).rounded()), Int((rgb.blueComponent * 255).rounded()))
+                    }
+                ), supportsOpacity: false)
                 Toggle("Expanded Focus Mode", isOn: $expanded)
                     .onChange(of: expanded) { _ in page = .timer }
                 Toggle("Show Spotify panel", isOn: $showSpotify)
@@ -932,8 +943,8 @@ struct Dashboard: View {
             settingsSection("Spotify") {
                 if showSpotify {
                     Button(SpotifyAPI.isSignedIn ? "Queue account…" : "Connect queue…") {
-                        showSettings = false
-                        NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSpotifyAccount"), object: nil)
+                        page = .timer
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSpotifyAccount"), object: nil) }
                     }
                     .help("Sign in with Spotify Web API to show the upcoming queue.")
                     .buttonHover()
@@ -960,7 +971,7 @@ struct Dashboard: View {
         }
         .toggleStyle(.checkbox)
         .padding(16)
-        .frame(width: 280, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func settingsSection<Content: View>(_ title: String, showsDivider: Bool = true, @ViewBuilder content: () -> Content) -> some View {
@@ -1225,6 +1236,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = hostingView
         window.contentMinSize = NSSize(width: 360, height: 220)
         if !isDemo {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { _ in
+                FocusBlock.enforceRunningApps()
+            }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.autosaveName = NSStatusItem.AutosaveName("SelfControlTracker")
             item.isVisible = true
