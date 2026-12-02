@@ -15,6 +15,7 @@ staged_app="$stage_dir/Focus.app"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources" "$stage_dir/sources"
 cp "$project_dir/helper/Info.plist" "$staged_app/Contents/Info.plist"
 cp "$project_dir/helper/SelfControlIcon.icns" "$staged_app/Contents/Resources/SelfControlIcon.icns"
+cp "$project_dir/helper/Blocked.wav" "$staged_app/Contents/Resources/Blocked.wav"
 if ! command -v cargo >/dev/null 2>&1; then
   echo "Rust is required to build the blocker. Install rustup, then run this installer again." >&2
   exit 1

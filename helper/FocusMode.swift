@@ -29,8 +29,39 @@ struct BlockStartControls: View {
         )
     }
 
+    private var groupSelection: Binding<String> {
+        Binding(get: { store.rememberedGroup() }, set: { store.rememberGroup($0) })
+    }
+
+    private var groupChoices: [String] {
+        let current = store.rememberedGroup()
+        var names = store.groups()
+        if !current.isEmpty && !names.contains(where: { $0 == current }) {
+            names.insert(current, at: 0)
+        }
+        return names
+    }
+
     var body: some View {
         VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(store.rememberedGroup().isEmpty ? Color.secondary.opacity(0.45) : store.displayColor(store.rememberedGroup()))
+                    .frame(width: 8, height: 8)
+                Text("Group").foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Picker("Group", selection: groupSelection) {
+                    Text("No group").tag("")
+                    ForEach(groupChoices, id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel("Group")
+            }
+            .font(.callout)
             Stepper(value: $minutes, in: Double(minBlockMinutes)...Double(maxBlockMinutes), step: 1) {
                 HStack {
                     Text("Block length").foregroundStyle(.secondary)
@@ -70,6 +101,33 @@ struct BlockStartControls: View {
 
     static func clamp(_ value: Double) -> Double {
         min(Double(maxBlockMinutes), max(Double(minBlockMinutes), value.rounded()))
+    }
+}
+
+struct BlockTimeControls: View {
+    var disabled = false
+    let extend: (Int) -> Void
+    let custom: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            extendButton(15)
+            extendButton(30)
+            Button("Custom…", action: custom)
+                .controlSize(.small)
+                .disabled(disabled)
+                .help("Add a different number of minutes to this block.")
+                .buttonHover()
+        }
+    }
+
+    private func extendButton(_ minutes: Int) -> some View {
+        Button("+\(minutes) min") { extend(minutes) }
+            .controlSize(.small)
+            .disabled(disabled)
+            .help("Add \(minutes) minutes to this block.")
+            .accessibilityLabel("Add \(minutes) minutes")
+            .buttonHover()
     }
 }
 
@@ -270,9 +328,12 @@ struct FocusMode: View {
                 }
                 SessionGroupButton(store: store, session: session)
                     .frame(maxWidth: 380)
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
             } else {
+                let group = store.rememberedGroup()
                 FocusDial(session: nil, minutes: $minutes, now: .now, diameter: diameter,
-                          groupName: nil, groupColor: .secondary)
+                          groupName: group.isEmpty ? nil : group,
+                          groupColor: group.isEmpty ? .secondary : store.displayColor(group))
                 BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running, dialEditingAvailable: true)
             }
             if let error = store.readError {
@@ -336,11 +397,17 @@ struct FocusDial: View {
         let text = countdownText(remaining)
         return text.hasPrefix("00:") ? String(text.dropFirst(3)) : text
     }
-    private var caption: String {
-        guard session != nil else { return editing ? "Minutes, 1h30m, or h:mm:ss" : "Ready to focus" }
+    private var groupLabel: String? {
         let name = groupName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if name.isEmpty || name == "Focus session" { return "No group" }
+        if name.isEmpty || sameGroup(name, "Focus session") { return nil }
         return name
+    }
+    private var caption: String {
+        if session == nil {
+            if editing { return "Minutes, 1h30m, or h:mm:ss" }
+            return groupLabel ?? "Ready to focus"
+        }
+        return groupLabel ?? "No group"
     }
 
     var body: some View {
@@ -373,7 +440,7 @@ struct FocusDial: View {
                         }
                 }
                 HStack(spacing: 6) {
-                    if session != nil {
+                    if session != nil || groupLabel != nil {
                         Circle().fill(groupColor).frame(width: 7, height: 7)
                     }
                     Text(caption).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)

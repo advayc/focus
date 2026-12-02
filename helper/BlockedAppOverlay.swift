@@ -72,8 +72,13 @@ struct BlockedShake: GeometryEffect {
 }
 
 enum BlockedAppFeedback {
-    static let soundPath = "/System/Library/Sounds/Basso.aiff"
+    static let resourceName = "Blocked"
+    static let fallbackPath = "/System/Library/Sounds/Tink.aiff"
     static let cooldown: TimeInterval = 0.85
+
+    static var soundPath: String {
+        Bundle.main.url(forResource: resourceName, withExtension: "wav")?.path ?? fallbackPath
+    }
 
     static func shouldPlay(now: TimeInterval, last: TimeInterval, cooldown: TimeInterval = cooldown) -> Bool {
         now - last >= cooldown

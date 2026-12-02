@@ -56,6 +56,22 @@ func sessionTimeText(_ session: Session) -> String {
     let endText = end.formatted(date: Calendar.current.isDate(session.start, inSameDayAs: end) ? .omitted : .abbreviated, time: .shortened)
     return prefix + start + " – " + endText
 }
+func promptExtendBlock(_ store: Store) {
+    let alert = NSAlert()
+    alert.messageText = "Add time to this block?"
+    alert.informativeText = "The minutes are added to the time still left. A block cannot be shortened."
+    alert.addButton(withTitle: "Extend")
+    alert.addButton(withTitle: "Cancel")
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
+    field.placeholderString = "Minutes"
+    field.stringValue = "15"
+    alert.accessoryView = field
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let minutes = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    store.extendBlock(by: minutes)
+}
+
 func countdownText(_ seconds: TimeInterval) -> String {
     let total = max(0, Int(ceil(seconds)))
     let hours = total / 3600, minutes = (total % 3600) / 60, remainder = total % 60
@@ -175,8 +191,37 @@ final class Store: ObservableObject {
                 readError = "Could not read the existing session history. It has not been changed."
             }
         }
-        if archiveHealthy { importLegacyGroups() }
+        if archiveHealthy {
+            importLegacyGroups()
+            seedRememberedGroup()
+        }
         if startTimer { startMonitoring() }
+    }
+    /// The group preselected for the next block. Empty means no group.
+    func rememberedGroup() -> String {
+        let trimmed = nextName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || sameGroup(trimmed, "Focus session") { return "" }
+        return groups().first { sameGroup($0, trimmed) } ?? trimmed
+    }
+    func rememberGroup(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || sameGroup(trimmed, "Focus session") {
+            nextName = "Focus session"
+        } else if let existing = groups().first(where: { sameGroup($0, trimmed) }) {
+            nextName = existing
+        } else if let valid = try? validatedGroupName(trimmed) {
+            nextName = valid
+        } else {
+            nextName = "Focus session"
+        }
+        save()
+    }
+    private func seedRememberedGroup() {
+        guard nextName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let recent = sessions.first(where: { !sameGroup($0.name, "Focus session") }),
+              let name = try? validatedGroupName(recent.name) else { return }
+        nextName = groups().first { sameGroup($0, name) } ?? name
+        save()
     }
     func startMonitoring() {
         poll()
@@ -209,6 +254,21 @@ final class Store: ObservableObject {
             return true
         } catch { readError = "Could not save session history: \(error.localizedDescription)"; return false }
     }
+    func extendBlock(by minutes: Int) {
+        guard (1...240).contains(minutes) else {
+            readError = "Enter between 1 and 240 minutes."
+            return
+        }
+        do {
+            try FocusBlock.extend(by: minutes)
+            readError = nil
+            poll()
+        } catch {
+            let message = error.localizedDescription
+            if message == "The block was not changed." { return }
+            readError = message
+        }
+    }
     func poll(now: Date = Date()) {
         guard archiveHealthy else { return }
         importLegacyGroups()
@@ -236,9 +296,10 @@ final class Store: ObservableObject {
                 if sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
             } else {
                 let chosen = nextName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let session = Session(name: chosen.isEmpty ? "Focus session" : chosen, start: now, plannedEnd: end, estimatedStart: false)
+                let sessionName = (chosen.isEmpty || sameGroup(chosen, "Focus session")) ? "Focus session" : chosen
+                let session = Session(name: sessionName, start: now, plannedEnd: end, estimatedStart: false)
                 sessions.insert(session, at: 0)
-                nextName = ""; save()
+                save()
                 onSessionStarted?(session.id)
             }
         } else {
@@ -257,15 +318,20 @@ final class Store: ObservableObject {
         let canonical = groups().first { sameGroup($0, name) } ?? name
         let previousSessions = sessions
         let previousGroups = storedGroups
+        let previousNextName = nextName
         // Keep groups that were previously represented only by this session.
         storedGroups = groups()
         if !sameGroup(canonical, "Focus session"), !storedGroups.contains(where: { sameGroup($0, canonical) }) {
             storedGroups.append(canonical)
         }
         sessions[index].name = canonical
+        if sessions[index].actualEnd == nil {
+            nextName = sameGroup(canonical, "Focus session") ? "Focus session" : canonical
+        }
         if !save() {
             sessions = previousSessions
             storedGroups = previousGroups
+            nextName = previousNextName
             throw groupError("Could not save the session. Try again.")
         }
     }
@@ -355,7 +421,7 @@ final class Store: ObservableObject {
         let previousGroups = storedGroups, previousSessions = sessions, previousNextName = nextName
         storedGroups.removeAll { sameGroup($0, name) }
         for index in sessions.indices where sameGroup(sessions[index].name, name) { sessions[index].name = "Focus session" }
-        if sameGroup(nextName, name) { nextName = "" }
+        if sameGroup(nextName, name) { nextName = "Focus session" }
         if !save() {
             storedGroups = previousGroups; sessions = previousSessions; nextName = previousNextName
             throw groupError("Could not delete the group. Try again.")
@@ -1140,6 +1206,7 @@ struct Dashboard: View {
                     Text(countdownText(seconds))
                         .font(.system(size: 42)).monospacedDigit().lineLimit(1)
                 }
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
             } else {
                 Text(store.status).font(.headline)
                 BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
@@ -1196,29 +1263,7 @@ struct Dashboard: View {
     }
 
     private func promptExtend() {
-        let alert = NSAlert()
-        alert.messageText = "Add time to this block?"
-        alert.informativeText = "The minutes are added to the time still left. A block cannot be shortened."
-        alert.addButton(withTitle: "Extend")
-        alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
-        field.placeholderString = "Minutes"
-        field.stringValue = "15"
-        alert.accessoryView = field
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let minutes = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        guard (1...240).contains(minutes) else {
-            store.readError = "Enter between 1 and 240 minutes."
-            return
-        }
-        do {
-            try FocusBlock.extend(by: minutes)
-            store.readError = nil
-            store.poll()
-        } catch {
-            store.readError = error.localizedDescription
-        }
+        promptExtendBlock(store)
     }
 
     private func editGroup(_ name: String) { groupEditor = GroupEditorRequest(original: name) }
@@ -1696,7 +1741,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(emptySummary.total == 0 && emptySummary.activeDays == 0 && emptySummary.blocks == 0)
     var prompts = 0; s.onSessionStarted = { _ in prompts += 1 }
     s.nextName = "Study"; s.apply(BlockState(running: true, end: end), now: start)
-    precondition(s.sessions.count == 1 && s.sessions[0].name == "Study")
+    precondition(s.sessions.count == 1 && s.sessions[0].name == "Study" && s.nextName == "Study")
     s.apply(BlockState(running: true, end: end.addingTimeInterval(600)), now: start.addingTimeInterval(10))
     precondition(s.sessions.count == 1 && s.sessions[0].plannedEnd == end.addingTimeInterval(600) && prompts == 1)
     let expiredBlock = BlockState(running: true, end: end.addingTimeInterval(600))
@@ -1804,7 +1849,7 @@ if CommandLine.arguments.contains("--self-test") {
     splitStore.sessions.append(active)
     splitStore.running = true
     try! splitStore.setSessionGroup(active.id, to: "Study B")
-    precondition(splitStore.sessions.last?.id == active.id && splitStore.sessions.last?.name == "Study B" && splitStore.sessions.last?.actualEnd == nil && splitStore.sessions.last?.plannedEnd == active.plannedEnd && splitStore.sessions.last?.estimatedStart == true && splitStore.running)
+    precondition(splitStore.sessions.last?.id == active.id && splitStore.sessions.last?.name == "Study B" && splitStore.sessions.last?.actualEnd == nil && splitStore.sessions.last?.plannedEnd == active.plannedEnd && splitStore.sessions.last?.estimatedStart == true && splitStore.running && splitStore.nextName == "Study B")
     let blockerURL = path.deletingLastPathComponent().appendingPathComponent("write-failure")
     let blockerData = Data("existing file".utf8)
     try! blockerData.write(to: blockerURL)
@@ -1821,6 +1866,28 @@ if CommandLine.arguments.contains("--self-test") {
     let corruptStore = Store(archiveURL: corruptPath, startTimer: false)
     corruptStore.apply(BlockState(running: true, end: end), now: start)
     precondition((try! Data(contentsOf: corruptPath)) == Data("not a valid archive".utf8))
+    let memoryURL = path.deletingLastPathComponent().appendingPathComponent("remembered-group.json")
+    let remembered = Store(archiveURL: memoryURL, startTimer: false)
+    let blank = Session(name: "Focus session", start: end, plannedEnd: end.addingTimeInterval(60), actualEnd: end.addingTimeInterval(60))
+    let math = Session(name: "Math", start: start, plannedEnd: end, actualEnd: end)
+    remembered.sessions = [blank, math]
+    remembered.nextName = ""
+    precondition(remembered.save())
+    let seeded = Store(archiveURL: memoryURL, startTimer: false)
+    precondition(seeded.nextName == "Math" && seeded.rememberedGroup() == "Math")
+    seeded.rememberGroup("")
+    precondition(seeded.nextName == "Focus session" && seeded.rememberedGroup().isEmpty)
+    let explicitNone = Store(archiveURL: memoryURL, startTimer: false)
+    precondition(explicitNone.nextName == "Focus session" && explicitNone.rememberedGroup().isEmpty)
+    explicitNone.apply(BlockState(running: true, end: end.addingTimeInterval(5000)), now: end.addingTimeInterval(120))
+    precondition(explicitNone.sessions[0].name == "Focus session" && explicitNone.nextName == "Focus session")
+    explicitNone.rememberGroup("Math")
+    let noneEnd = explicitNone.sessions[0].plannedEnd
+    explicitNone.apply(BlockState(running: true, end: noneEnd), now: noneEnd)
+    explicitNone.apply(BlockState(running: true, end: noneEnd.addingTimeInterval(600)), now: noneEnd.addingTimeInterval(10))
+    precondition(explicitNone.sessions[0].name == "Math" && explicitNone.nextName == "Math")
+    try! explicitNone.setSessionGroup(explicitNone.sessions[0].id, to: "Physics")
+    precondition(explicitNone.sessions[0].name == "Physics" && explicitNone.nextName == "Physics" && explicitNone.rememberedGroup() == "Physics")
     let cocoaFrame = OverlayGeometry.cocoaFrame(fromQuartz: CGRect(x: 100, y: 50, width: 200, height: 300), primaryHeight: 1000)
     precondition(cocoaFrame.origin.x == 100 && cocoaFrame.origin.y == 650 && cocoaFrame.width == 200 && cocoaFrame.height == 300)
     precondition(OverlayGeometry.primaryHeight(from: [NSRect(x: 1440, y: 0, width: 800, height: 600), NSRect(x: 0, y: 0, width: 1440, height: 900)]) == 900)
@@ -1837,7 +1904,9 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0).offsetX == 0)
     precondition(abs(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 1).offsetX) < 0.0001)
     precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0.5).offsetX == -8)
+    precondition(BlockedAppFeedback.resourceName == "Blocked")
     precondition(FileManager.default.fileExists(atPath: BlockedAppFeedback.soundPath))
+    precondition(BlockedAppFeedback.soundPath.hasSuffix("Blocked.wav") || BlockedAppFeedback.soundPath == BlockedAppFeedback.fallbackPath)
     precondition(BlockedAppFeedback.shouldPlay(now: 10, last: 0, cooldown: 0.85))
     precondition(!BlockedAppFeedback.shouldPlay(now: 10.4, last: 10, cooldown: 0.85))
     precondition(BlockedAppFeedback.shouldPlay(now: 11, last: 10, cooldown: 0.85))
