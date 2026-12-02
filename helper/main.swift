@@ -218,6 +218,7 @@ final class Store: ObservableObject {
             if block == nil {
                 if status != "Ready for your next block" { status = "Ready for your next block" }
                 if running { running = false }
+                Task { @MainActor in BlockedAppOverlay.shared.refresh() }
                 return
             }
             Task { @MainActor in BlockedAppOverlay.shared.refresh() }
@@ -678,6 +679,7 @@ struct Dashboard: View {
     @State private var scheduleBlock = false
     @State private var exportSessions = false
     @AppStorage("focusDialColor") private var dialColor = "007AFF"
+    @AppStorage("settingsStyle") private var settingsStyle = "popup"
     @State private var showSettings = false
     @State private var showLayoutControls = false
     @State private var showBlocklist = false
@@ -685,7 +687,8 @@ struct Dashboard: View {
 
     private enum Page { case timer, history, groups, settings }
     private var largeTimer: Bool { isDemo ? previewTimer : expanded }
-    private var useLargeWindow: Bool { page == .history || page == .settings || (page == .timer && largeTimer) }
+    private var settingsAsOverlay: Bool { settingsStyle == "overlay" }
+    private var useLargeWindow: Bool { page == .history || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer) }
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
     init(store: Store, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
@@ -716,7 +719,7 @@ struct Dashboard: View {
             case .groups:
                 groupManagement
             case .settings:
-                ScrollView { settingsPopover.frame(maxWidth: 620, alignment: .leading).frame(maxWidth: .infinity) }
+                settingsOverlay
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -725,6 +728,16 @@ struct Dashboard: View {
         .onChange(of: useLargeWindow) { _ in updateWindowSize() }
         .onChange(of: useRegularSpotifyWindow) { _ in updateWindowSize() }
         .onChange(of: spotifyPosition) { _ in updateWindowSize() }
+        .onChange(of: settingsStyle) { style in
+            if style == "overlay" {
+                showSettings = false
+                page = .settings
+            } else if page == .settings {
+                page = .timer
+                showSettings = true
+            }
+            updateWindowSize()
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SelfControlTrackerSessionStarted"))) { _ in
             page = .timer
         }
@@ -752,6 +765,7 @@ struct Dashboard: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         Button { exportSessions = true } label: { Label("Export", systemImage: "square.and.arrow.up") }
+                            .help("Export study blocks to Apple Calendar, Google Calendar, Notion Calendar, or an ICS file.")
                             .fixedSize()
                             .buttonHover()
                         Button { scheduleBlock = true } label: { Label("Schedule", systemImage: "calendar.badge.plus") }
@@ -840,22 +854,74 @@ struct Dashboard: View {
                 .buttonHover()
             }
             Button {
-                page = page == .settings ? .timer : .settings
+                if settingsAsOverlay {
+                    showSettings = false
+                    page = page == .settings ? .timer : .settings
+                } else {
+                    if page == .settings { page = .timer }
+                    showSettings.toggle()
+                }
             } label: {
-                Image(systemName: "gearshape").frame(width: 20)
+                Image(systemName: page == .settings || showSettings ? "gearshape.fill" : "gearshape").frame(width: 20)
             }
             .accessibilityLabel("Settings")
-            .help("Settings")
+            .help(settingsAsOverlay ? "Open settings overlay" : "Open settings popup")
             .buttonHover()
+            .popover(isPresented: Binding(
+                get: { showSettings && !settingsAsOverlay },
+                set: { showSettings = $0 }
+            ), arrowEdge: .bottom) {
+                ScrollView {
+                    settingsForm
+                }
+                .frame(width: 440)
+                .frame(maxHeight: 560)
+            }
 
         }
         .padding(.horizontal, useLargeWindow ? 22 : 10)
         .padding(.vertical, useLargeWindow ? 12 : 7)
     }
 
-    private var settingsPopover: some View {
+    private var settingsOverlay: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                settingsForm
+                    .frame(maxWidth: 620, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+            }
+            Divider()
+            HStack {
+                Text("Settings stay over this window until you close them.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Done") { page = .timer }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonHover()
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var settingsForm: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Settings").font(.headline)
+
+            settingsSection("Window") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Open settings as")
+                    Picker("Open settings as", selection: $settingsStyle) {
+                        Text("Popup").tag("popup")
+                        Text("Overlay").tag("overlay")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .help("Popup opens next to the gear. Overlay fills this window.")
+                }
+            }
 
             settingsSection("Focus") {
                 ColorPicker("Timer dial color", selection: Binding(
@@ -965,6 +1031,7 @@ struct Dashboard: View {
                 } label: {
                     Label("Export sessions…", systemImage: "square.and.arrow.up")
                 }
+                .help("Export study blocks to Apple Calendar, Google Calendar, Notion Calendar, or an ICS file.")
                 .disabled(isDemo)
                 .buttonHover()
             }
@@ -1548,6 +1615,27 @@ if CommandLine.arguments.contains("--self-test") {
     let exported = FocusCalendarEvent.calendar(events: [event, second])
     precondition(exported.components(separatedBy: "BEGIN:VEVENT").count == 3)
     precondition(exported.contains("SUMMARY:Math"))
+    precondition(exported.contains("CALSCALE:GREGORIAN") && exported.contains("X-WR-CALNAME:Focus"))
+    let google = FocusCalendarEvent.googleURL(for: event)?.absoluteString ?? ""
+    precondition(google.contains("action=TEMPLATE") && google.contains("19700101T000000Z") && google.contains("calendar.google.com"))
+    precondition(FocusCalendarEvent.googleImportURL().absoluteString.contains("settings/export"))
+    precondition(FocusCalendarEvent.notionWebURL().host == "calendar.notion.so")
+    precondition(CalendarDestination.allCases.map(\.title) == ["Apple Calendar", "Google Calendar", "Notion Calendar", "ICS file"])
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    let posix = Locale(identifier: "en_US_POSIX")
+    let parsedDay = FocusDateText.parse("2026-11-25", now: date, locale: posix, calendar: utc)!
+    precondition(utc.component(.year, from: parsedDay) == 2026 && utc.component(.month, from: parsedDay) == 11 && utc.component(.day, from: parsedDay) == 25)
+    precondition(FocusDateText.parse("Nov 25, 2026", now: date, locale: posix, calendar: utc).map { utc.component(.day, from: $0) } == 25)
+    precondition(FocusDateText.parse("today", now: parsedDay, locale: posix, calendar: utc) == utc.startOfDay(for: parsedDay))
+    let firstClick = FocusDateRange.click(parsedDay, start: parsedDay, end: parsedDay, anchor: nil, calendar: utc)
+    precondition(firstClick.anchor != nil && utc.isDate(firstClick.start, inSameDayAs: parsedDay))
+    let endDay = utc.date(byAdding: .day, value: 3, to: utc.startOfDay(for: parsedDay))!
+    let rangeClick = FocusDateRange.click(endDay, start: firstClick.start, end: firstClick.end, anchor: firstClick.anchor, calendar: utc)
+    precondition(rangeClick.anchor == nil && utc.dateComponents([.day], from: rangeClick.start, to: rangeClick.end).day == 3)
+    let sameDaySession = Session(name: "Math", start: parsedDay.addingTimeInterval(3600), plannedEnd: parsedDay.addingTimeInterval(7200), actualEnd: parsedDay.addingTimeInterval(7200))
+    precondition(FocusCalendarExport.events(sessions: [sameDaySession], from: parsedDay, to: parsedDay, now: parsedDay.addingTimeInterval(8000), calendar: utc).count == 1)
+    precondition(FocusCalendarExport.events(sessions: [sameDaySession], from: endDay, to: endDay, now: parsedDay.addingTimeInterval(8000), calendar: utc).isEmpty)
 
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
     let s = Store(archiveURL: path, startTimer: false)
@@ -1702,6 +1790,25 @@ if CommandLine.arguments.contains("--self-test") {
     let corruptStore = Store(archiveURL: corruptPath, startTimer: false)
     corruptStore.apply(BlockState(running: true, end: end), now: start)
     precondition((try! Data(contentsOf: corruptPath)) == Data("not a valid archive".utf8))
+    let cocoaFrame = OverlayGeometry.cocoaFrame(fromQuartz: CGRect(x: 100, y: 50, width: 200, height: 300), primaryHeight: 1000)
+    precondition(cocoaFrame.origin.x == 100 && cocoaFrame.origin.y == 650 && cocoaFrame.width == 200 && cocoaFrame.height == 300)
+    precondition(OverlayGeometry.primaryHeight(from: [NSRect(x: 1440, y: 0, width: 800, height: 600), NSRect(x: 0, y: 0, width: 1440, height: 900)]) == 900)
+    let aligned = OverlayGeometry.aligned(NSRect(x: 10.4, y: 20.6, width: 100.2, height: 50.8), scale: 2)
+    precondition(abs(aligned.origin.x - 10.5) < 0.001 && abs(aligned.origin.y - 20.5) < 0.001)
+    precondition(OverlayGeometry.cornerRadius(for: NSRect(x: 0, y: 0, width: 1440, height: 900), screens: [NSRect(x: 0, y: 0, width: 1440, height: 900)]) == 0)
+    precondition(OverlayGeometry.cornerRadius(for: NSRect(x: 80, y: 80, width: 800, height: 500), screens: [NSRect(x: 0, y: 0, width: 1440, height: 900)]) > 0)
+    let kept = OverlayGeometry.outermost([(1, NSRect(x: 0, y: 0, width: 800, height: 600)), (2, NSRect(x: 0, y: 40, width: 800, height: 560))])
+    precondition(kept.contains(1) && kept.count == 1)
+    let sideBySide = OverlayGeometry.outermost([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 400, height: 400))])
+    precondition(sideBySide.count == 2)
+    let primary = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 900, height: 700))])
+    precondition(primary?.0 == 2)
+    let instrumentalDoc = LyricDocument(source: .lrclib, body: .instrumental)
+    precondition(!LyricsHold.shouldReplace(existingHasLyrics: true, with: instrumentalDoc))
+    precondition(!LyricsHold.shouldReplace(existingHasLyrics: true, with: nil))
+    precondition(LyricsHold.shouldReplace(existingHasLyrics: false, with: instrumentalDoc))
+    precondition(LyricsHold.shouldReplace(existingHasLyrics: false, with: nil))
+    precondition(LyricsHold.shouldReplace(existingHasLyrics: true, with: LyricDocument(source: .lrclib, body: .plain(["Hello"]))))
     let lyric = LyricsCatalog.parseLRC("[01:02.50] Hello\nnot a stamp\n[00:03] Next")
     precondition(lyric.count == 2 && abs(lyric[0].seconds - 62.5) < 0.001 && lyric[0].text == "Hello" && lyric[1].text == "Next")
     let musix = LyricsCatalog.parseMusixmatchSubtitle(#"[{"text":"One","time":{"total":1.25}},{"text":"Two","time":{"total":4}}]"#)

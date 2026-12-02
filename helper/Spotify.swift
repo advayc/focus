@@ -718,12 +718,12 @@ struct SpotifyPanel: View {
 
     var body: some View {
         Group {
-            if lyricsPlacement == .trailing, showLyrics, let playback, let track = playback.track {
+            if lyricsPlacement == .trailing, showLyrics {
                 HStack(alignment: .top, spacing: 16) {
                     panelContent
                         .frame(maxWidth: .infinity, alignment: .leading)
                     SpotifyLyricsPanel(
-                        track: track,
+                        track: playback?.track,
                         playback: playback,
                         active: active,
                         isDemo: isDemo,
@@ -752,9 +752,7 @@ struct SpotifyPanel: View {
         .onDisappear { controller.setActive(false) }
         .onChange(of: controller.playback != nil) { if $0 { connected = true } }
         .onChange(of: playback?.track?.uri) { _ in
-            if playback?.track == nil {
-                showLyrics = false
-            } else if lyricsPlacement == .trailing && centerLyricsPreferred {
+            if playback?.track != nil, lyricsPlacement == .trailing && centerLyricsPreferred {
                 showLyrics = true
             }
         }
@@ -807,7 +805,7 @@ struct SpotifyPanel: View {
                     .layoutPriority(1)
                     .buttonHover()
                 }
-                if playback?.track != nil {
+                if showLyrics || playback?.track != nil {
                     Button {
                         withAnimation(.easeInOut(duration: 0.22)) { showLyrics.toggle() }
                     } label: {
@@ -835,16 +833,6 @@ struct SpotifyPanel: View {
                         playbackProgress(playback, at: context.date)
                     }
                 }
-                if showLyrics, lyricsPlacement == .below, let track = playback.track {
-                    SpotifyLyricsPanel(
-                        track: track,
-                        playback: playback,
-                        active: active,
-                        isDemo: isDemo,
-                        seek: { controller.perform(.seek($0)) }
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
             } else {
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -859,6 +847,16 @@ struct SpotifyPanel: View {
                     .disabled(controller.connecting)
                     .buttonHover()
                 }
+            }
+            if showLyrics, lyricsPlacement == .below {
+                SpotifyLyricsPanel(
+                    track: playback?.track,
+                    playback: playback,
+                    active: active,
+                    isDemo: isDemo,
+                    seek: { controller.perform(.seek($0)) }
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
             if let message = controller.message {
                 Text(message).foregroundStyle(.red).font(.caption)
@@ -1264,17 +1262,25 @@ private enum LyricsPayload: Equatable {
     case message(String)
     case plain([String])
     case synced([SyncedLyricLine])
+
+    var hasLyrics: Bool {
+        switch self {
+        case .plain, .synced: return true
+        default: return false
+        }
+    }
 }
 
 struct SpotifyLyricsPanel: View {
-    let track: SpotifyTrack
-    let playback: SpotifyPlayback
+    let track: SpotifyTrack?
+    let playback: SpotifyPlayback?
     let active: Bool
     let isDemo: Bool
     let seek: (Double) -> Void
 
     @State private var payload: LyricsPayload = .loading
     @State private var sourceName = ""
+    @State private var displayedTrackKey = ""
     @State private var hoveredLine: Int?
 
     var body: some View {
@@ -1306,8 +1312,12 @@ struct SpotifyLyricsPanel: View {
                         .padding(.vertical, 8)
                     }
                 case .synced(let lines):
-                    TimelineView(.animation(minimumInterval: 0.12, paused: !active || !playback.playing)) { context in
-                        syncedLyrics(lines, at: playback.position(at: context.date))
+                    if followsCurrentTrack, let playback {
+                        TimelineView(.animation(minimumInterval: 0.12, paused: !active || !playback.playing)) { context in
+                            syncedLyrics(lines, at: playback.position(at: context.date), interactive: true)
+                        }
+                    } else {
+                        syncedLyrics(lines, at: -1, interactive: false)
                     }
                 }
             }
@@ -1321,11 +1331,16 @@ struct SpotifyLyricsPanel: View {
     }
 
     private var trackKey: String {
-        [track.uri, track.title, track.artist, track.album, String(Int(track.duration.rounded()))].joined(separator: "|")
+        guard let track else { return "" }
+        return [track.uri, track.title, track.artist, track.album, String(Int(track.duration.rounded()))].joined(separator: "|")
     }
 
-    private func syncedLyrics(_ lines: [SyncedLyricLine], at position: Double) -> some View {
-        let activeID = activeLineID(in: lines, at: position)
+    private var followsCurrentTrack: Bool {
+        !displayedTrackKey.isEmpty && displayedTrackKey == trackKey
+    }
+
+    private func syncedLyrics(_ lines: [SyncedLyricLine], at position: Double, interactive: Bool) -> some View {
+        let activeID = interactive ? activeLineID(in: lines, at: position) : nil
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -1333,7 +1348,7 @@ struct SpotifyLyricsPanel: View {
                         let isActive = line.id == activeID
                         let isPast = line.seconds < (lines.first { $0.id == activeID }?.seconds ?? 0)
                         Button {
-                            guard !isDemo else { return }
+                            guard !isDemo, interactive else { return }
                             seek(line.seconds)
                         } label: {
                             Text(line.text.isEmpty ? " " : line.text)
@@ -1352,8 +1367,8 @@ struct SpotifyLyricsPanel: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(isDemo)
-                        .help(isDemo ? line.text : "Jump to \(trackTime(line.seconds))")
+                        .disabled(isDemo || !interactive)
+                        .help(isDemo || !interactive ? line.text : "Jump to \(trackTime(line.seconds))")
                         .accessibilityLabel(line.text)
                         .accessibilityAddTraits(isActive ? .isSelected : [])
                         .onHover { hovering in hoveredLine = hovering ? line.id : (hoveredLine == line.id ? nil : hoveredLine) }
@@ -1393,10 +1408,9 @@ struct SpotifyLyricsPanel: View {
     }
 
     private func loadLyrics() async {
-        payload = .loading
-        sourceName = ""
         if isDemo {
             sourceName = "LRCLIB"
+            displayedTrackKey = trackKey
             payload = .synced([
                 SyncedLyricLine(id: 0, seconds: 0, text: "A quiet room, a page in the light"),
                 SyncedLyricLine(id: 1, seconds: 18, text: "One clear thought, and the noise drifts away"),
@@ -1406,19 +1420,29 @@ struct SpotifyLyricsPanel: View {
             ])
             return
         }
-        guard let document = await LyricsCatalog.lookup(title: track.title, artist: track.artist, album: track.album, duration: track.duration) else {
-            if !Task.isCancelled { payload = .message("Lyrics are unavailable for this track.") }
-            return
+        guard let track else { return }
+        let keeping = payload.hasLyrics
+        if !keeping {
+            payload = .loading
+            sourceName = ""
         }
+        let document = await LyricsCatalog.lookup(title: track.title, artist: track.artist, album: track.album, duration: track.duration)
         guard !Task.isCancelled else { return }
-        sourceName = document.source.rawValue
-        switch document.body {
-        case .instrumental:
-            payload = .message("This track is instrumental.")
+        guard LyricsHold.shouldReplace(existingHasLyrics: keeping, with: document) else { return }
+        displayedTrackKey = trackKey
+        switch document?.body {
         case .synced(let lines):
+            sourceName = document?.source.rawValue ?? ""
             payload = .synced(lines)
         case .plain(let lines):
+            sourceName = document?.source.rawValue ?? ""
             payload = .plain(lines)
+        case .instrumental:
+            sourceName = ""
+            payload = .message("This track is instrumental.")
+        case nil:
+            sourceName = ""
+            payload = .message("Lyrics are unavailable for this track.")
         }
     }
 }

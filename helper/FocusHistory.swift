@@ -473,9 +473,23 @@ struct FocusHistory: View {
                                 .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             SessionGroupButton(store: store, session: session)
                             if let stop = session.actualEnd, stop > session.start {
-                                GroupIconButton(symbol: "calendar.badge.plus", label: "Add \(name(session)) to Calendar") {
-                                    addToCalendar(session, end: stop)
+                                Menu {
+                                    ForEach(CalendarDestination.allCases) { destination in
+                                        Button(destination.title) {
+                                            addToCalendar(session, end: stop, destination: destination)
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "calendar.badge.plus")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 26, height: 26)
+                                        .contentShape(Rectangle())
                                 }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .help("Add \(name(session)) to a calendar")
+                                .accessibilityLabel("Add \(name(session)) to a calendar")
                                 .disabled(isDemo || openingEvent)
                             }
                         }
@@ -506,11 +520,18 @@ struct FocusHistory: View {
         }
     }
 
-    private func addToCalendar(_ session: Session, end: Date) {
+    private func addToCalendar(_ session: Session, end: Date, destination: CalendarDestination) {
         let event = FocusCalendarEvent(id: session.id, title: name(session), start: session.start, end: end)
         openingEvent = true
         Task {
-            calendarError = await event.openInCalendar()
+            switch await FocusCalendarEvent.send([event], to: destination, filename: session.id.uuidString) {
+            case .cancelled:
+                break
+            case .message(let text):
+                calendarError = text
+            case nil:
+                break
+            }
             openingEvent = false
         }
     }

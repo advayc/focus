@@ -23,6 +23,18 @@ struct LyricDocument: Equatable, Sendable {
     let body: Body
 }
 
+enum LyricsHold {
+    /// Keep already-shown lyrics when the next track is missing lyrics or instrumental.
+    static func shouldReplace(existingHasLyrics: Bool, with document: LyricDocument?) -> Bool {
+        switch document?.body {
+        case .synced(_)?, .plain(_)?:
+            return true
+        case .instrumental?, nil:
+            return !existingHasLyrics
+        }
+    }
+}
+
 enum LyricsCatalog {
     static func lookup(title: String, artist: String, album: String, duration: Double) async -> LyricDocument? {
         let key = [title, artist, album, String(Int(duration.rounded()))].joined(separator: "|").lowercased()
