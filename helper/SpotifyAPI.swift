@@ -7,13 +7,35 @@ import ObjectiveC
 import Security
 
 struct SpotifyQueue: Equatable {
-    let currentlyPlaying: SpotifyTrack?
-    let upcoming: [SpotifyTrack]
+    var currentlyPlaying: SpotifyTrack?
+    var upcoming: [SpotifyTrack]
+}
+
+enum SpotifyQueueEdit {
+    static func moved(_ tracks: [SpotifyTrack], from index: Int, by delta: Int) -> [SpotifyTrack]? {
+        let destination = index + delta
+        guard tracks.indices.contains(index), tracks.indices.contains(destination), delta != 0 else { return nil }
+        var reordered = tracks
+        reordered.insert(reordered.remove(at: index), at: destination)
+        return reordered
+    }
+
+    static func mergeHistory(local: [SpotifyTrack], remote: [SpotifyTrack], excluding uri: String) -> [SpotifyTrack] {
+        var seen = Set<String>()
+        var merged: [SpotifyTrack] = []
+        for track in local + remote {
+            let key = track.uri.isEmpty ? "\(track.title)|\(track.artist)" : track.uri
+            if !uri.isEmpty && track.uri == uri { continue }
+            if !seen.insert(key).inserted { continue }
+            merged.append(track)
+        }
+        return merged
+    }
 }
 
 enum SpotifyAPI {
     static let redirectURI = "local-controltrack-tracker://spotify-callback"
-    static let scopes = "user-read-playback-state"
+    static let scopes = "user-read-playback-state user-modify-playback-state user-read-recently-played"
     static let dashboardURL = URL(string: "https://developer.spotify.com/dashboard")!
     private static let clientIDKey = "spotifyClientID"
     private static let tokenService = "local.controltrack.tracker.spotify"
@@ -22,6 +44,7 @@ enum SpotifyAPI {
     struct AuthError: LocalizedError {
         let message: String
         var invalidGrant = false
+        var needsReauth = false
         var errorDescription: String? { message }
     }
 
@@ -99,25 +122,64 @@ enum SpotifyAPI {
         try await loadQueue(allowRefresh: true)
     }
 
+    static func addToQueue(uri: String) async throws {
+        guard uri.hasPrefix("spotify:") else { throw AuthError(message: "This track can’t be added to the Spotify queue.") }
+        var endpoint = URLComponents(string: "https://api.spotify.com/v1/me/player/queue")!
+        endpoint.queryItems = [URLQueryItem(name: "uri", value: uri)]
+        guard let url = endpoint.url else { throw AuthError(message: "This track can’t be added to the Spotify queue.") }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.httpMethod = "POST"
+        try await mutate(request)
+    }
+
+    static func recentlyPlayed() async throws -> [SpotifyTrack] {
+        var endpoint = URLComponents(string: "https://api.spotify.com/v1/me/player/recently-played")!
+        endpoint.queryItems = [URLQueryItem(name: "limit", value: "20")]
+        guard let url = endpoint.url else { return [] }
+        let request = URLRequest(url: url, timeoutInterval: 12)
+        let (data, status) = try await authorizedData(request, allowRefresh: true)
+        switch status {
+        case 200:
+            return try parseRecent(data)
+        case 204, 404:
+            return []
+        case 401:
+            throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
+        case 403:
+            throw AuthError(message: "Reauthorize Spotify from Account to show songs you already played.", needsReauth: true)
+        case 429:
+            throw AuthError(message: "Spotify rate limited the queue request. Try again shortly.")
+        default:
+            return []
+        }
+    }
+
+    /// Rewrites the visible Up Next order. Spotify has no move endpoint, so this starts the same song at the current position with the new order behind it.
+    static func playOrder(current: SpotifyTrack, position: Double, upcoming: [SpotifyTrack]) async throws {
+        let uris = ([current] + upcoming).map(\.uri).filter { $0.hasPrefix("spotify:") }
+        guard uris.count >= 2 else { throw AuthError(message: "Play a Spotify track with another song queued before moving the queue.") }
+        let body: [String: Any] = [
+            "uris": uris,
+            "offset": ["position": 0],
+            "position_ms": Int((max(0, position) * 1000).rounded()),
+        ]
+        var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/play")!, timeoutInterval: 12)
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        try await mutate(request)
+    }
+
     private static func loadQueue(allowRefresh: Bool) async throws -> SpotifyQueue {
-        let token = try await accessToken()
-        var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/queue")!, timeoutInterval: 12)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        let request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/queue")!, timeoutInterval: 12)
+        let (data, status) = try await authorizedData(request, allowRefresh: allowRefresh)
+        switch status {
         case 200:
             return try parseQueue(data)
         case 204, 404:
             return SpotifyQueue(currentlyPlaying: nil, upcoming: [])
         case 401:
-            guard allowRefresh, var tokens = loadTokens() else {
-                try? saveTokens(nil)
-                throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
-            }
-            tokens.expiresAt = .distantPast
-            let refreshed = try await refresh(tokens)
-            try saveTokens(refreshed)
-            return try await loadQueue(allowRefresh: false)
+            throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
         case 403:
             throw AuthError(message: "This Spotify account can’t read the queue. Check the app’s API access.")
         case 429:
@@ -127,12 +189,54 @@ enum SpotifyAPI {
         }
     }
 
+    private static func mutate(_ request: URLRequest) async throws {
+        let (data, status) = try await authorizedData(request, allowRefresh: true)
+        switch status {
+        case 200, 202, 204:
+            return
+        case 401:
+            throw AuthError(message: "Spotify sign-in expired. Sign in again to change the queue.")
+        case 403:
+            let body = String(data: data, encoding: .utf8) ?? ""
+            if body.localizedCaseInsensitiveContains("PREMIUM") {
+                throw AuthError(message: "Adding and reordering the queue needs Spotify Premium.")
+            }
+            throw AuthError(message: "Reauthorize Spotify from Account to add songs and reorder the queue.", needsReauth: true)
+        case 404:
+            throw AuthError(message: "Start playback in Spotify, then try again.")
+        case 429:
+            throw AuthError(message: "Spotify rate limited that request. Try again shortly.")
+        default:
+            throw AuthError(message: "Spotify couldn’t change the queue.")
+        }
+    }
+
+    private static func authorizedData(_ request: URLRequest, allowRefresh: Bool) async throws -> (Data, Int) {
+        let token = try await accessToken()
+        var authorized = request
+        authorized.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: authorized)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401, allowRefresh, var tokens = loadTokens() {
+            tokens.expiresAt = .distantPast
+            let refreshed = try await refresh(tokens)
+            try saveTokens(refreshed)
+            return try await authorizedData(request, allowRefresh: false)
+        }
+        if status == 401 { try? saveTokens(nil) }
+        return (data, status)
+    }
+
     static func parseQueue(_ data: Data) throws -> SpotifyQueue {
         let decoded = try JSONDecoder().decode(QueueResponse.self, from: data)
         return SpotifyQueue(
             currentlyPlaying: decoded.currently_playing.flatMap(track(from:)),
             upcoming: decoded.queue.compactMap(track(from:))
         )
+    }
+
+    static func parseRecent(_ data: Data) throws -> [SpotifyTrack] {
+        try JSONDecoder().decode(RecentResponse.self, from: data).items.compactMap { track(from: $0.track) }
     }
 
     private static func track(from item: QueueItem) -> SpotifyTrack? {
@@ -344,6 +448,11 @@ enum SpotifyAPI {
     private struct QueueResponse: Decodable {
         let currently_playing: QueueItem?
         let queue: [QueueItem]
+    }
+
+    private struct RecentResponse: Decodable {
+        struct Item: Decodable { let track: QueueItem }
+        let items: [Item]
     }
 
     private struct QueueItem: Decodable {

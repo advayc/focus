@@ -467,7 +467,9 @@ final class SpotifyBridge: @unchecked Sendable {
         if notice.track?.artwork == nil, let uri = notice.track?.uri, let cached = artwork[uri] {
             notice.track = notice.track?.withArtwork(cached)
         }
-        playback = SpotifyDesktop.merge(current: playback, notice: notice)
+        let merged = SpotifyDesktop.merge(current: playback, notice: notice)
+        SpotifyPlayHistory.observe(merged)
+        playback = merged
         rememberArtwork(playback)
         message = nil
         if commandsInFlight == 0 && (playback?.track?.artwork == nil || notice.position == nil) {
@@ -528,6 +530,7 @@ final class SpotifyBridge: @unchecked Sendable {
                 snap = SpotifyPlayback(state: snap.state, track: snap.track, position: local, captured: .now)
             }
         }
+        SpotifyPlayHistory.observe(snap)
         playback = snap
         rememberArtwork(snap)
         message = nil
@@ -546,6 +549,28 @@ final class SpotifyBridge: @unchecked Sendable {
         guard let current, let next else { return false }
         if !current.uri.isEmpty && !next.uri.isEmpty { return current.uri == next.uri }
         return current.title == next.title && current.artist == next.artist
+    }
+}
+
+enum SpotifyPlayHistory {
+    private(set) static var tracks: [SpotifyTrack] = []
+    private static var current: SpotifyTrack?
+    private static let limit = 40
+
+    static func reset() {
+        tracks = []
+        current = nil
+    }
+
+    static func observe(_ playback: SpotifyPlayback?) {
+        let track = playback?.track
+        guard track?.uri != current?.uri else { return }
+        if let previous = current, !previous.uri.isEmpty {
+            tracks.removeAll { $0.uri == previous.uri }
+            tracks.insert(previous, at: 0)
+            if tracks.count > limit { tracks.removeLast(tracks.count - limit) }
+        }
+        current = track.flatMap { $0.uri.isEmpty ? nil : $0 }
     }
 }
 
@@ -779,7 +804,7 @@ struct SpotifyPanel: View {
                   (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == SpotifyDesktop.identifier else { return }
             Task { await controller.refresh() }
         }
-        .sheet(isPresented: $showQueue) { SpotifyQueueSheet(isDemo: isDemo) }
+        .sheet(isPresented: $showQueue) { SpotifyQueueSheet(controller: controller, isDemo: isDemo) }
         .sheet(isPresented: $showSpotifyAccount) {
             SpotifyAccountSheet(onSignedIn: { showSpotifyAccount = false; showQueue = true })
         }
@@ -918,8 +943,34 @@ struct SpotifyPanel: View {
     }
 
     @ViewBuilder private func trackRow(_ playback: SpotifyPlayback) -> some View {
-        if largeArtwork {
-            VStack(alignment: .leading, spacing: 14) {
+        Group {
+            if largeArtwork {
+                largeTrackRow(playback)
+            } else {
+                standardTrackRow(playback)
+            }
+        }
+        .contextMenu {
+            Button("Add to Queue") { Task { await addPlayingToQueue() } }
+                .disabled(isDemo || playback.track?.uri.hasPrefix("spotify:") != true)
+        }
+    }
+
+    private func addPlayingToQueue() async {
+        guard let track = playback?.track else { return }
+        guard SpotifyAPI.isSignedIn else {
+            showSpotifyAccount = true
+            return
+        }
+        do {
+            try await SpotifyAPI.addToQueue(uri: track.uri)
+        } catch {
+            controller.message = error.localizedDescription
+        }
+    }
+
+    private func largeTrackRow(_ playback: SpotifyPlayback) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
                 GeometryReader { geometry in
                     let side = min(176, max(96, geometry.size.width))
                     trackArtwork(playback, size: side)
@@ -941,9 +992,6 @@ struct SpotifyPanel: View {
                 transport(playback)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            standardTrackRow(playback)
-        }
     }
 
     private func standardTrackRow(_ playback: SpotifyPlayback) -> some View {
@@ -1081,7 +1129,7 @@ struct SpotifyAccountSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Spotify Queue").font(.title2.weight(.semibold))
-            Text("Create a free Spotify developer app, then paste its Client ID here. Add this redirect URI exactly:")
+            Text("Create a free Spotify developer app, then paste its Client ID here. Add this redirect URI exactly. Reauthorize if you signed in before queue editing; Focus asks to add songs, reorder Up Next, and read recently played tracks.")
                 .foregroundStyle(.secondary)
             Text(SpotifyAPI.redirectURI)
                 .font(.system(.callout, design: .monospaced))
@@ -1143,12 +1191,53 @@ struct SpotifyAccountSheet: View {
 }
 
 struct SpotifyQueueSheet: View {
+    private struct Entry: Identifiable {
+        enum Kind { case now, upcoming(Int), earlier }
+        let id: String
+        let track: SpotifyTrack
+        let kind: Kind
+    }
+
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject var controller: SpotifyController
     let isDemo: Bool
     @State private var queue: SpotifyQueue?
+    @State private var remoteHistory: [SpotifyTrack] = []
     @State private var message = "Loading queue…"
+    @State private var notice: String?
+    @State private var noticeIsError = false
     @State private var loading = true
+    @State private var busy = false
     @State private var showAccount = false
+    @State private var selectedID: String?
+
+    private var playingTrack: SpotifyTrack? {
+        if isDemo { return queue?.currentlyPlaying }
+        if let track = controller.playback?.track, !track.uri.isEmpty { return track }
+        return queue?.currentlyPlaying
+    }
+
+    private var earlierTracks: [SpotifyTrack] {
+        let local = isDemo ? demoHistory : SpotifyPlayHistory.tracks
+        return SpotifyQueueEdit.mergeHistory(local: local, remote: remoteHistory, excluding: playingTrack?.uri ?? "")
+    }
+
+    private var entries: [Entry] {
+        var rows: [Entry] = []
+        if let playingTrack {
+            rows.append(Entry(id: "now", track: playingTrack, kind: .now))
+        }
+        for (index, track) in (queue?.upcoming ?? []).enumerated() {
+            rows.append(Entry(id: "up-\(index)", track: track, kind: .upcoming(index)))
+        }
+        for track in earlierTracks {
+            let key = track.uri.isEmpty ? "\(track.title)|\(track.artist)" : track.uri
+            rows.append(Entry(id: "played-\(key)", track: track, kind: .earlier))
+        }
+        return rows
+    }
+
+    private var selectedEntry: Entry? { entries.first { $0.id == selectedID } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1158,24 +1247,25 @@ struct SpotifyQueueSheet: View {
                 Button {
                     Task { await load() }
                 } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                .disabled(loading || isDemo)
+                .disabled(loading || busy || isDemo)
                 .buttonHover()
             }
-            if let queue, !queue.upcoming.isEmpty || queue.currentlyPlaying != nil {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if let current = queue.currentlyPlaying {
-                            section("Now Playing", tracks: [current], start: 0)
-                        }
-                        if !queue.upcoming.isEmpty {
-                            section("Up Next", tracks: queue.upcoming, start: 1)
-                        }
-                    }
-                }
-            } else {
+            if entries.isEmpty {
                 Text(message).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        section("Now Playing", caption: "Right-click or press ⌘A to queue it again.", rows: entries.filter { if case .now = $0.kind { return true }; return false })
+                        section("Up Next", caption: "Right-click, or press ⌘↑ and ⌘↓, to move a song.", rows: entries.filter { if case .upcoming = $0.kind { return true }; return false })
+                        section("Previously Played", caption: "Right-click or press ⌘A to add one back.", rows: entries.filter { if case .earlier = $0.kind { return true }; return false })
+                    }
+                }
             }
+            if let notice {
+                Text(notice).font(.caption).foregroundStyle(noticeIsError ? Color.red : Color.secondary)
+            }
+            actionBar
             HStack {
                 if !isDemo {
                     Button("Account…") { showAccount = true }
@@ -1186,7 +1276,7 @@ struct SpotifyQueueSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 460, height: 420)
+        .frame(width: 500, height: 560)
         .task { await load() }
         .sheet(isPresented: $showAccount) {
             SpotifyAccountSheet(onSignedIn: {
@@ -1196,64 +1286,223 @@ struct SpotifyQueueSheet: View {
         }
     }
 
-    private func section(_ title: String, tracks: [SpotifyTrack], start: Int) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
-            ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                HStack(spacing: 10) {
-                    Text("\(start + index)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, alignment: .trailing)
-                    Group {
-                        if let artwork = track.artwork {
-                            AsyncImage(url: artwork) { phase in
-                                if let image = phase.image { image.resizable().scaledToFill() }
-                                else { Color.primary.opacity(0.06) }
-                            }
-                        } else {
-                            Color.primary.opacity(0.06)
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(track.title).lineLimit(1)
-                        Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(track.title), \(track.artist)")
+    private var actionBar: some View {
+        HStack(spacing: 8) {
+            Button("Add to Queue") { Task { await addSelected() } }
+                .disabled(busy || addTarget == nil)
+                .keyboardShortcut("a", modifiers: .command)
+                .help("Add the selected song, or the one playing, to the end of the queue")
+                .buttonHover()
+            Button("Add to Queue") { Task { await addSelected() } }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(busy || addTarget == nil)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+            Button("Move Up") { Task { await moveSelected(by: -1) } }
+                .disabled(busy || !canMove(by: -1))
+                .keyboardShortcut(.upArrow, modifiers: .command)
+                .help("Move the selected Up Next song earlier")
+                .buttonHover()
+            Button("Move Down") { Task { await moveSelected(by: 1) } }
+                .disabled(busy || !canMove(by: 1))
+                .keyboardShortcut(.downArrow, modifiers: .command)
+                .help("Move the selected Up Next song later")
+                .buttonHover()
+            Spacer(minLength: 0)
+        }
+        .controlSize(.small)
+    }
+
+    private var addTarget: SpotifyTrack? {
+        if let selectedEntry {
+            switch selectedEntry.kind {
+            case .now, .earlier: return selectedEntry.track
+            case .upcoming: break
             }
         }
+        return playingTrack
+    }
+
+    @ViewBuilder private func section(_ title: String, caption: String, rows: [Entry]) -> some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.headline)
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+                ForEach(rows) { row in
+                    rowView(row)
+                }
+            }
+        }
+    }
+
+    private func rowView(_ row: Entry) -> some View {
+        HStack(spacing: 10) {
+            Text(rowNumber(row))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 22, alignment: .trailing)
+            Group {
+                if let artwork = row.track.artwork {
+                    AsyncImage(url: artwork) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
+                        else { Color.primary.opacity(0.06) }
+                    }
+                } else {
+                    Color.primary.opacity(0.06)
+                }
+            }
+            .frame(width: 36, height: 36)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.track.title).lineLimit(1)
+                Text(row.track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(selectedID == row.id ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
+        .onTapGesture { selectedID = row.id }
+        .onTapGesture(count: 2) {
+            selectedID = row.id
+            if case .upcoming = row.kind { return }
+            Task { await add(row.track) }
+        }
+        .contextMenu {
+            switch row.kind {
+            case .now, .earlier:
+                Button("Add to Queue") { Task { await add(row.track) } }
+            case .upcoming(let index):
+                Button("Move Up") { Task { await move(from: index, by: -1) } }
+                    .disabled(index == 0)
+                Button("Move Down") { Task { await move(from: index, by: 1) } }
+                    .disabled(index + 1 >= (queue?.upcoming.count ?? 0))
+                Button("Play Next") { Task { await move(from: index, by: -index) } }
+                    .disabled(index == 0)
+                Button("Add to Queue Again") { Task { await add(row.track) } }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(row.track.title), \(row.track.artist)")
+        .accessibilityAddTraits(selectedID == row.id ? .isSelected : [])
+    }
+
+    private func rowNumber(_ row: Entry) -> String {
+        switch row.kind {
+        case .now: return "0"
+        case .upcoming(let index): return "\(index + 1)"
+        case .earlier: return "•"
+        }
+    }
+
+    private func canMove(by delta: Int) -> Bool {
+        guard case .upcoming(let index) = selectedEntry?.kind else { return false }
+        return SpotifyQueueEdit.moved(queue?.upcoming ?? [], from: index, by: delta) != nil
+    }
+
+    private func addSelected() async {
+        guard let track = addTarget else { return }
+        await add(track)
+    }
+
+    private func moveSelected(by delta: Int) async {
+        guard case .upcoming(let index) = selectedEntry?.kind else { return }
+        await move(from: index, by: delta)
+    }
+
+    private func add(_ track: SpotifyTrack) async {
+        guard !busy else { return }
+        guard track.uri.hasPrefix("spotify:") || isDemo else {
+            report("This track can’t be added to the Spotify queue.", error: true)
+            return
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            if isDemo {
+                queue?.upcoming.append(track)
+            } else {
+                try await SpotifyAPI.addToQueue(uri: track.uri)
+                await reloadQueue()
+            }
+            report("Added “\(track.title)” to the queue.", error: false)
+        } catch {
+            report(error.localizedDescription, error: true)
+        }
+    }
+
+    private func move(from index: Int, by delta: Int) async {
+        guard !busy, var queue, let reordered = SpotifyQueueEdit.moved(queue.upcoming, from: index, by: delta) else { return }
+        guard let current = playingTrack else {
+            report("Play a song before moving the queue.", error: true)
+            return
+        }
+        busy = true
+        defer { busy = false }
+        queue.upcoming = reordered
+        self.queue = queue
+        selectedID = "up-\(index + delta)"
+        do {
+            if !isDemo {
+                let position = controller.playback?.position(at: .now) ?? 0
+                try await SpotifyAPI.playOrder(current: current, position: position, upcoming: reordered)
+                await reloadQueue()
+                if entries.contains(where: { $0.id == "up-\(index + delta)" }) == false {
+                    selectedID = nil
+                }
+            }
+            report("Moved “\(reordered[index + delta].title)”.", error: false)
+        } catch {
+            await reloadQueue()
+            report(error.localizedDescription, error: true)
+        }
+    }
+
+    private func report(_ text: String, error: Bool) {
+        notice = text
+        noticeIsError = error
     }
 
     private func load() async {
         if isDemo {
             queue = SpotifyQueue(
-                currentlyPlaying: SpotifyTrack(title: "Study playlist", artist: "Example track", album: "", uri: "", artwork: nil, duration: 242),
+                currentlyPlaying: SpotifyTrack(title: "Study playlist", artist: "Example track", album: "", uri: "spotify:track:demo", artwork: nil, duration: 242),
                 upcoming: [
-                    SpotifyTrack(title: "Deep Work", artist: "Focus Beats", album: "", uri: "demo:1", artwork: nil, duration: 180),
-                    SpotifyTrack(title: "Quiet Hours", artist: "Lo-Fi Desk", album: "", uri: "demo:2", artwork: nil, duration: 210),
+                    SpotifyTrack(title: "Deep Work", artist: "Focus Beats", album: "", uri: "spotify:track:demo1", artwork: nil, duration: 180),
+                    SpotifyTrack(title: "Quiet Hours", artist: "Lo-Fi Desk", album: "", uri: "spotify:track:demo2", artwork: nil, duration: 210),
                 ]
             )
+            remoteHistory = []
             loading = false
+            message = ""
             return
         }
         loading = true
         message = "Loading queue…"
         defer { loading = false }
         do {
-            let result = try await SpotifyAPI.queue()
-            queue = result
-            if result.upcoming.isEmpty && result.currentlyPlaying == nil {
+            async let upcoming = SpotifyAPI.queue()
+            async let recent = SpotifyAPI.recentlyPlayed()
+            queue = try await upcoming
+            remoteHistory = (try? await recent) ?? []
+            if queue?.upcoming.isEmpty != false && playingTrack == nil && earlierTracks.isEmpty {
                 message = "Nothing is queued in Spotify right now."
             }
         } catch {
             queue = nil
             message = error.localizedDescription
         }
+    }
+
+    private func reloadQueue() async {
+        guard !isDemo else { return }
+        if let result = try? await SpotifyAPI.queue() { queue = result }
+    }
+
+    private var demoHistory: [SpotifyTrack] {
+        [SpotifyTrack(title: "Earlier song", artist: "Example", album: "", uri: "spotify:track:earlier", artwork: nil, duration: 200)]
     }
 }
 

@@ -747,7 +747,7 @@ struct Dashboard: View {
                               minutes: Int(blockMinutes))
         }
         .sheet(isPresented: $exportSessions) {
-            CalendarExportSheet(store: store)
+            CalendarExportSheet(store: store, initialGroup: groupFilter)
         }
         .sheet(isPresented: $showBlocklist) {
             BlocklistEditor()
@@ -1305,7 +1305,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !isDemo {
             BlockedAppOverlay.shared.store = store
             NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in BlockedAppOverlay.shared.refresh() }
+                Task { @MainActor in BlockedAppOverlay.shared.refresh(activation: true) }
             }
             BlockedAppOverlay.shared.refresh()
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1605,6 +1605,21 @@ if CommandLine.arguments.contains("--self-test") {
     let queue = try! SpotifyAPI.parseQueue(queueJSON)
     precondition(queue.currentlyPlaying?.title == "Now" && queue.currentlyPlaying?.duration == 120)
     precondition(queue.upcoming.count == 1 && queue.upcoming[0].artist == "B, C" && queue.upcoming[0].uri == "spotify:track:next")
+    precondition(SpotifyAPI.authorizationURL(clientID: "client", verifier: verifier, state: "state")?.absoluteString.contains("user-modify-playback-state") == true)
+    let played = SpotifyTrack(title: "Played", artist: "P", album: "", uri: "spotify:track:played", artwork: nil, duration: 90)
+    let next = SpotifyTrack(title: "Next", artist: "N", album: "", uri: "spotify:track:next", artwork: nil, duration: 90)
+    let later = SpotifyTrack(title: "Later", artist: "L", album: "", uri: "spotify:track:later", artwork: nil, duration: 90)
+    precondition(SpotifyQueueEdit.moved([played, next, later], from: 2, by: -2)?.map(\.uri) == ["spotify:track:later", "spotify:track:played", "spotify:track:next"])
+    precondition(SpotifyQueueEdit.moved([played], from: 0, by: 1) == nil)
+    precondition(SpotifyQueueEdit.mergeHistory(local: [next], remote: [played, next], excluding: "spotify:track:now").map(\.uri) == ["spotify:track:next", "spotify:track:played"])
+    let recentJSON = Data(#"{"items":[{"track":{"type":"track","name":"Old","uri":"spotify:track:old","duration_ms":1000,"artists":[{"name":"Q"}],"album":{"name":"","images":[]}}}]}"#.utf8)
+    precondition(try! SpotifyAPI.parseRecent(recentJSON).first?.title == "Old")
+    SpotifyPlayHistory.reset()
+    SpotifyPlayHistory.observe(SpotifyPlayback(state: "playing", track: played, position: 1, captured: .now))
+    precondition(SpotifyPlayHistory.tracks.isEmpty)
+    SpotifyPlayHistory.observe(SpotifyPlayback(state: "playing", track: next, position: 1, captured: .now))
+    precondition(SpotifyPlayHistory.tracks.map(\.uri) == ["spotify:track:played"])
+    SpotifyPlayHistory.reset()
     let date = Date(timeIntervalSince1970: 0)
     let title = "Read, write; review\n" + String(repeating: "é", count: 52)
     let event = FocusCalendarEvent(id: UUID(), title: title, start: date, end: date.addingTimeInterval(1800))
@@ -1620,6 +1635,11 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(google.contains("action=TEMPLATE") && google.contains("19700101T000000Z") && google.contains("calendar.google.com"))
     precondition(FocusCalendarEvent.googleImportURL().absoluteString.contains("settings/export"))
     precondition(FocusCalendarEvent.notionWebURL().host == "calendar.notion.so")
+    precondition(FocusCalendarEvent.notionCalendarIdentifiers() == ["com.cron.electron", "notion.id.cron"])
+    precondition(FocusCalendarEvent.isCalendarFile("/tmp/FocusCalendar/focus-export.ics") && !FocusCalendarEvent.isCalendarFile("/tmp/notes.txt"))
+    if let notionApp = FocusCalendarEvent.notionCalendarApp() {
+        precondition(notionApp.lastPathComponent == "Notion Calendar.app")
+    }
     precondition(CalendarDestination.allCases.map(\.title) == ["Apple Calendar", "Google Calendar", "Notion Calendar", "ICS file"])
     var utc = Calendar(identifier: .gregorian)
     utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -1636,6 +1656,17 @@ if CommandLine.arguments.contains("--self-test") {
     let sameDaySession = Session(name: "Math", start: parsedDay.addingTimeInterval(3600), plannedEnd: parsedDay.addingTimeInterval(7200), actualEnd: parsedDay.addingTimeInterval(7200))
     precondition(FocusCalendarExport.events(sessions: [sameDaySession], from: parsedDay, to: parsedDay, now: parsedDay.addingTimeInterval(8000), calendar: utc).count == 1)
     precondition(FocusCalendarExport.events(sessions: [sameDaySession], from: endDay, to: endDay, now: parsedDay.addingTimeInterval(8000), calendar: utc).isEmpty)
+    let csSession = Session(name: "CS", start: sameDaySession.start, plannedEnd: sameDaySession.plannedEnd, actualEnd: sameDaySession.actualEnd)
+    let defaultSession = Session(name: "Focus session", start: sameDaySession.start, plannedEnd: sameDaySession.plannedEnd, actualEnd: sameDaySession.actualEnd)
+    let ranged = [sameDaySession, csSession, defaultSession]
+    let exportNow = parsedDay.addingTimeInterval(8000)
+    precondition(FocusCalendarExport.groupName(for: defaultSession) == "Focus session")
+    precondition(FocusCalendarExport.groups(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc) == ["CS", "Math", "Focus session"])
+    precondition(FocusCalendarExport.events(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc, groups: ["Math"]).map(\.title) == ["Math"])
+    precondition(FocusCalendarExport.events(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc, groups: ["cs"]).map(\.title) == ["CS"])
+    precondition(FocusCalendarExport.events(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc, groups: ["Focus session"]).map(\.title) == ["Study session"])
+    precondition(FocusCalendarExport.events(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc, groups: []).isEmpty)
+    precondition(FocusCalendarExport.events(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc).count == 3)
 
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
     let s = Store(archiveURL: path, startTimer: false)
@@ -1803,6 +1834,13 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(sideBySide.count == 2)
     let primary = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 900, height: 700))])
     precondition(primary?.0 == 2)
+    precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0).offsetX == 0)
+    precondition(abs(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 1).offsetX) < 0.0001)
+    precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0.5).offsetX == -8)
+    precondition(FileManager.default.fileExists(atPath: BlockedAppFeedback.soundPath))
+    precondition(BlockedAppFeedback.shouldPlay(now: 10, last: 0, cooldown: 0.85))
+    precondition(!BlockedAppFeedback.shouldPlay(now: 10.4, last: 10, cooldown: 0.85))
+    precondition(BlockedAppFeedback.shouldPlay(now: 11, last: 10, cooldown: 0.85))
     let instrumentalDoc = LyricDocument(source: .lrclib, body: .instrumental)
     precondition(!LyricsHold.shouldReplace(existingHasLyrics: true, with: instrumentalDoc))
     precondition(!LyricsHold.shouldReplace(existingHasLyrics: true, with: nil))

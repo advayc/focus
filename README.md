@@ -50,7 +50,7 @@ Focus starts from the menu bar and runs at login.
 
 1. Open Focus from the menu bar. In **Settings → Edit blocklist**, add websites and apps to block.
 2. Choose a duration, start the block, and name your session. macOS will ask for an administrator password to install the blocking rules.
-3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify controls.
+3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify controls. The queue can add the current song or a song you already played, and you can reorder Up Next with ⌘↑ and ⌘↓ or a right-click. Reauthorize Spotify once if you signed in before queue editing.
 
 Focus blocks websites using macOS hosts and packet-filter rules and closes blocked apps during the session. The block survives a restart and ends when the timer expires; it cannot be stopped early from the app. You can extend it if you need more time.
 

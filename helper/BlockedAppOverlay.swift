@@ -57,6 +57,54 @@ enum OverlayGeometry {
     }
 }
 
+struct BlockedShake: GeometryEffect {
+    var amount: CGFloat = 10
+    var shakesPerUnit = 4
+    var animatableData: CGFloat
+
+    var offsetX: CGFloat {
+        amount * sin(animatableData * .pi * CGFloat(shakesPerUnit))
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: offsetX, y: 0))
+    }
+}
+
+enum BlockedAppFeedback {
+    static let soundPath = "/System/Library/Sounds/Basso.aiff"
+    static let cooldown: TimeInterval = 0.85
+
+    static func shouldPlay(now: TimeInterval, last: TimeInterval, cooldown: TimeInterval = cooldown) -> Bool {
+        now - last >= cooldown
+    }
+
+    @MainActor static func play() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard shouldPlay(now: now, last: lastPlayed) else { return }
+        lastPlayed = now
+        if sound == nil {
+            sound = NSSound(contentsOfFile: soundPath, byReference: true)
+        }
+        sound?.stop()
+        sound?.currentTime = 0
+        sound?.play()
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    @MainActor private static var lastPlayed: TimeInterval = 0
+    @MainActor private static var sound: NSSound?
+}
+
+@MainActor final class BlockedAppPulse: ObservableObject {
+    @Published var denyCount = 0
+
+    func deny() {
+        denyCount += 1
+        BlockedAppFeedback.play()
+    }
+}
+
 /// A Raycast-style glass shield that matches the frontmost blocked window 1:1.
 @MainActor final class BlockedAppOverlay {
     static let shared = BlockedAppOverlay()
@@ -65,7 +113,7 @@ enum OverlayGeometry {
     private var dragMonitor: Any?
     weak var store: Store?
 
-    func refresh() {
+    func refresh(activation: Bool = false) {
         guard let app = NSWorkspace.shared.frontmostApplication, FocusBlock.isBlocked(app) else {
             hide()
             return
@@ -98,6 +146,7 @@ enum OverlayGeometry {
         let radius = OverlayGeometry.cornerRadius(for: primary.1, screens: screenFrames)
         if let panel = panels[primary.0] {
             panel.apply(frame: primary.1, radius: radius)
+            if activation { panel.pulse.deny() }
         } else {
             let panel = ShieldPanel.make(frame: primary.1, radius: radius, app: app, store: store)
             panels[primary.0] = panel
@@ -138,6 +187,7 @@ enum OverlayGeometry {
 
 private final class ShieldPanel: NSPanel {
     private let backdrop = ShieldBackdrop()
+    let pulse = BlockedAppPulse()
 
     static func make(frame: NSRect, radius: CGFloat, app: NSRunningApplication, store: Store?) -> ShieldPanel {
         let panel = ShieldPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -157,7 +207,9 @@ private final class ShieldPanel: NSPanel {
         panel.backdrop.frame = NSRect(origin: .zero, size: frame.size)
         panel.backdrop.autoresizingMask = [.width, .height]
         panel.backdrop.cornerRadius = radius
-        let content = GlassHostingView(rootView: BlockedAppMessage(name: app.localizedName ?? "This app", icon: app.icon, store: store))
+        let pulse = panel.pulse
+        let content = GlassHostingView(rootView: BlockedAppMessage(name: app.localizedName ?? "This app", icon: app.icon, store: store, pulse: pulse))
+        content.onClick = { pulse.deny() }
         content.translatesAutoresizingMaskIntoConstraints = false
         panel.backdrop.addSubview(content)
         NSLayoutConstraint.activate([
@@ -187,6 +239,8 @@ private final class ShieldPanel: NSPanel {
 }
 
 private final class GlassHostingView<Content: View>: NSHostingView<Content> {
+    var onClick: (() -> Void)?
+
     required init(rootView: Content) {
         super.init(rootView: rootView)
         wantsLayer = true
@@ -196,6 +250,10 @@ private final class GlassHostingView<Content: View>: NSHostingView<Content> {
     required init?(coder: NSCoder) { nil }
 
     override var isOpaque: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
 }
 
 private final class ShieldBackdrop: NSVisualEffectView {
@@ -238,6 +296,10 @@ private struct BlockedAppMessage: View {
     let name: String
     let icon: NSImage?
     let store: Store?
+    @ObservedObject var pulse: BlockedAppPulse
+    @State private var shown = false
+    @State private var shakes = 0
+    @State private var flash = 0.0
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -247,11 +309,26 @@ private struct BlockedAppMessage: View {
                 ZStack {
                     Color.black.opacity(0.18)
                     content(session: session, now: context.date, compact: compact)
+                        .scaleEffect(shown ? 1 : 0.88)
+                        .opacity(shown ? 1 : 0)
+                        .modifier(BlockedShake(animatableData: CGFloat(shakes)))
+                    Color(red: 1, green: 0.27, blue: 0.22).opacity(flash)
                 }
             }
             .foregroundStyle(.white)
             .background(Color.clear)
             .accessibilityElement(children: .combine)
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.68)) { shown = true }
+            BlockedAppFeedback.play()
+        }
+        .onChange(of: pulse.denyCount) { _ in
+            withAnimation(.linear(duration: 0.4)) { shakes += 1 }
+            var snap = Transaction()
+            snap.disablesAnimations = true
+            withTransaction(snap) { flash = 0.26 }
+            withAnimation(.easeOut(duration: 0.32)) { flash = 0 }
         }
     }
 
@@ -263,6 +340,14 @@ private struct BlockedAppMessage: View {
                     .interpolation(.high)
                     .frame(width: compact ? 44 : 56, height: compact ? 44 : 56)
                     .clipShape(RoundedRectangle(cornerRadius: compact ? 10 : 14, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: compact ? 9 : 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(compact ? 3 : 4)
+                            .background(Circle().fill(Color.black.opacity(0.78)))
+                            .offset(x: 5, y: 5)
+                    }
             }
             Text("This app is blocked")
                 .font(.system(size: compact ? 16 : 20, weight: .semibold))
