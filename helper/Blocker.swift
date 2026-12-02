@@ -101,15 +101,9 @@ enum FocusBlock {
         try run(command: "extend", end: Int(end.addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970))
     }
 
-    static func enforceRunningApps() {
-        let running = NSWorkspace.shared.runningApplications
-        for app in activeApps() {
-            let bundle = bundleIdentifier(for: app)
-            guard !bundle.isEmpty, !protectedApps.contains(bundle.lowercased()) else { continue }
-            for item in running where item.bundleIdentifier?.caseInsensitiveCompare(bundle) == .orderedSame {
-                item.forceTerminate()
-            }
-        }
+    static func isBlocked(_ app: NSRunningApplication?) -> Bool {
+        guard let bundle = app?.bundleIdentifier, !protectedApps.contains(bundle.lowercased()) else { return false }
+        return activeApps().contains { bundleIdentifier(for: $0).caseInsensitiveCompare(bundle) == .orderedSame }
     }
 
     private static func bundleIdentifier(for app: String) -> String {

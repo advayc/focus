@@ -220,7 +220,7 @@ final class Store: ObservableObject {
                 if running { running = false }
                 return
             }
-            if block!.isActive(at: now) { FocusBlock.enforceRunningApps() }
+            Task { @MainActor in BlockedAppOverlay.shared.refresh() }
             apply(block!, now: now)
         } catch { status = "Connection unavailable"; readError = "Could not read the block status. History is preserved; tracking will retry." }
     }
@@ -1236,9 +1236,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = hostingView
         window.contentMinSize = NSSize(width: 360, height: 220)
         if !isDemo {
-            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { _ in
-                FocusBlock.enforceRunningApps()
+            BlockedAppOverlay.shared.store = store
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
+                Task { @MainActor in BlockedAppOverlay.shared.refresh() }
             }
+            BlockedAppOverlay.shared.refresh()
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.autosaveName = NSStatusItem.AutosaveName("SelfControlTracker")
             item.isVisible = true

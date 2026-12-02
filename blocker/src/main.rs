@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use focus_block::{
     ANCHOR_FILE, DAEMON_LABEL, DAEMON_PLIST, DEFAULT_HOSTS, HOSTS_FILE, LIBEXEC, PF_CONF, SESSION_PATH,
     VPN_HOST_FILES, Blocklist, Plan, hosts_block_present, load_blocklist_str, pf_anchor_present, plan,
-    protected_app, render_hosts, run_self_test, splice_pf_conf,
+    render_hosts, run_self_test, splice_pf_conf,
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,7 +249,6 @@ fn apply(session: &mut Session, built: &Plan, initial: bool) -> Result<(), Strin
         }
         return Err(error);
     }
-    enforce_apps(&built.apps);
     Ok(())
 }
 
@@ -364,61 +363,6 @@ fn restore_hosts(saved: &[(PathBuf, String)]) {
     for (path, text) in saved {
         let _ = atomic_write(path, text);
     }
-}
-
-fn enforce_apps(apps: &[String]) {
-    for app in apps {
-        let bundle = bundle_id(app);
-        if bundle.is_empty() || protected_app(&bundle) || protected_app(app) {
-            continue;
-        }
-        for pid in pids_for_bundle(&bundle) {
-            if pid <= 1 {
-                continue;
-            }
-            unsafe { kill(pid, 15) };
-            thread::sleep(Duration::from_millis(250));
-            if unsafe { kill(pid, 0) } == 0 {
-                unsafe { kill(pid, 9) };
-            }
-        }
-    }
-}
-
-fn bundle_id(app: &str) -> String {
-    if !app.ends_with(".app") && !app.contains('/') {
-        return app.to_string();
-    }
-    let plist = Path::new(app).join("Contents/Info.plist");
-    let output = Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-", &plist.to_string_lossy()])
-        .output();
-    match output {
-        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        _ => String::new(),
-    }
-}
-
-fn pids_for_bundle(bundle: &str) -> Vec<i32> {
-    let found = Command::new("/usr/bin/lsappinfo").args(["find", &format!("bundleid={bundle}")]).output();
-    let Ok(found) = found else { return Vec::new() };
-    let text = String::from_utf8_lossy(&found.stdout);
-    let mut pids = Vec::new();
-    for token in text.lines() {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        let info = Command::new("/usr/bin/lsappinfo").args(["info", "-only", "pid", token]).output();
-        let Ok(info) = info else { continue };
-        let line = String::from_utf8_lossy(&info.stdout);
-        if let Some(value) = line.split("\"pid\"=").nth(1) {
-            if let Ok(pid) = value.trim().trim_matches(|character: char| !character.is_ascii_digit()).parse() {
-                pids.push(pid);
-            }
-        }
-    }
-    pids
 }
 
 fn install_libexec() -> Result<(), String> {
@@ -589,6 +533,5 @@ const LOCK_UN: i32 = 8;
 unsafe extern "C" {
     fn geteuid() -> u32;
     fn flock(fd: i32, operation: i32) -> i32;
-    fn kill(pid: i32, signal: i32) -> i32;
 }
 
