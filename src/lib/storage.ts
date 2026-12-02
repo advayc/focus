@@ -126,7 +126,7 @@ export async function openFocus(): Promise<void> {
     await sendCommand({ type: "show", name: "Focus" });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("The tracker has not responded")) {
-      throw new Error("Focus is not running. Run scripts/install-helper.sh from the project folder.");
+      throw new Error("Focus is not running. Install it from https://github.com/advayc/focus, then try again.");
     }
     throw error;
   }

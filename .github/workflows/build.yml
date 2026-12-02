@@ -32,21 +32,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Compile
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package a native app
+        run: ./scripts/package.sh --app-dir "$RUNNER_TEMP/focus-package"
+      - name: Confirm the installer script
         run: |
-          swiftc -target "$(uname -m)-apple-macosx13.0" -O -whole-module-optimization \
-            helper/*.swift \
-            -o "$RUNNER_TEMP/focus-helper" \
-            -framework SwiftUI \
-            -framework AppKit \
-            -framework ApplicationServices \
-            -framework LocalAuthentication \
-            -framework IOKit \
-            -framework AuthenticationServices \
-            -framework Security \
-            -framework UniformTypeIdentifiers
-      - name: Self-test
-        run: '"$RUNNER_TEMP/focus-helper" --self-test'
+          if grep -E 'python3|cargo |swiftc|git ' scripts/install-app.sh; then
+            echo "install-app.sh must not call build tools" >&2
+            exit 1
+          fi
 
   extension:
     name: Raycast

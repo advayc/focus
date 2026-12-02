@@ -71,6 +71,13 @@ struct BlockedShake: GeometryEffect {
     }
 }
 
+enum BlockedAppChrome {
+    static func showsGroupColor(for name: String) -> Bool {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !title.isEmpty && !sameGroup(title, "Focus session")
+    }
+}
+
 enum BlockedAppFeedback {
     static let resourceName = "Blocked"
     static let fallbackPath = "/System/Library/Sounds/Tink.aiff"
@@ -311,9 +318,18 @@ private struct BlockedAppMessage: View {
             let session = store?.sessions.first { $0.actualEnd == nil }
             GeometryReader { geo in
                 let compact = geo.size.width < 340 || geo.size.height < 260
+                let accent = groupAccent(for: session)
                 ZStack {
                     Color.black.opacity(0.18)
-                    content(session: session, now: context.date, compact: compact)
+                    if let accent {
+                        RadialGradient(
+                            colors: [accent.opacity(0.34), accent.opacity(0.1), .clear],
+                            center: .center,
+                            startRadius: 8,
+                            endRadius: compact ? 150 : 230
+                        )
+                    }
+                    content(session: session, now: context.date, compact: compact, accent: accent)
                         .scaleEffect(shown ? 1 : 0.88)
                         .opacity(shown ? 1 : 0)
                         .modifier(BlockedShake(animatableData: CGFloat(shakes)))
@@ -337,7 +353,12 @@ private struct BlockedAppMessage: View {
         }
     }
 
-    private func content(session: Session?, now: Date, compact: Bool) -> some View {
+    private func groupAccent(for session: Session?) -> Color? {
+        guard let session, BlockedAppChrome.showsGroupColor(for: session.name) else { return nil }
+        return store?.displayColor(session.name)
+    }
+
+    private func content(session: Session?, now: Date, compact: Bool, accent: Color?) -> some View {
         VStack(spacing: compact ? 8 : 12) {
             if let icon {
                 Image(nsImage: icon)
@@ -350,25 +371,36 @@ private struct BlockedAppMessage: View {
                             .font(.system(size: compact ? 9 : 11, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(compact ? 3 : 4)
-                            .background(Circle().fill(Color.black.opacity(0.78)))
+                            .background(Circle().fill(accent ?? Color.black.opacity(0.78)))
                             .offset(x: 5, y: 5)
                     }
             }
             Text("This app is blocked")
                 .font(.system(size: compact ? 16 : 20, weight: .semibold))
+            if let session {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(countdownText(session.plannedEnd.timeIntervalSince(now)))
+                        .font(.system(size: compact ? 18 : 22, weight: .medium).monospacedDigit())
+                        .foregroundStyle(accent ?? .white)
+                    Text("remaining")
+                        .font(.system(size: compact ? 11 : 12, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.46))
+                }
+                .padding(.top, 2)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(accent ?? Color.white.opacity(0.35))
+                        .frame(width: 7, height: 7)
+                    Text(sameGroup(session.name, "Focus session") ? "Session in progress" : session.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(accent ?? Color.white.opacity(0.5))
+                        .lineLimit(1)
+                }
+            }
             Text(name)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.58))
+                .foregroundStyle(Color.white.opacity(0.5))
                 .lineLimit(1)
-            if let session {
-                Text(countdownText(session.plannedEnd.timeIntervalSince(now)))
-                    .font(.system(size: compact ? 18 : 22, weight: .medium).monospacedDigit())
-                    .padding(.top, 2)
-                Text(session.name == "Focus session" ? "Session in progress" : session.name)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.5))
-                    .lineLimit(1)
-            }
             if !compact {
                 Text("Switch to another app to continue")
                     .font(.system(size: 12))

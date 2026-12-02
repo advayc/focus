@@ -14,9 +14,25 @@ Focus is a macOS menu-bar app that blocks distracting websites and apps while yo
 
 ## Install
 
-### Homebrew
+macOS 13 or later. Homebrew, Xcode, Git, Rust, and [SelfControl](https://github.com/SelfControlApp/selfcontrol) are not required.
 
-On macOS 13 or later:
+```sh
+curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
+```
+
+That downloads a prebuilt app, puts it in the menu bar, and starts it at login. macOS will ask for an administrator password the first time you start a block.
+
+To send Focus to someone else, send them that command. They can paste it into Terminal.
+
+### Updates
+
+Run the same install command again, or choose **Settings → Check for updates**. Focus also looks for a new GitHub release about once a day.
+
+### Zip
+
+A signed-in GitHub download is at [Releases](https://github.com/advayc/focus/releases/latest). Unzip it and double-click **Install Focus.command**. If macOS refuses to open the command file, the curl installer above is the reliable path.
+
+### Homebrew
 
 ```sh
 brew tap advayc/focus
@@ -26,17 +42,9 @@ brew services start focus
 
 To update, run `brew upgrade --HEAD focus` and `brew services restart focus`.
 
-### One-line installer
-
-For macOS 13 or later with Apple command-line developer tools:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
-```
-
-This builds the small native helper locally. Rust is installed automatically if `rustup` is available; Xcode and SelfControl are not required.
-
 ### Build from source
+
+With Apple command-line developer tools, Git, and Rust:
 
 ```sh
 git clone https://github.com/advayc/focus.git
@@ -44,13 +52,19 @@ cd focus
 ./scripts/install-helper.sh
 ```
 
-Focus starts from the menu bar and runs at login.
+Or `curl … | bash` with `--from-source` after you have those tools:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash -s -- --from-source
+```
 
 ## Get started
 
 1. Open Focus from the menu bar. In **Settings → Edit blocklist**, add websites and apps to block.
 2. Choose a duration, start the block, and name your session. macOS will ask for an administrator password to install the blocking rules.
 3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify controls. The queue can add the current song or a song you already played, and you can reorder Up Next with ⌘↑ and ⌘↓ or a right-click. Reauthorize Spotify once if you signed in before queue editing.
+
+Switch the timer to **Pomodoro** for a dedicated countdown. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound. Focus rounds use regular blocking. Breaks are unblocked.
 
 Focus blocks websites using macOS hosts and packet-filter rules and closes blocked apps during the session. The block survives a restart and ends when the timer expires; it cannot be stopped early from the app. You can extend it if you need more time.
 

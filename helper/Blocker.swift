@@ -114,7 +114,7 @@ enum FocusBlock {
     }
 
     private static func run(command: String, end: Int) throws {
-        guard let binary = executable() else { throw FocusBlockError("The blocker is not installed. Run scripts/install-helper.sh from the Focus project.") }
+        guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
         let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()))
         let url = supportURL.appendingPathComponent("block-request.json")
@@ -133,60 +133,239 @@ enum FocusBlock {
     private static func appleQuote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
 }
 
+enum FocusBlocklistInput {
+    static func sites(from text: String) -> [String] {
+        unique(
+            text.split { $0.isNewline || $0 == "," || $0 == ";" }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+    }
+
+    static func unique(_ items: [String]) -> [String] {
+        var seen: [String] = []
+        for item in items where !seen.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) {
+            seen.append(item)
+        }
+        return seen
+    }
+
+    static func appName(for path: String) -> String {
+        let url = URL(fileURLWithPath: path)
+        return Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+    }
+}
+
 struct BlocklistEditor: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var sites = ""
+    @State private var sites: [String] = []
+    @State private var draft = ""
     @State private var apps: [String] = []
     @State private var allowlist = false
     @State private var commonSubdomains = true
     @State private var allowLocalNetworks = true
     @State private var error: String?
+    @FocusState private var siteField: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Blocklist").font(.title2.weight(.semibold))
-            Text("One website per line, such as reddit.com or news.ycombinator.com:443. A block stays on until the timer ends, including after a restart.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $sites)
-                .font(.body.monospaced())
-                .frame(minHeight: 140)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35)))
-            Toggle("Block everything except these websites", isOn: $allowlist)
-            if allowlist {
-                Text("Allowlist mode also interrupts other network connections when the block starts. DNS, DHCP, and local network access stay available.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Blocklist").font(.title2.weight(.semibold))
+                Text(summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Toggle("Also block www and known related names", isOn: $commonSubdomains)
-            Toggle("In allowlist mode, keep local network access", isOn: $allowLocalNetworks)
-            if !apps.isEmpty {
-                ForEach(apps, id: \.self) { app in
-                    HStack {
-                        Text((app as NSString).lastPathComponent).lineLimit(1)
-                        Spacer()
-                        Button("Remove") { apps.removeAll { $0 == app } }
-                            .buttonStyle(.borderless)
-                            .buttonHover()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    sectionCard {
+                        sectionHeader("Websites", count: sites.count, symbol: "globe")
+                        addSiteField
+                        if sites.isEmpty {
+                            emptyLine("Add reddit.com, news.ycombinator.com, or paste a list.")
+                        } else {
+                            VStack(spacing: 2) {
+                                ForEach(sites, id: \.self) { site in
+                                    siteRow(site)
+                                }
+                            }
+                        }
                     }
+
+                    sectionCard {
+                        sectionHeader("Apps", count: apps.count, symbol: "macwindow")
+                        if apps.isEmpty {
+                            emptyLine("Messages, Safari, and anything else that should close with the block.")
+                        } else {
+                            VStack(spacing: 2) {
+                                ForEach(apps, id: \.self) { app in
+                                    appRow(app)
+                                }
+                            }
+                        }
+                        Button(action: addApp) {
+                            Label("Add App", systemImage: "plus")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonHover()
+                    }
+
+                    sectionCard {
+                        Text("Options")
+                            .font(.subheadline.weight(.semibold))
+                        Toggle("Also block www and known related names", isOn: $commonSubdomains)
+                        Toggle("Block everything except these websites", isOn: $allowlist)
+                        if allowlist {
+                            Toggle("Keep local network access", isOn: $allowLocalNetworks)
+                            Text("Allowlist mode also interrupts other network connections when the block starts. DNS, DHCP, and local access stay available.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
                 }
             }
-            Button("Add App…", action: addApp)
+
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
+
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Save") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.cancelAction)
+                    .buttonHover()
+                Button("Save") { save() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonHover()
             }
         }
-        .padding(20)
-        .frame(width: 480)
+        .padding(22)
+        .frame(width: 520)
+        .frame(maxHeight: 640)
         .onAppear(perform: load)
+    }
+
+    private var summary: String {
+        let siteText = sites.count == 1 ? "1 website" : "\(sites.count) websites"
+        let appText = apps.count == 1 ? "1 app" : "\(apps.count) apps"
+        return "\(siteText) · \(appText). They stay blocked until the timer ends, including after a restart."
+    }
+
+    private var addSiteField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            TextField("reddit.com", text: $draft)
+                .textFieldStyle(.plain)
+                .focused($siteField)
+                .onSubmit(addDraft)
+            Button("Add", action: addDraft)
+                .disabled(FocusBlocklistInput.sites(from: draft).isEmpty)
+                .buttonHover()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.055))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1))
+        )
+    }
+
+    private func sectionHeader(_ title: String, count: Int, symbol: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(title).font(.subheadline.weight(.semibold))
+            Spacer()
+            Text("\(count)")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.08)))
+        }
+    }
+
+    private func emptyLine(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 4)
+    }
+
+    private func siteRow(_ site: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "globe")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.primary.opacity(0.08)))
+            Text(site)
+                .font(.callout)
+                .lineLimit(1)
+                .help(site)
+            Spacer(minLength: 8)
+            GroupIconButton(symbol: "xmark", label: "Remove \(site)", destructive: true) {
+                sites.removeAll { $0.caseInsensitiveCompare(site) == .orderedSame }
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+    }
+
+    private func appRow(_ path: String) -> some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 22, height: 22)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            Text(FocusBlocklistInput.appName(for: path))
+                .font(.callout)
+                .lineLimit(1)
+                .help(path)
+            Spacer(minLength: 8)
+            GroupIconButton(symbol: "xmark", label: "Remove \(FocusBlocklistInput.appName(for: path))", destructive: true) {
+                apps.removeAll { $0 == path }
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+    }
+
+    private func sectionCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08))
+        )
     }
 
     private func load() {
         let list = FocusBlock.load()
-        sites = list.entries.joined(separator: "\n")
+        sites = FocusBlocklistInput.unique(list.entries)
         apps = list.apps
         allowlist = list.allowlist
         commonSubdomains = list.commonSubdomains
@@ -195,7 +374,7 @@ struct BlocklistEditor: View {
 
     private func save() {
         var list = FocusBlocklist()
-        list.entries = sites.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        list.entries = FocusBlocklistInput.unique(sites)
         list.apps = apps
         list.allowlist = allowlist
         list.commonSubdomains = commonSubdomains
@@ -210,6 +389,15 @@ struct BlocklistEditor: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private func addDraft() {
+        let added = FocusBlocklistInput.sites(from: draft)
+        guard !added.isEmpty else { return }
+        sites = FocusBlocklistInput.unique(sites + added)
+        draft = ""
+        error = nil
+        siteField = true
     }
 
     private func addApp() {

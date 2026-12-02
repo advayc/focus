@@ -229,8 +229,9 @@ final class Store: ObservableObject {
         RunLoop.main.add(monitor, forMode: .common)
         timer = monitor
     }
-    func startBlock(minutes: Int) {
-        guard !startingBlock && !running else { return }
+    /// `completion` receives whether the block started.
+    func startBlock(minutes: Int, completion: ((Bool) -> Void)? = nil) {
+        guard !startingBlock && !running else { completion?(false); return }
         startingBlock = true
         readError = nil
         DispatchQueue.main.async { [weak self] in
@@ -239,9 +240,11 @@ final class Store: ObservableObject {
                 try FocusBlock.start(minutes: minutes)
                 self.startingBlock = false
                 self.poll()
+                completion?(true)
             } catch {
                 self.startingBlock = false
                 self.readError = error.localizedDescription
+                completion?(false)
             }
         }
     }
@@ -721,6 +724,7 @@ private struct HoverNavButton: View {
 
 struct Dashboard: View {
     @ObservedObject var store: Store
+    @ObservedObject var pomodoro: PomodoroController
     @ObservedObject var windowState: DashboardWindowState
     let isDemo: Bool
     let previewTimer: Bool
@@ -745,6 +749,7 @@ struct Dashboard: View {
     @State private var scheduleBlock = false
     @State private var exportSessions = false
     @AppStorage("focusDialColor") private var dialColor = "007AFF"
+    @AppStorage("timerMode") private var timerMode = "block"
     @AppStorage("settingsStyle") private var settingsStyle = "popup"
     @State private var showSettings = false
     @State private var showLayoutControls = false
@@ -757,8 +762,9 @@ struct Dashboard: View {
     private var useLargeWindow: Bool { page == .history || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer) }
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
-    init(store: Store, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
+    init(store: Store, pomodoro: PomodoroController, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
         self.store = store
+        self.pomodoro = pomodoro
         self.windowState = windowState
         self.isDemo = isDemo
         self.previewTimer = previewTimer
@@ -774,7 +780,7 @@ struct Dashboard: View {
             switch page {
             case .timer:
                 if largeTimer {
-                    FocusMode(store: store, minutes: $blockMinutes, musicEnabled: showSpotify || isDemo,
+                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, musicEnabled: showSpotify || isDemo,
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
             case .history:
@@ -1087,7 +1093,7 @@ struct Dashboard: View {
                 }
             }
 
-            settingsSection("Organization", showsDivider: false) {
+            settingsSection("Organization") {
                 Button("Manage groups") { page = .groups; showSettings = false }
                     .buttonHover()
                 Button {
@@ -1100,6 +1106,10 @@ struct Dashboard: View {
                 .help("Export study blocks to Apple Calendar, Google Calendar, Notion Calendar, or an ICS file.")
                 .disabled(isDemo)
                 .buttonHover()
+            }
+
+            settingsSection("About", showsDivider: false) {
+                FocusAboutSettings(isDemo: isDemo)
             }
         }
         .toggleStyle(.checkbox)
@@ -1194,7 +1204,9 @@ struct Dashboard: View {
 
     private var compactTimerContent: some View {
         VStack(spacing: 10) {
-            if store.running, let session = store.sessions.first(where: { $0.actualEnd == nil }) {
+            if pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
+                PomodoroPanel(store: store, pomodoro: pomodoro, mode: $timerMode, disabled: isDemo, windowActive: windowState.visible)
+            } else if store.running, let session = store.sessions.first(where: { $0.actualEnd == nil }) {
                 HStack(spacing: 6) {
                     Circle().fill(store.displayColor(session.name)).frame(width: 8, height: 8)
                     Text(session.name == "Focus session" ? "No group" : session.name).lineLimit(1)
@@ -1208,6 +1220,8 @@ struct Dashboard: View {
                 }
                 BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
             } else {
+                TimerModePicker(mode: $timerMode)
+                    .disabled(isDemo)
                 Text(store.status).font(.headline)
                 BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
             }
@@ -1284,6 +1298,7 @@ struct Dashboard: View {
 }
 final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let store: Store
+    let pomodoro: PomodoroController
     let isDemo: Bool
     let previewTimer: Bool
     let windowState = DashboardWindowState()
@@ -1325,6 +1340,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             store = Store(startTimer: false)
         }
+        pomodoro = PomodoroController(store: store, persists: !demo)
         super.init()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1340,7 +1356,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
            let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor }) {
             window.setFrame(screen.visibleFrame.insetBy(dx: 44, dy: 44), display: false)
         }
-        let hostingView = NSHostingView(rootView: Dashboard(store: store, windowState: windowState, isDemo: isDemo, previewTimer: previewTimer))
+        let hostingView = NSHostingView(rootView: Dashboard(store: store, pomodoro: pomodoro, windowState: windowState, isDemo: isDemo, previewTimer: previewTimer))
         hostingView.sizingOptions = []
         windowState.resize = { [weak self] large, showsSpotify, position, centerLyrics in
             self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position, centerLyrics: centerLyrics)
@@ -1366,7 +1382,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store.onSessionStarted = { [weak self] id in
                 NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSessionStarted"), object: nil)
                 self?.showWindow()
-                self?.askForSubject(id)
+                if self?.pomodoro.skipsSubjectPrompt != true { self?.askForSubject(id) }
                 self?.showWindow()
             }
             showWindowObserver = NotificationCenter.default.addObserver(forName: Notification.Name("FocusShowWindow"), object: nil, queue: .main) { [weak self] _ in
@@ -1378,6 +1394,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.showWindow()
             }
             store.startMonitoring()
+            pomodoro.onAlert = { [weak self] in self?.showWindow() }
+            pomodoro.activate()
+            FocusUpdate.scheduleAutomaticCheck()
             if store.running { showWindow() }
         }
         if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.askForSubject(UUID()) } }
@@ -1627,6 +1646,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 if CommandLine.arguments.contains("--self-test") {
+    precondition(FocusUpdate.isNewer("1.2.0", than: "1.1"))
+    precondition(!FocusUpdate.isNewer("1.2.0", than: "1.2.0"))
     precondition(countdownText(15) == "00:00:15")
     precondition(countdownText(61) == "00:01:01")
     precondition(countdownText(3601) == "01:00:01")
@@ -1904,6 +1925,14 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0).offsetX == 0)
     precondition(abs(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 1).offsetX) < 0.0001)
     precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0.5).offsetX == -8)
+    precondition(BlockedAppChrome.showsGroupColor(for: "calc (apsc 171)"))
+    precondition(!BlockedAppChrome.showsGroupColor(for: "Focus session"))
+    precondition(!BlockedAppChrome.showsGroupColor(for: "  "))
+    precondition(FocusBlocklistInput.sites(from: "reddit.com\n instagram.com\n") == ["reddit.com", "instagram.com"])
+    precondition(FocusBlocklistInput.sites(from: "reddit.com, x.com; dmoj.ca") == ["reddit.com", "x.com", "dmoj.ca"])
+    precondition(FocusBlocklistInput.sites(from: "Reddit.com\nreddit.com") == ["Reddit.com"])
+    precondition(FocusBlocklistInput.appName(for: "/tmp/Notes.app") == "Notes")
+    PomodoroController.selfTest()
     precondition(BlockedAppFeedback.resourceName == "Blocked")
     precondition(FileManager.default.fileExists(atPath: BlockedAppFeedback.soundPath))
     precondition(BlockedAppFeedback.soundPath.hasSuffix("Blocked.wav") || BlockedAppFeedback.soundPath == BlockedAppFeedback.fallbackPath)

@@ -49,6 +49,9 @@ class Focus < Formula
         brew services start focus
 
       macOS may ask for administrator access when a block is first started.
+
+      Without Homebrew, install or update with:
+        curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
     EOS
   end
 end

@@ -29,39 +29,11 @@ struct BlockStartControls: View {
         )
     }
 
-    private var groupSelection: Binding<String> {
-        Binding(get: { store.rememberedGroup() }, set: { store.rememberGroup($0) })
-    }
-
-    private var groupChoices: [String] {
-        let current = store.rememberedGroup()
-        var names = store.groups()
-        if !current.isEmpty && !names.contains(where: { $0 == current }) {
-            names.insert(current, at: 0)
-        }
-        return names
-    }
-
     var body: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(store.rememberedGroup().isEmpty ? Color.secondary.opacity(0.45) : store.displayColor(store.rememberedGroup()))
-                    .frame(width: 8, height: 8)
-                Text("Group").foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                Picker("Group", selection: groupSelection) {
-                    Text("No group").tag("")
-                    ForEach(groupChoices, id: \.self) { name in
-                        Text(name).tag(name)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityLabel("Group")
+            if !dialEditingAvailable {
+                BlockGroupPicker(store: store)
             }
-            .font(.callout)
             Stepper(value: $minutes, in: Double(minBlockMinutes)...Double(maxBlockMinutes), step: 1) {
                 HStack {
                     Text("Block length").foregroundStyle(.secondary)
@@ -101,6 +73,89 @@ struct BlockStartControls: View {
 
     static func clamp(_ value: Double) -> Double {
         min(Double(maxBlockMinutes), max(Double(minBlockMinutes), value.rounded()))
+    }
+}
+
+/// Chooses the group for the next block. `.caption` sits under the dial; `.row` is the compact control.
+struct BlockGroupPicker: View {
+    enum Style {
+        case caption
+        case row
+    }
+
+    @ObservedObject var store: Store
+    var style: Style = .row
+
+    private var groupChoices: [String] {
+        let current = store.rememberedGroup()
+        var names = store.groups()
+        if !current.isEmpty && !names.contains(where: { $0 == current }) {
+            names.insert(current, at: 0)
+        }
+        return names
+    }
+
+    private var current: String { store.rememberedGroup() }
+    private var currentColor: Color {
+        current.isEmpty ? Color.secondary.opacity(0.45) : store.displayColor(current)
+    }
+    private var currentTitle: String { current.isEmpty ? "Group" : current }
+
+    var body: some View {
+        Menu {
+            item("No group", selected: current.isEmpty) { store.rememberGroup("") }
+            ForEach(groupChoices, id: \.self) { name in
+                item(name, selected: sameGroup(name, current)) { store.rememberGroup(name) }
+            }
+        } label: {
+            label
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: style == .caption, vertical: true)
+        .frame(maxWidth: style == .row ? .infinity : nil)
+        .help("Choose a group")
+        .accessibilityLabel("Group")
+        .accessibilityValue(current.isEmpty ? "No group" : current)
+    }
+
+    private func item(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+
+    @ViewBuilder private var label: some View {
+        switch style {
+        case .caption:
+            HStack(spacing: 6) {
+                Circle().fill(currentColor).frame(width: 7, height: 7)
+                Text(currentTitle)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        case .row:
+            HStack(spacing: 8) {
+                Circle().fill(currentColor).frame(width: 8, height: 8)
+                Text("Group").foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Text(current.isEmpty ? "No group" : current)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .font(.callout)
+            .contentShape(Rectangle())
+        }
     }
 }
 
@@ -193,6 +248,7 @@ struct FocusSplitDivider: View {
 
 struct FocusMode: View {
     @ObservedObject var store: Store
+    @ObservedObject var pomodoro: PomodoroController
     @Binding var minutes: Double
     let musicEnabled: Bool
     let windowActive: Bool
@@ -205,6 +261,7 @@ struct FocusMode: View {
     @AppStorage("focusBottomSpotifyGap") private var bottomSpotifyGap = 16.0
     @AppStorage("focusDialScale") private var dialScale = 100.0
     @AppStorage("focusSpotifyWidth") private var spotifyWidth = 100.0
+    @AppStorage("timerMode") private var timerMode = "block"
 
     private var activeSession: Session? {
         guard store.running else { return nil }
@@ -321,9 +378,12 @@ struct FocusMode: View {
 
     private func timerSection(diameter: CGFloat) -> some View {
         VStack(spacing: 12) {
-            if let session = activeSession {
+            if pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
+                PomodoroPanel(store: store, pomodoro: pomodoro, mode: $timerMode, disabled: isDemo,
+                              large: true, diameter: diameter, windowActive: windowActive)
+            } else if let session = activeSession {
                 TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
-                    FocusDial(session: session, minutes: $minutes, now: context.date, diameter: diameter,
+                    FocusDial(store: store, session: session, minutes: $minutes, now: context.date, diameter: diameter,
                               groupName: session.name, groupColor: store.displayColor(session.name))
                 }
                 SessionGroupButton(store: store, session: session)
@@ -331,9 +391,12 @@ struct FocusMode: View {
                 BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
             } else {
                 let group = store.rememberedGroup()
-                FocusDial(session: nil, minutes: $minutes, now: .now, diameter: diameter,
+                FocusDial(store: store, session: nil, minutes: $minutes, now: .now, diameter: diameter,
                           groupName: group.isEmpty ? nil : group,
-                          groupColor: group.isEmpty ? .secondary : store.displayColor(group))
+                          groupColor: group.isEmpty ? .secondary : store.displayColor(group),
+                          picksGroup: true)
+                TimerModePicker(mode: $timerMode)
+                    .disabled(isDemo)
                 BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running, dialEditingAvailable: true)
             }
             if let error = store.readError {
@@ -372,12 +435,14 @@ private struct CenteredFocusLayout: Layout {
 }
 
 struct FocusDial: View {
+    @ObservedObject var store: Store
     let session: Session?
     @Binding var minutes: Double
     let now: Date
     let diameter: CGFloat
     let groupName: String?
     let groupColor: Color
+    var picksGroup = false
 
     @AppStorage("focusDialColor") private var dialColor = "007AFF"
     @State private var editing = false
@@ -438,12 +503,26 @@ struct FocusDial: View {
                             guard session == nil else { return }
                             beginEdit()
                         }
+                        .accessibilityLabel(session == nil ? "Block length" : caption)
+                        .accessibilityValue(session == nil ? "\(Int(minutes)) minutes" : time + " remaining")
+                        .accessibilityAddTraits(session == nil ? .isButton : [])
+                        .accessibilityHint(session == nil ? "Double tap to edit duration" : "")
+                        .accessibilityAction {
+                            guard session == nil else { return }
+                            beginEdit()
+                        }
                 }
-                HStack(spacing: 6) {
-                    if session != nil || groupLabel != nil {
-                        Circle().fill(groupColor).frame(width: 7, height: 7)
+                if showsGroupPicker {
+                    BlockGroupPicker(store: store, style: .caption)
+                        .disabled(store.startingBlock)
+                } else {
+                    HStack(spacing: 6) {
+                        if session != nil || groupLabel != nil {
+                            Circle().fill(groupColor).frame(width: 7, height: 7)
+                        }
+                        Text(caption).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(caption).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                    .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 28)
@@ -452,15 +531,10 @@ struct FocusDial: View {
         .onChange(of: fieldFocused) { focused in
             if editing && !focused { commitEdit() }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(caption)
-        .accessibilityValue(session == nil ? "\(Int(minutes)) minutes" : time + " remaining")
-        .accessibilityAddTraits(session == nil ? .isButton : [])
-        .accessibilityHint(session == nil ? "Double tap to edit duration" : "")
-        .accessibilityAction {
-            guard session == nil else { return }
-            beginEdit()
-        }
+    }
+
+    private var showsGroupPicker: Bool {
+        picksGroup && session == nil && !editing
     }
 
     private func beginEdit() {
