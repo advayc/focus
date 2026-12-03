@@ -426,9 +426,21 @@ fn install_libexec() -> Result<(), String> {
     if let Some(parent) = Path::new(LIBEXEC).parent() {
         fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    fs::copy(&current, LIBEXEC).map_err(|error| format!("Could not install focus-block: {error}"))?;
-    fs::set_permissions(LIBEXEC, fs::Permissions::from_mode(0o755)).map_err(|error| format!("Could not mark focus-block executable: {error}"))?;
-    Ok(())
+    // An existing copy may belong to the login user. Replace it with a fresh
+    // root-owned file before launchd can execute it.
+    let temporary = Path::new(LIBEXEC).with_extension(format!("new-{}", std::process::id()));
+    let mut destination = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&temporary).map_err(|error| format!("Could not stage focus-block: {error}"))?;
+    let result = (|| -> std::io::Result<()> {
+        std::io::copy(&mut fs::File::open(&current)?, &mut destination)?;
+        destination.set_permissions(fs::Permissions::from_mode(0o755))?;
+        destination.sync_all()?;
+        fs::rename(&temporary, LIBEXEC)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(|error| format!("Could not install focus-block: {error}"))
 }
 
 fn install_daemon() -> Result<(), String> {

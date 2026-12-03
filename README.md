@@ -18,11 +18,13 @@ Focus requires macOS 13 or later. For a notarized release, open [Focus.dmg](http
 
 The v1.2.1 download predates notarization, so macOS may block it. Use a notarized release for a normal install.
 
+If Touch ID is already enabled for sudo on your Mac, Focus can use it to start or extend a block. Test it under **Settings → Block**. Turn off **Use Touch ID for blocks** there to use the macOS administrator password prompt.
+
 macOS will ask for an administrator password the first time you start a block.
 
 ### Updates
 
-Choose **Settings → Check for updates** to download and install the latest verified release in one step. Focus reopens after installation. Focus also checks GitHub Releases at startup if its last automatic check was at least a day ago.
+Focus checks GitHub Releases daily and installs newer notarized versions signed by the same developer. It waits for an active focus block or Pomodoro break to finish before restarting in the menu bar. Developer ID builds can turn this off in Settings. **Settings → Check for updates** is also available for manual updates, including from a local build.
 
 ### Early stop approval
 

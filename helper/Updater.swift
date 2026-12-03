@@ -13,26 +13,60 @@ enum FocusUpdate {
     static let repo = "advayc/focus"
     private static let installerQueue = DispatchQueue(label: "com.focus.updater", qos: .utility)
     private static let installerLabel = "local.focusledger.update"
+    static let automaticUpdatesKey = "focusAutomaticallyInstallsUpdates"
+    private static let lastAutomaticCheckKey = "focusLastAutomaticInstallCheck"
+    private static let checkInterval: TimeInterval = 24 * 60 * 60
+    private static let retryInterval: TimeInterval = 15 * 60
     static let userAgent = "Focus/\(currentVersion) (+https://github.com/advayc/focus)"
 
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     }
 
-    static func scheduleAutomaticCheck() {
-        let defaults = UserDefaults.standard
-        let now = Date().timeIntervalSince1970
-        let last = defaults.double(forKey: "focusLastUpdateCheck")
-        if last > 0, now - last < 24 * 60 * 60 { return }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 12) {
-            defaults.set(Date().timeIntervalSince1970, forKey: "focusLastUpdateCheck")
-            do {
-                guard let release = try latestRelease(), isNewer(release.version, than: currentVersion) else { return }
-                DispatchQueue.main.async { prompt(for: release) }
-            } catch {
-                NSLog("Focus update check failed: %@", error.localizedDescription)
+    static var canAutomaticallyUpdate: Bool {
+        Bundle.main.bundleURL.resolvingSymlinksInPath().path == FocusInstall.installedApp.resolvingSymlinksInPath().path
+            && signingTeam(at: Bundle.main.bundleURL) != nil
+    }
+
+    @MainActor static func scheduleAutomaticCheck(canRestart: @escaping @MainActor () -> Bool) {
+        guard canAutomaticallyUpdate else { return }
+        let lastCheck = UserDefaults.standard.double(forKey: lastAutomaticCheckKey)
+        let untilDue = lastCheck + checkInterval - Date().timeIntervalSince1970
+        scheduleCheck(after: min(checkInterval, max(12, untilDue)), canRestart: canRestart)
+    }
+
+    @MainActor private static func scheduleCheck(after delay: TimeInterval, canRestart: @escaping @MainActor () -> Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            if !automaticUpdatesEnabled {
+                scheduleCheck(after: checkInterval, canRestart: canRestart)
+                return
+            }
+            guard canRestart() else {
+                scheduleCheck(after: retryInterval, canRestart: canRestart)
+                return
+            }
+            installerQueue.async {
+                do {
+                    if let release = try latestRelease(), isNewer(release.version, than: currentVersion) {
+                        let submitted = try installBlocking(release, automatic: true) {
+                            DispatchQueue.main.sync { automaticUpdatesEnabled && canRestart() }
+                        }
+                        if !submitted {
+                            DispatchQueue.main.async { scheduleCheck(after: retryInterval, canRestart: canRestart) }
+                            return
+                        }
+                    }
+                } catch {
+                    NSLog("Focus automatic update failed: %@", error.localizedDescription)
+                }
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastAutomaticCheckKey)
+                DispatchQueue.main.async { scheduleCheck(after: checkInterval, canRestart: canRestart) }
             }
         }
+    }
+
+    private static var automaticUpdatesEnabled: Bool {
+        UserDefaults.standard.object(forKey: automaticUpdatesKey) as? Bool ?? true
     }
 
     static func latestRelease() throws -> FocusRelease? {
@@ -73,10 +107,7 @@ enum FocusUpdate {
     static func install(_ release: FocusRelease, completion: @escaping (Error?) -> Void) {
         installerQueue.async {
             do {
-                if (try? run("/bin/launchctl", ["print", "gui/\(getuid())/\(installerLabel)"])) != nil {
-                    throw FocusBlockError("Focus is already installing an update.")
-                }
-                try installBlocking(release)
+                _ = try installBlocking(release, automatic: false, canRestart: { true })
                 completion(nil)
             } catch {
                 completion(error)
@@ -84,26 +115,16 @@ enum FocusUpdate {
         }
     }
 
-    private static func prompt(for release: FocusRelease) {
-        let alert = NSAlert()
-        alert.messageText = "Focus \(release.version) is available"
-        alert.informativeText = "You have \(currentVersion). The update installs in place and restarts Focus. Your sessions stay on this Mac."
-        alert.addButton(withTitle: "Install")
-        alert.addButton(withTitle: "Later")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        install(release) { error in
-            DispatchQueue.main.async {
-                if let error { NSAlert(error: error).runModal() }
-            }
+    private static func installBlocking(_ release: FocusRelease, automatic: Bool, canRestart: () -> Bool) throws -> Bool {
+        if (try? run("/bin/launchctl", ["print", "gui/\(getuid())/\(installerLabel)"])) != nil {
+            throw FocusBlockError("Focus is already installing an update.")
         }
-    }
-
-    private static func installBlocking(_ release: FocusRelease) throws {
         let incoming = FocusBlock.supportURL.appendingPathComponent(".update-incoming", isDirectory: true)
         try FileManager.default.createDirectory(at: FocusBlock.supportURL, withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: incoming)
         try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+        var submitted = false
+        defer { if !submitted { try? FileManager.default.removeItem(at: incoming) } }
         let zip = incoming.appendingPathComponent("Focus.zip")
         var zipRequest = URLRequest(url: release.zipURL)
         zipRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -127,9 +148,9 @@ enum FocusUpdate {
               candidate.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.version else {
             throw FocusBlockError("The download does not match this Focus release.")
         }
-        try verifyUpdate(app)
+        try verifyUpdate(app, automatic: automatic)
         let installer = Bundle.main.url(forResource: "install-app", withExtension: "sh")
-            ?? extract.appendingPathComponent("install-app.sh")
+            ?? app.appendingPathComponent("Contents/Resources/install-app.sh")
         guard FileManager.default.isReadableFile(atPath: installer.path) else {
             throw FocusBlockError("Reinstall Focus from github.com/advayc/focus, then try updating again.")
         }
@@ -139,14 +160,18 @@ enum FocusUpdate {
             try FileManager.default.copyItem(at: installer, to: copiedInstaller)
         }
         try run("/bin/chmod", ["755", copiedInstaller.path])
-        try detachInstall(script: copiedInstaller, app: app)
+        guard canRestart() else { return false }
+        try detachInstall(script: copiedInstaller, app: app, incoming: incoming, automatic: automatic)
+        submitted = true
+        return true
     }
 
-    private static func verifyUpdate(_ app: URL) throws {
+    private static func verifyUpdate(_ app: URL, automatic: Bool) throws {
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
         try run("/usr/sbin/spctl", ["--assess", "--type", "execute", app.path])
+        let currentTeam = signingTeam(at: Bundle.main.bundleURL)
         guard let updateTeam = signingTeam(at: app),
-              signingTeam(at: Bundle.main.bundleURL).map({ $0 == updateTeam }) ?? true else {
+              currentTeam.map({ $0 == updateTeam }) ?? !automatic else {
             throw FocusBlockError("The update was signed by a different developer.")
         }
     }
@@ -206,21 +231,23 @@ enum FocusUpdate {
         return output
     }
 
-    private static func detachInstall(script: URL, app: URL) throws {
+    private static func detachInstall(script: URL, app: URL, incoming: URL, automatic: Bool) throws {
         let log = FocusBlock.supportURL.appendingPathComponent("update.log")
         let command = """
-        FOCUS_OPEN=1 /bin/bash "$1" "$2"
+        FOCUS_OPEN="$5" /bin/bash "$1" "$2"
         result=$?
-        if [ "$result" -ne 0 ]; then
+        if [ "$result" -ne 0 ] && [ "$5" = "1" ]; then
             /usr/bin/open -a TextEdit "$3"
         fi
+        /bin/rm -rf "$6"
         /bin/launchctl remove "$4"
         exit "$result"
         """
         // The updater must live in another launchd job. Booting out Focus also
         // terminates processes that only detached from its shell with nohup.
         try run("/bin/launchctl", ["submit", "-l", installerLabel, "-o", log.path, "-e", log.path, "--",
-                                   "/bin/bash", "-c", command, "focus-update", script.path, app.path, log.path, installerLabel])
+                                   "/bin/bash", "-c", command, "focus-update", script.path, app.path, log.path,
+                                   installerLabel, automatic ? "0" : "1", incoming.path])
     }
 
 
@@ -228,12 +255,16 @@ enum FocusUpdate {
 
 struct FocusAboutSettings: View {
     var isDemo: Bool
+    @AppStorage(FocusUpdate.automaticUpdatesKey) private var automaticUpdates = true
     @State private var busy = false
     @State private var detail = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Focus \(FocusUpdate.currentVersion)")
+            if !isDemo && FocusUpdate.canAutomaticallyUpdate {
+                Toggle("Install updates automatically", isOn: $automaticUpdates)
+            }
             if !detail.isEmpty {
                 Text(detail)
                     .font(.caption)

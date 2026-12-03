@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -41,6 +42,26 @@ struct FocusBlockError: LocalizedError {
 }
 
 enum FocusBlock {
+    static let touchIDKey = "focusUseTouchID"
+
+    static var touchIDConfigured: Bool {
+        ["/etc/pam.d/sudo", "/etc/pam.d/sudo_local"].contains { path in
+            guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+            return contents.split(whereSeparator: \.isNewline).contains { line in
+                let fields = line.split(whereSeparator: \.isWhitespace)
+                return fields.count >= 3 && fields[0] == "auth"
+                    && fields[2].split(separator: "/").last == "pam_tid.so"
+            }
+        }
+    }
+
+    static func testTouchID() async throws {
+        guard LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
+            throw FocusBlockError("Touch ID is unavailable. Check Touch ID settings or use your administrator password.")
+        }
+        try await runWithTouchID(executable: "/usr/bin/true", arguments: [])
+    }
+
     static let protectedApps: Set<String> = [
         "com.apple.loginwindow", "com.apple.windowserver", "com.apple.dock", "com.apple.systemuiserver",
         "com.apple.finder", "com.apple.spotlight", "com.apple.security.agent", "com.apple.authd",
@@ -97,18 +118,18 @@ enum FocusBlock {
         return Set(apps.map { bundleIdentifier(for: $0).lowercased() }).subtracting(protectedApps)
     }
 
-    static func start(minutes: Int, approval: FocusApprovalTicket? = nil) throws {
+    @MainActor static func start(minutes: Int, approval: FocusApprovalTicket? = nil) async throws {
         let list = load()
         if list.entries.isEmpty && list.apps.isEmpty { throw FocusBlockError("Add at least one website or app in Settings.") }
         if list.allowlist && list.entries.isEmpty { throw FocusBlockError("An allowlist needs at least one website. An empty allowlist would block the whole network.") }
         try save(list)
         let end = Int(Date().addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970)
-        try run(command: "start", end: end, approval: approval)
+        try await run(command: "start", end: end, approval: approval)
     }
 
-    static func extend(by minutes: Int) throws {
+    @MainActor static func extend(by minutes: Int) async throws {
         guard let state = try readStatus(), state.isActive(at: Date()), let end = state.end else { throw FocusBlockError("Start a block before extending it.") }
-        try run(command: "extend", end: Int(end.addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970))
+        try await run(command: "extend", end: Int(end.addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970))
     }
 
     private static func bundleIdentifier(for app: String) -> String {
@@ -118,13 +139,20 @@ enum FocusBlock {
         return app
     }
 
-    private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil) throws {
+    @MainActor private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil) async throws {
         guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
         let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), approval: approval)
         let url = supportURL.appendingPathComponent("block-request.json")
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
-        let shell = "\(shellQuote(binary.path)) \(shellQuote(command)) --request \(shellQuote(url.path))"
+        let arguments = [command, "--request", url.path]
+        let wantsTouchID = UserDefaults.standard.object(forKey: touchIDKey) as? Bool ?? true
+        if wantsTouchID, touchIDConfigured,
+           LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) {
+            try await runWithTouchID(executable: binary.path, arguments: arguments)
+            return
+        }
+        let shell = ([binary.path] + arguments).map(shellQuote).joined(separator: " ")
         var error: NSDictionary?
         NSAppleScript(source: "do shell script \(appleQuote(shell)) with administrator privileges")?.executeAndReturnError(&error)
         if let error {
@@ -134,8 +162,71 @@ enum FocusBlock {
         }
     }
 
+    private static func runWithTouchID(executable: String, arguments: [String]) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+                // Ignore cached authorization and let PAM display its native prompt.
+                process.arguments = ["-k", "-S", "--", executable] + arguments
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+                let errors = Pipe()
+                process.standardError = errors
+                do {
+                    try process.run()
+                    let output = errors.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    guard process.terminationStatus == 0 else {
+                        let message = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if message.contains("sudo: a password is required") || message.contains("sudo: no password was provided") {
+                            throw FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password.")
+                        }
+                        throw FocusBlockError(message.isEmpty ? "The administrator command did not complete." : message)
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private static func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
     private static func appleQuote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+}
+
+struct FocusTouchIDSettings: View {
+    let disabled: Bool
+    @AppStorage(FocusBlock.touchIDKey) private var enabled = true
+    @State private var testing = false
+    @State private var message = ""
+
+    var body: some View {
+        Toggle("Use Touch ID for blocks", isOn: $enabled)
+            .disabled(disabled || testing)
+        if enabled {
+            Button("Test Touch ID") {
+                testing = true
+                message = ""
+                Task {
+                    defer { testing = false }
+                    do {
+                        try await FocusBlock.testTouchID()
+                        message = "Touch ID authorization succeeded."
+                    } catch {
+                        message = error.localizedDescription
+                    }
+                }
+            }
+            .disabled(disabled || testing)
+            .buttonHover()
+            if !message.isEmpty {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
 }
 
 enum FocusBlocklistInput {

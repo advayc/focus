@@ -420,6 +420,7 @@ struct TimerModePicker: View {
                 .pickerStyle(.menu)
                 .fixedSize()
         }
+        .tint(focusActionTint)
         .help("Run one block, or alternate focus blocks with breaks.")
     }
 
@@ -449,6 +450,7 @@ struct SessionEndSoundControls: View {
             }
             Group {
                 Slider(value: $volume, in: 0...1) { Text("Volume") }
+                    .tint(focusActionTint)
                     .accessibilityValue("\(Int(volume * 100)) percent")
                 Stepper(value: $repeats, in: 1...5, step: 1) {
                     HStack {

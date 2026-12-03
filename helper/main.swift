@@ -173,6 +173,7 @@ final class Store: ObservableObject {
     @Published var running = false
     @Published var readError: String? = nil
     @Published var startingBlock = false
+    private var extendingBlock = false
     @Published private(set) var activeApprovalID: String?
     private var statusTimer: Timer?
     private var directoryWatchers: [DispatchSourceFileSystemObject] = []
@@ -287,14 +288,14 @@ final class Store: ObservableObject {
     }
     /// `completion` receives whether the block started.
     func startBlock(minutes: Int, completion: ((Bool) -> Void)? = nil) {
-        guard !startingBlock && !running else { completion?(false); return }
+        guard !startingBlock && !extendingBlock && !running else { completion?(false); return }
         startingBlock = true
         readError = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let approval = try await FocusApproval.prepare()
-                try FocusBlock.start(minutes: minutes, approval: approval)
+                try await FocusBlock.start(minutes: minutes, approval: approval)
                 self.startingBlock = false
                 self.poll()
                 completion?(true)
@@ -319,14 +320,19 @@ final class Store: ObservableObject {
             readError = "Enter between 1 and 240 minutes."
             return
         }
-        do {
-            try FocusBlock.extend(by: minutes)
-            readError = nil
-            poll()
-        } catch {
-            let message = error.localizedDescription
-            if message == "The block was not changed." { return }
-            readError = message
+        guard !extendingBlock && !startingBlock else { return }
+        extendingBlock = true
+        Task { @MainActor in
+            defer { extendingBlock = false }
+            do {
+                try await FocusBlock.extend(by: minutes)
+                readError = nil
+                poll()
+            } catch {
+                let message = error.localizedDescription
+                if message == "The block was not changed." { return }
+                readError = message
+            }
         }
     }
     func poll(now: Date = Date()) {
@@ -782,6 +788,13 @@ struct SessionGroupButton: View {
         .popover(isPresented: $isEditing) { SessionGroupEditor(store: store, session: session) }
     }
 }
+let focusActionTint = Color(nsColor: .systemBlue)
+
+let focusControlTint = Color(nsColor: NSColor(name: nil) { appearance in
+    let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    return NSColor(white: dark ? 0.68 : 0.34, alpha: 1)
+})
+
 private let dashboardBackground = NSColor(name: nil) { appearance in
     if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
         return NSColor(calibratedWhite: 0.14, alpha: 1)
@@ -906,7 +919,6 @@ struct Dashboard: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: dashboardBackground))
-        .tint(FocusThemeColor.color(dialColor))
         .onAppear { if !snapshot { updateWindowSize() } }
         .onChange(of: useLargeWindow) { _ in updateWindowSize() }
         .onChange(of: useRegularSpotifyWindow) { _ in updateWindowSize() }
@@ -974,6 +986,7 @@ struct Dashboard: View {
                     Image(systemName: "list.bullet.rectangle").frame(width: 20)
                 }
                 .buttonStyle(.borderless)
+                .tint(focusControlTint)
                 .accessibilityLabel("Edit blocklist")
                 .help("Edit the apps and websites blocked by both timers")
                 .disabled(isDemo)
@@ -985,6 +998,7 @@ struct Dashboard: View {
                     Button { showLayoutControls.toggle() } label: {
                         Label("Layout", systemImage: "slider.horizontal.3")
                     }
+                    .tint(focusControlTint)
                     .help("Adjust the timer and music layout")
                     .buttonHover()
                     .popover(isPresented: $showLayoutControls) {
@@ -997,6 +1011,7 @@ struct Dashboard: View {
                                 } maximumValueLabel: {
                                     Text("Lower")
                                 }
+                                .tint(focusActionTint)
                             }
                             TimerSizeSlider()
                             if stacksMusic {
@@ -1004,14 +1019,17 @@ struct Dashboard: View {
                                        in: 0...120) {
                                     Text("Spotify gap")
                                 }
+                                .tint(focusActionTint)
                                 Slider(value: $focusSpotifyWidth, in: 60...140, step: 5) {
                                     Text("Spotify width")
                                 }
+                                .tint(focusActionTint)
                                 .accessibilityValue("\(Int(focusSpotifyWidth)) percent")
                             } else if showsMusic {
                                 Slider(value: $spotifySplit, in: 30...70) {
                                     Text("Timer width")
                                 }
+                                .tint(focusActionTint)
                                 .accessibilityValue("\(Int(spotifySplit)) percent")
                             }
                             Button("Reset Layout") {
@@ -1040,6 +1058,7 @@ struct Dashboard: View {
                         .frame(width: 20)
                 }
                 .buttonStyle(.borderless)
+                .tint(focusControlTint)
                 .accessibilityLabel(largeTimer ? "Compact" : "Focus Mode")
                 .help(largeTimer ? "Compact" : "Focus Mode")
                 .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -1058,6 +1077,7 @@ struct Dashboard: View {
                 Image(systemName: page == .settings || showSettings ? "gearshape.fill" : "gearshape").frame(width: 20)
             }
             .buttonStyle(.borderless)
+            .tint(focusControlTint)
             .accessibilityLabel("Settings")
             .help(settingsAsOverlay ? "Open settings overlay" : "Open settings popup")
             .buttonHover()
@@ -1166,6 +1186,7 @@ struct Dashboard: View {
                             Text("Music").font(.caption)
                         }
                         Slider(value: $spotifySplit, in: 30...70, step: 5)
+                            .tint(focusActionTint)
                             .accessibilityLabel("Timer and music split")
                             .accessibilityValue("\(Int(spotifySplit)) percent timer")
                         HStack(spacing: 6) {
@@ -1178,6 +1199,9 @@ struct Dashboard: View {
             }
 
             settingsSection("Block") {
+                if !isDemo && FocusBlock.touchIDConfigured {
+                    FocusTouchIDSettings(disabled: store.running || store.startingBlock)
+                }
                 Button {
                     showSettings = false
                     showBlocklist = true
@@ -1544,7 +1568,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             pomodoro.onAlert = { [weak self] in self?.showWindow() }
             pomodoro.activate()
-            FocusUpdate.scheduleAutomaticCheck()
+            FocusUpdate.scheduleAutomaticCheck { [weak self] in
+                guard let self, !self.store.running, !self.store.startingBlock,
+                      !self.pomodoro.cycle.isBreakRunning else { return false }
+                do { return try FocusBlock.readStatus()?.isActive(at: .now) != true }
+                catch { return false }
+            }
             if store.running { showWindow() }
         }
         if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.askForSubject(UUID()) } }

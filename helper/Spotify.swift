@@ -989,6 +989,7 @@ struct SpotifyPanel: View {
                     Button {
                         if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
                     } label: { Label("Queue", systemImage: "list.bullet") }
+                    .tint(focusControlTint)
                     .help(SpotifyAPI.isSignedIn ? "Show the Spotify queue" : "Sign in with Spotify to see the queue")
                     .layoutPriority(1)
                     .buttonHover()
@@ -999,6 +1000,7 @@ struct SpotifyPanel: View {
                     } label: {
                         Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
                     }
+                    .tint(focusControlTint)
                     .help(showLyrics
                           ? (lyricsPlacement == .trailing ? "Hide side lyrics" : "Hide lyrics")
                           : (lyricsPlacement == .trailing ? "Show lyrics on the right" : "Show synced lyrics for this track"))
@@ -1206,6 +1208,7 @@ struct SpotifyPanel: View {
             Slider(value: $volume, in: 0...100, onEditingChanged: { editing in
                 if !editing { volumeTask?.cancel(); volumeTask = Task { try? await controller.setVolume(volume) } }
             })
+            .tint(focusActionTint)
             .frame(minWidth: 120, idealWidth: 200, maxWidth: 220)
             .accessibilityLabel("Volume")
             .onChange(of: volume) { value in
@@ -1222,6 +1225,7 @@ struct SpotifyPanel: View {
             Image(systemName: icon).frame(width: 29, height: 21)
         }
         .buttonStyle(.bordered).help(label).accessibilityLabel(label)
+        .tint(focusControlTint)
         .buttonHover()
     }
 
@@ -1250,9 +1254,9 @@ struct SpotifyPanel: View {
                     controller.perform(.seek(target))
                 }
             )
+            .tint(canvas.tinted && albumTintEnabled ? canvas.accent : focusActionTint)
             .accessibilityLabel("Track position")
             .accessibilityValue("\(trackTime(shown)) of \(trackTime(duration))")
-            .tint(canvas.tinted && albumTintEnabled ? canvas.accent : Color.accentColor)
             Text(trackTime(duration))
                 .frame(minWidth: 32, alignment: .trailing)
                 .layoutPriority(1)

@@ -45,12 +45,14 @@ struct BlockStartControls: View {
             .accessibilityLabel("Block length, one-minute adjustment")
             .accessibilityValue("\(Int(minutes)) minutes")
             Slider(value: sliderPosition, in: 0...1)
+                .tint(focusActionTint)
                 .accessibilityLabel("Block length")
                 .accessibilityValue("\(Int(minutes)) minutes")
             Button(store.startingBlock ? "Starting…" : "Start Block") {
                 store.startBlock(minutes: Int(minutes.rounded()))
             }
             .buttonStyle(.borderedProminent)
+            .tint(focusActionTint)
             .controlSize(.large)
             .keyboardShortcut(dialEditingAvailable ? nil : .defaultAction)
         }
@@ -142,6 +144,7 @@ struct BlockGroupPicker: View {
                     .frame(maxWidth: 150, alignment: .leading)
             }
             .menuStyle(.borderlessButton)
+            .tint(focusControlTint)
             .menuIndicator(.visible)
             .help(current.isEmpty ? "Choose a group" : current)
             .accessibilityLabel("Group")
@@ -454,6 +457,7 @@ struct TimerSizeSlider: View {
             Slider(value: $scale, in: 60...140, step: 5) {
                 Text("Timer size")
             }
+            .tint(focusActionTint)
             .labelsHidden()
             .accessibilityValue("\(Int(scale)) percent")
             Text("\(Int(scale))%")
@@ -564,6 +568,7 @@ struct FocusDial: View {
                         .frame(width: 24, height: 22)
                 }
                 .buttonStyle(.borderless)
+                .tint(focusControlTint)
                 .accessibilityLabel("Dial settings")
                 .help("Dial settings")
                 .padding(.bottom, diameter * 0.10)
