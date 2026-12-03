@@ -84,17 +84,10 @@ stage_dir="$(mktemp -d "$data_dir/.helper-install.XXXXXX")"
 trap 'rm -rf "$stage_dir"' EXIT
 staged_app="$stage_dir/Focus.app"
 
-# Copy, then strip Gatekeeper quarantine so a stock Mac can launch it.
+# Preserve the original signature and notarization ticket.
 /usr/bin/ditto "$source_app" "$staged_app"
-xattr -cr "$staged_app" 2>/dev/null || true
-xattr -d com.apple.FinderInfo "$staged_app" 2>/dev/null || true
+codesign --verify --deep --strict "$staged_app"
 
-if ! codesign --verify --deep --strict "$staged_app" >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$staged_app"
-  codesign --verify --deep --strict "$staged_app"
-fi
-
-chmod 755 "$staged_app/Contents/MacOS/Focus" "$staged_app/Contents/MacOS/focus-block"
 "$staged_app/Contents/MacOS/focus-block" self-test
 "$staged_app/Contents/MacOS/Focus" --self-test >/dev/null
 

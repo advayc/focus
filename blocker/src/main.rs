@@ -1,8 +1,8 @@
 use std::env;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::ToSocketAddrs;
-use std::os::unix::fs::{PermissionsExt, chown};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,6 +16,7 @@ use focus_block::{
     render_hosts, run_self_test, splice_pf_conf,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,39 @@ struct Request {
     status: Option<String>,
     uid: Option<u32>,
     gid: Option<u32>,
+    approval: Option<ApprovalTicket>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct ApprovalTicket {
+    id: String,
+    commitment: String,
+}
+
+fn is_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn approval_matches(ticket: &ApprovalTicket, proof: &str) -> bool {
+    is_hex(proof, 64) && format!("{:x}", Sha256::digest(proof.as_bytes())) == ticket.commitment
+}
+
+fn has_approved_stop(session: &Session) -> bool {
+    let Some(ticket) = &session.approval else { return false };
+    let path = Path::new(&session.status_path).with_file_name("block-approval");
+    read_user_file(&path, session.uid, 64).is_some_and(|proof| approval_matches(ticket, &proof))
+}
+
+fn read_user_file(path: &Path, uid: u32, length: usize) -> Option<String> {
+    let file = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.uid() != uid || metadata.len() != length as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(length as u64 + 1).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -41,6 +75,7 @@ struct Session {
     gid: u32,
     status_path: String,
     allowlist_flushed: bool,
+    approval: Option<ApprovalTicket>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -50,6 +85,8 @@ struct StatusFile {
     end: Option<u64>,
     apps: Vec<String>,
     error: Option<String>,
+    approval_id: Option<String>,
+    approved_stop: bool,
 }
 
 fn main() {
@@ -123,6 +160,11 @@ fn start(args: &[String]) -> Result<(), String> {
     let status_path = request.status.ok_or("The block request did not include a status file.")?;
     let uid = request.uid.ok_or("The block request did not include the user id.")?;
     let gid = request.gid.unwrap_or(uid);
+    if let Some(ticket) = &request.approval {
+        if !is_hex(&ticket.id, 32) || !is_hex(&ticket.commitment, 64) {
+            return Err("The stop approval ticket is invalid.".into());
+        }
+    }
     if end <= now_secs() {
         return Err("Choose a block that ends in the future.".into());
     }
@@ -147,10 +189,11 @@ fn start(args: &[String]) -> Result<(), String> {
         gid,
         status_path,
         allowlist_flushed: false,
+        approval: request.approval,
     };
     apply(&mut session, &built, true)?;
     write_session(&session)?;
-    write_status(&session, true, &built.apps)?;
+    write_status(&session, true, &built.apps, false)?;
     if let Err(error) = install_daemon() {
         let _ = clear(true);
         return Err(error);
@@ -170,7 +213,7 @@ fn extend(args: &[String]) -> Result<(), String> {
     }
     session.end = end;
     write_session(&session)?;
-    write_status(&session, true, &session.apps)?;
+    write_status(&session, true, &session.apps, false)?;
     Ok(())
 }
 
@@ -181,6 +224,9 @@ fn daemon() -> Result<(), String> {
     if session.end <= now_secs() {
         return clear(false);
     }
+    if has_approved_stop(&session) {
+        return clear_block(true, true);
+    }
     let list = Blocklist {
         entries: session.entries.clone(),
         apps: session.apps.clone(),
@@ -189,13 +235,20 @@ fn daemon() -> Result<(), String> {
         common_subdomains: session.common_subdomains,
     };
     let built = plan(&list, &resolve_host)?;
+    let previous_token = session.pf_token.clone();
     apply(&mut session, &built, false)?;
-    write_session(&session)?;
-    write_status(&session, true, &built.apps)?;
+    if session.pf_token != previous_token {
+        write_session(&session)?;
+    }
+    write_status(&session, true, &built.apps, false)?;
     Ok(())
 }
 
 fn clear(emergency: bool) -> Result<(), String> {
+    clear_block(emergency, false)
+}
+
+fn clear_block(emergency: bool, approved_stop: bool) -> Result<(), String> {
     let session = read_session()?;
     if let Some(session) = &session {
         if !emergency && session.end > now_secs() {
@@ -224,7 +277,7 @@ fn clear(emergency: bool) -> Result<(), String> {
         if let Some(token) = &session.pf_token {
             let _ = Command::new("/sbin/pfctl").args(["-X", token]).status();
         }
-        write_status(session, false, &[])?;
+        write_status(session, false, &[], approved_stop)?;
         fs::remove_file(SESSION_PATH).map_err(|error| format!("Could not remove the finished block: {error}"))?;
     }
     let _ = fs::remove_file(DAEMON_PLIST);
@@ -428,18 +481,24 @@ fn read_session() -> Result<Option<Session>, String> {
     }
 }
 
-fn write_status(session: &Session, running: bool, apps: &[String]) -> Result<(), String> {
+fn write_status(session: &Session, running: bool, apps: &[String], approved_stop: bool) -> Result<(), String> {
     let status = StatusFile {
         running,
         end: if running { Some(session.end) } else { None },
         apps: if running { apps.to_vec() } else { Vec::new() },
         error: None,
+        approval_id: if running { session.approval.as_ref().map(|ticket| ticket.id.clone()) } else { None },
+        approved_stop,
     };
     let path = PathBuf::from(&session.status_path);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
     let text = serde_json::to_string(&status).map_err(|error| error.to_string())?;
+    // Unchanged daemon refreshes should not churn the status file or wake the app.
+    if read_user_file(&path, session.uid, text.len()).as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
     atomic_write(&path, &text)?;
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
     let _ = chown(&path, Some(session.uid), Some(session.gid));
@@ -535,3 +594,22 @@ unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_cannot_be_replayed_for_another_block() {
+        let proof = "0".repeat(64);
+        let mut ticket = ApprovalTicket {
+            id: "1".repeat(32),
+            commitment: format!("{:x}", Sha256::digest(proof.as_bytes())),
+        };
+        assert!(approval_matches(&ticket, &proof));
+        assert!(!approval_matches(&ticket, &"1".repeat(64)));
+        assert!(!approval_matches(&ticket, &(proof.clone() + "\n")));
+        ticket.commitment = format!("{:x}", Sha256::digest("2".repeat(64)));
+        assert!(!approval_matches(&ticket, &proof));
+    }
+}

@@ -5,6 +5,7 @@
 
 mod ranges;
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
@@ -400,6 +401,7 @@ struct Spec {
 
 fn pf_specs(entries: &[Entry], allowlist: bool, resolver: &dyn Fn(&str) -> Vec<String>) -> Vec<Spec> {
     let mut specs = Vec::new();
+    let mut resolutions = HashMap::new();
     for entry in entries {
         if entry.host == "*" {
             push_spec(&mut specs, Spec { dest: "any".into(), port: entry.port, mask: 0 });
@@ -420,12 +422,13 @@ fn pf_specs(entries: &[Entry], allowlist: bool, resolver: &dyn Fn(&str) -> Vec<S
             }
             continue;
         }
-        for address in resolver(&entry.host) {
-            if forbidden_host(&address) || !is_ip(&address) {
+        let addresses = resolutions.entry(entry.host.as_str()).or_insert_with(|| resolver(&entry.host));
+        for address in addresses {
+            if forbidden_host(address) || !is_ip(address) {
                 continue;
             }
-            let mask = mask_for(&address, entry.mask);
-            push_spec(&mut specs, Spec { dest: address, port: entry.port, mask });
+            let mask = mask_for(address, entry.mask);
+            push_spec(&mut specs, Spec { dest: address.clone(), port: entry.port, mask });
         }
     }
     specs
@@ -681,5 +684,17 @@ mod tests {
     #[test]
     fn self_test() {
         run_self_test().unwrap();
+    }
+
+    #[test]
+    fn resolves_a_host_once_per_plan_across_ports() {
+        let entries = (8000..8010).map(|port| parse_entry(&format!("example.com:{port}")).unwrap()).collect::<Vec<_>>();
+        let calls = std::cell::Cell::new(0);
+        let specs = pf_specs(&entries, false, &|_| {
+            calls.set(calls.get() + 1);
+            vec!["203.0.113.10".into()]
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(specs.iter().map(|spec| spec.port).collect::<Vec<_>>(), (8000..8010).collect::<Vec<_>>());
     }
 }

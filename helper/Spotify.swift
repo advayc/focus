@@ -1,8 +1,9 @@
 import AppKit
 import ApplicationServices
+import ImageIO
 import SwiftUI
 
-struct SpotifyTrack: Equatable {
+struct SpotifyTrack: Hashable {
     let title: String
     let artist: String
     let album: String
@@ -15,7 +16,7 @@ struct SpotifyTrack: Equatable {
     }
 }
 
-struct SpotifyPlayback: Equatable {
+struct SpotifyPlayback: Hashable {
     let state: String
     let track: SpotifyTrack?
     let position: Double
@@ -32,6 +33,7 @@ enum SpotifyDesktop {
     static let identifier = "com.spotify.client"
     static let changes = Notification.Name("com.spotify.client.PlaybackStateChanged")
     static var running: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty }
+    static var installed: Bool { NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) != nil }
 
     enum Command {
         case toggle, stop, next, previous, seek(Double)
@@ -166,7 +168,7 @@ enum SpotifyDesktop {
 
 /// Talks to the Spotify desktop app with Apple Events on one queue.
 /// A fresh osascript process was most of the old delay; a warm event is a few milliseconds.
-final class SpotifyBridge: @unchecked Sendable {
+final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.focusledger.spotify")
     private var specs: (state: NSAppleEventDescriptor, position: NSAppleEventDescriptor, name: NSAppleEventDescriptor, artist: NSAppleEventDescriptor, album: NSAppleEventDescriptor, duration: NSAppleEventDescriptor, uri: NSAppleEventDescriptor, art: NSAppleEventDescriptor)?
 
@@ -345,14 +347,34 @@ final class SpotifyBridge: @unchecked Sendable {
 @MainActor final class SpotifyController: ObservableObject {
     @Published private(set) var playback: SpotifyPlayback?
     @Published private(set) var connecting = false
+    @Published private(set) var source: FocusMusicPlayer = .spotify
     @Published var message: String?
-    private let bridge = SpotifyBridge()
+    var preference: FocusMusicSource = .auto
+    private let spotify = SpotifyBridge()
+    private let music = MusicBridge()
     private var enabled = false
     private var epoch = 0
     private var commandsInFlight = 0
     private var noticeAt = Date.distantPast
-    private var artwork: [String: URL] = [:]
+    private let artwork: NSCache<NSString, NSURL> = {
+        let cache = NSCache<NSString, NSURL>()
+        cache.countLimit = 64
+        return cache
+    }()
     private var refreshTask: Task<Void, Never>?
+
+    private var bridge: FocusPlaybackBridge { source == .music ? music : spotify }
+    private var sourceRunning: Bool { source == .music ? MusicDesktop.running : SpotifyDesktop.running }
+
+    private var lastPlayer: FocusMusicPlayer {
+        get {
+            if let stored = FocusMusicPlayer(rawValue: UserDefaults.standard.string(forKey: "lastMusicPlayer") ?? "") {
+                return stored
+            }
+            return SpotifyDesktop.installed ? .spotify : .music
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "lastMusicPlayer") }
+    }
 
     func setActive(_ active: Bool) {
         enabled = active
@@ -374,13 +396,37 @@ final class SpotifyBridge: @unchecked Sendable {
         }
     }
 
+    func volume() async throws -> Double { try await bridge.volume() }
+
+    func setVolume(_ value: Double) async throws { try await bridge.setVolume(value) }
+
+    func openPlayer(activate: Bool = true) async -> String? {
+        let player: FocusMusicPlayer
+        switch preference {
+        case .music: player = .music
+        case .spotify: player = .spotify
+        case .auto: player = source
+        }
+        switch player {
+        case .music: return await MusicDesktop.open(activate: activate)
+        case .spotify: return await SpotifyDesktop.open(activate: activate)
+        }
+    }
+
     func connect() async -> Bool {
         guard !connecting else { return false }
         connecting = true
         defer { connecting = false }
-        if !SpotifyDesktop.running { message = await SpotifyDesktop.open(activate: false) }
-        guard SpotifyDesktop.running else {
-            if message == nil { message = "Open Spotify, then retry." }
+        source = await resolveSource()
+        lastPlayer = source
+        if !sourceRunning { message = await openPlayer(activate: false) }
+        if !sourceRunning, preference == .auto, source != .music, MusicDesktop.installed {
+            source = .music
+            lastPlayer = source
+            message = await MusicDesktop.open(activate: false)
+        }
+        guard sourceRunning else {
+            if message == nil { message = "Open \(source.title), then retry." }
             return false
         }
         for attempt in 0..<12 {
@@ -388,7 +434,7 @@ final class SpotifyBridge: @unchecked Sendable {
                 adopt(try await bridge.read(timeout: 2))
                 return true
             } catch {
-                guard SpotifyDesktop.running, attempt < 11 else {
+                guard sourceRunning, attempt < 11 else {
                     message = error.localizedDescription
                     return false
                 }
@@ -396,6 +442,25 @@ final class SpotifyBridge: @unchecked Sendable {
             }
         }
         return false
+    }
+
+    private func resolveSource() async -> FocusMusicPlayer {
+        var spotifyPlaying = false
+        var musicPlaying = false
+        if preference == .auto, SpotifyDesktop.running, let snap = try? await spotify.read(timeout: 0.8) {
+            spotifyPlaying = snap.playing
+        }
+        if preference == .auto, MusicDesktop.running, let snap = try? await music.read(timeout: 0.8) {
+            musicPlaying = snap.playing
+        }
+        return preference.player(
+            spotifyPlaying: spotifyPlaying,
+            musicPlaying: musicPlaying,
+            spotifyRunning: SpotifyDesktop.running,
+            musicRunning: MusicDesktop.running,
+            last: lastPlayer,
+            spotifyInstalled: SpotifyDesktop.installed
+        )
     }
 
     func perform(_ command: SpotifyDesktop.Command) {
@@ -461,18 +526,23 @@ final class SpotifyBridge: @unchecked Sendable {
         }
     }
 
-    func apply(_ notice: SpotifyDesktop.Notice) {
+    func apply(_ notice: SpotifyDesktop.Notice, from player: FocusMusicPlayer? = nil) {
+        if let player, player != source {
+            guard preference == .auto, notice.state == "playing" else { return }
+            source = player
+            lastPlayer = player
+        }
         noticeAt = Date()
         var notice = notice
-        if notice.track?.artwork == nil, let uri = notice.track?.uri, let cached = artwork[uri] {
-            notice.track = notice.track?.withArtwork(cached)
+        if notice.track?.artwork == nil, let uri = notice.track?.uri, let cached = artwork.object(forKey: uri as NSString) {
+            notice.track = notice.track?.withArtwork(cached as URL)
         }
         let merged = SpotifyDesktop.merge(current: playback, notice: notice)
         SpotifyPlayHistory.observe(merged)
         playback = merged
         rememberArtwork(playback)
         message = nil
-        if commandsInFlight == 0 && (playback?.track?.artwork == nil || notice.position == nil) {
+        if commandsInFlight == 0 && notice.state != "stopped" && (merged.track?.artwork == nil || notice.position == nil) {
             requestRefresh()
         }
     }
@@ -482,12 +552,12 @@ final class SpotifyBridge: @unchecked Sendable {
         let started = Date()
         do {
             let snap = try await bridge.read()
-            guard token == epoch, enabled else { return }
+            guard token == epoch, enabled, !Task.isCancelled else { return }
             if shouldKeepNotice(started: started, snap: snap) { return }
             adopt(snap)
         } catch {
-            guard token == epoch else { return }
-            if !SpotifyDesktop.running { playback = nil }
+            guard token == epoch, enabled, !Task.isCancelled else { return }
+            if !sourceRunning { playback = nil }
             if playback == nil { message = error.localizedDescription }
         }
     }
@@ -527,22 +597,28 @@ final class SpotifyBridge: @unchecked Sendable {
         if let current = playback, current.playing, snap.playing, sameTrack(current.track, snap.track) {
             let local = current.position(at: .now)
             if abs(local - snap.position) < 0.75 {
-                snap = SpotifyPlayback(state: snap.state, track: snap.track, position: local, captured: .now)
+                snap = SpotifyPlayback(state: snap.state, track: snap.track, position: current.position, captured: current.captured)
             }
         }
+        if let current = playback, !current.playing, !snap.playing {
+            snap = SpotifyPlayback(state: snap.state, track: snap.track, position: snap.position, captured: current.captured)
+        }
         SpotifyPlayHistory.observe(snap)
-        playback = snap
+        if playback != snap { playback = snap }
         rememberArtwork(snap)
-        message = nil
+        if message != nil { message = nil }
     }
 
     private func decorate(_ snap: SpotifyPlayback) -> SpotifyPlayback {
-        guard let track = snap.track, track.artwork == nil, !track.uri.isEmpty, let cached = artwork[track.uri] else { return snap }
-        return SpotifyPlayback(state: snap.state, track: track.withArtwork(cached), position: snap.position, captured: snap.captured)
+        guard let track = snap.track, track.artwork == nil, !track.uri.isEmpty,
+              let cached = artwork.object(forKey: track.uri as NSString) else { return snap }
+        return SpotifyPlayback(state: snap.state, track: track.withArtwork(cached as URL), position: snap.position, captured: snap.captured)
     }
 
     private func rememberArtwork(_ snap: SpotifyPlayback?) {
-        if let uri = snap?.track?.uri, let art = snap?.track?.artwork, !uri.isEmpty { artwork[uri] = art }
+        if let uri = snap?.track?.uri, let art = snap?.track?.artwork, !uri.isEmpty {
+            artwork.setObject(art as NSURL, forKey: uri as NSString)
+        }
     }
 
     private func sameTrack(_ current: SpotifyTrack?, _ next: SpotifyTrack?) -> Bool {
@@ -698,6 +774,35 @@ enum SpotifyLyricsPlacement {
     case trailing
 }
 
+enum SpotifyArtwork {
+    // The largest album cover in the timer is 176 points wide.
+    static let maxPixels = 352
+
+    static func load(_ url: URL) async throws -> CGImage? {
+        let source: CGImageSource?
+        if url.isFileURL {
+            source = CGImageSourceCreateWithURL(url as CFURL, nil)
+        } else {
+            var request = URLRequest(url: url, timeoutInterval: 12)
+            request.cachePolicy = .returnCacheDataElseLoad
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            source = CGImageSourceCreateWithData(data as CFData, nil)
+        }
+        try Task.checkCancellation()
+        return source.flatMap { thumbnail(from: $0) }
+    }
+
+    static func thumbnail(from source: CGImageSource) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary)
+    }
+}
+
 struct SpotifyPanel: View {
     let active: Bool
     let isDemo: Bool
@@ -707,16 +812,47 @@ struct SpotifyPanel: View {
     @AppStorage("spotifyAlbumTint") private var albumTintEnabled = true
     @AppStorage("spotifyLargeArtwork") private var largeArtwork = false
     @AppStorage("spotifyCenterLyrics") private var centerLyricsPreferred = false
+    @AppStorage("musicSource") private var musicSource = "auto"
     @StateObject private var controller = SpotifyController()
     @State private var volume = 50.0
     @State private var volumeTask: Task<Void, Never>?
-    private let volumeBridge = SpotifyBridge()
     @State private var showLyrics = false
     @State private var showQueue = false
     @State private var showSpotifyAccount = false
-    @State private var openingSpotify = false
+    @State private var openingPlayer = false
     @State private var scrubPosition: Double?
-    @State private var canvas = AlbumPalette.neutral
+    @State private var artwork: (url: URL, image: CGImage)?
+    @State private var artworkPalette = AlbumPalette.neutral
+
+    private var canvas: AlbumPalette {
+        artworkURL == artwork?.url && albumTintEnabled ? artworkPalette : .neutral
+    }
+
+    private var sourcePreference: FocusMusicSource { FocusMusicSource(rawValue: musicSource) ?? .auto }
+    private var sourceName: String { controller.source.title }
+    private var openName: String {
+        switch sourcePreference {
+        case .spotify: return FocusMusicPlayer.spotify.title
+        case .music: return FocusMusicPlayer.music.title
+        case .auto: return sourceName
+        }
+    }
+    private var showsQueue: Bool { !isDemo && controller.source == .spotify }
+    private var connectTitle: String {
+        switch sourcePreference {
+        case .spotify: return "Connect Spotify"
+        case .music: return "Connect Apple Music"
+        case .auto: return "Connect"
+        }
+    }
+    private var connectHint: String {
+        switch sourcePreference {
+        case .spotify: return "Connect to your Spotify desktop app."
+        case .music: return "Connect to Apple Music."
+        case .auto: return "Connect to Spotify or Apple Music."
+        }
+    }
+    private var idleArtist: String { "Open \(sourceName) or resume playback." }
 
     private var playback: SpotifyPlayback? {
         if isDemo {
@@ -730,6 +866,7 @@ struct SpotifyPanel: View {
     private var activity: Int { !active || isDemo ? 0 : connected ? 2 : 1 }
 
     private func load() async {
+        controller.preference = sourcePreference
         controller.setActive(active && !isDemo)
         guard active, !isDemo, connected else { return }
         await controller.refresh()
@@ -738,6 +875,15 @@ struct SpotifyPanel: View {
             do { try await Task.sleep(for: .seconds(15)) } catch { break }
             guard !Task.isCancelled else { break }
             await controller.refresh()
+        }
+    }
+
+    private func applyMusicNotice(_ notification: Notification) {
+        guard active, connected, !isDemo else { return }
+        if let notice = MusicDesktop.notice(from: notification.userInfo) {
+            controller.apply(notice, from: .music)
+        } else {
+            controller.requestRefresh()
         }
     }
 
@@ -773,9 +919,22 @@ struct SpotifyPanel: View {
             }
         }
         .task(id: activity) { await load() }
-        .task(id: canvasKey) { await loadCanvas() }
+        .task(id: artworkURL) { await loadArtwork(artworkURL) }
+        .onChange(of: albumTintEnabled) { enabled in
+            if enabled, let artwork {
+                artworkPalette = AlbumTint.palette(from: NSImage(cgImage: artwork.image, size: .zero)) ?? .neutral
+            }
+        }
         .onDisappear { controller.setActive(false) }
         .onChange(of: controller.playback != nil) { if $0 { connected = true } }
+        .onChange(of: musicSource) { value in
+            let next = FocusMusicSource(rawValue: value) ?? .auto
+            controller.preference = next
+            guard connected, !isDemo else { return }
+            if (next == .spotify && controller.source != .spotify) || (next == .music && controller.source != .music) {
+                Task { _ = await controller.connect() }
+            }
+        }
         .onChange(of: playback?.track?.uri) { _ in
             if playback?.track != nil, lyricsPlacement == .trailing && centerLyricsPreferred {
                 showLyrics = true
@@ -787,6 +946,7 @@ struct SpotifyPanel: View {
             }
         }
         .onAppear {
+            controller.preference = sourcePreference
             if lyricsPlacement == .trailing && centerLyricsPreferred && playback?.track != nil {
                 showLyrics = true
             }
@@ -794,14 +954,17 @@ struct SpotifyPanel: View {
         .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
             guard active, connected, !isDemo else { return }
             if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
-                controller.apply(notice)
+                controller.apply(notice, from: .spotify)
             } else {
                 controller.requestRefresh()
             }
         }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.changes)) { applyMusicNotice($0) }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.iTunesChanges)) { applyMusicNotice($0) }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
-            guard active, connected, !isDemo,
-                  (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == SpotifyDesktop.identifier else { return }
+            guard active, connected, !isDemo else { return }
+            let id = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            guard id == controller.source.identifier else { return }
             Task { await controller.refresh() }
         }
         .sheet(isPresented: $showQueue) { SpotifyQueueSheet(controller: controller, isDemo: isDemo) }
@@ -817,12 +980,12 @@ struct SpotifyPanel: View {
     private var panelContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Label("Spotify", systemImage: "music.note")
+                Label(connected || playback != nil ? sourceName : "Music", systemImage: "music.note")
                     .font(.headline)
                     .labelStyle(.titleAndIcon)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if !isDemo {
+                if showsQueue {
                     Button {
                         if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
                     } label: { Label("Queue", systemImage: "list.bullet") }
@@ -843,9 +1006,9 @@ struct SpotifyPanel: View {
                     .buttonHover()
                 } else if !isDemo {
                     Button {
-                        openSpotify()
-                    } label: { Label("Open Spotify", systemImage: "arrow.up.right.square") }
-                    .disabled(openingSpotify)
+                        openPlayer()
+                    } label: { Label("Open \(openName)", systemImage: "arrow.up.right.square") }
+                    .disabled(openingPlayer)
                     .layoutPriority(1)
                     .buttonHover()
                 }
@@ -854,19 +1017,19 @@ struct SpotifyPanel: View {
             if let playback {
                 trackRow(playback)
                 if playback.track != nil {
-                    TimelineView(.animation(minimumInterval: 0.2, paused: !active || !playback.playing)) { context in
+                    TimelineView(.animation(minimumInterval: 1, paused: !active || !playback.playing)) { context in
                         playbackProgress(playback, at: context.date)
                     }
                 }
             } else {
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(connected ? "Spotify is unavailable" : "Play music while you focus").font(.subheadline.weight(.semibold))
-                        Text(connected ? "Open Spotify or retry the connection." : "Connect to your Spotify desktop app.")
+                        Text(connected ? "\(sourceName) is unavailable" : "Play music while you focus").font(.subheadline.weight(.semibold))
+                        Text(connected ? "Open \(sourceName) or retry the connection." : connectHint)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(controller.connecting ? "Connecting…" : connected ? "Reconnect" : "Connect Spotify") {
+                    Button(controller.connecting ? "Connecting…" : connected ? "Reconnect" : connectTitle) {
                         Task { if await controller.connect() { connected = true } }
                     }
                     .disabled(controller.connecting)
@@ -909,36 +1072,30 @@ struct SpotifyPanel: View {
         .environment(\.colorScheme, canvas.tinted && albumTintEnabled ? .dark : colorScheme)
     }
 
-    private var canvasKey: String {
-        guard !isDemo else { return "demo" }
-        return playback?.track?.artwork?.absoluteString ?? "none"
+    private var artworkURL: URL? {
+        active && !isDemo ? playback?.track?.artwork : nil
     }
 
-    private func loadCanvas() async {
-        guard active, !isDemo, let url = playback?.track?.artwork else {
-            canvas = .neutral
-            return
+    @MainActor private func loadArtwork(_ url: URL?) async {
+        guard !Task.isCancelled else { return }
+        artwork = nil
+        artworkPalette = .neutral
+        guard let url, let image = try? await SpotifyArtwork.load(url), !Task.isCancelled else { return }
+        let palette = albumTintEnabled ? AlbumTint.palette(from: NSImage(cgImage: image, size: .zero)) ?? .neutral : .neutral
+        withAnimation(.easeInOut(duration: 0.45)) {
+            artwork = (url, image)
+            artworkPalette = palette
         }
-        var request = URLRequest(url: url, timeoutInterval: 12)
-        request.cachePolicy = .returnCacheDataElseLoad
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard !Task.isCancelled,
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let image = NSImage(data: data),
-                  let palette = AlbumTint.palette(from: image) else { return }
-            withAnimation(.easeInOut(duration: 0.45)) { canvas = palette }
-        } catch {}
     }
 
-    private func openSpotify() {
-        guard !openingSpotify else { return }
-        openingSpotify = true
+    private func openPlayer() {
+        guard !openingPlayer else { return }
+        openingPlayer = true
         Task {
-            if let error = await SpotifyDesktop.open() {
+            if let error = await controller.openPlayer() {
                 controller.message = error
             }
-            openingSpotify = false
+            openingPlayer = false
         }
     }
 
@@ -983,7 +1140,7 @@ struct SpotifyPanel: View {
                     Text(playback.track?.title ?? "Nothing playing")
                         .font(.title3.weight(.semibold))
                         .lineLimit(2)
-                    Text(playback.track?.artist ?? "Open Spotify or resume playback.")
+                    Text(playback.track?.artist ?? idleArtist)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -1013,7 +1170,7 @@ struct SpotifyPanel: View {
             trackArtwork(playback, size: 52)
             VStack(alignment: .leading, spacing: 4) {
                 Text(playback.track?.title ?? "Nothing playing").font(.headline).lineLimit(1)
-                Text(playback.track?.artist ?? "Open Spotify or resume playback.")
+                Text(playback.track?.artist ?? idleArtist)
                     .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
             .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
@@ -1022,11 +1179,8 @@ struct SpotifyPanel: View {
 
     private func trackArtwork(_ playback: SpotifyPlayback, size: CGFloat) -> some View {
         Group {
-            if active && playback.track?.artwork != nil {
-                AsyncImage(url: playback.track?.artwork) { phase in
-                    if let art = phase.image { art.resizable().scaledToFill() }
-                    else { artworkPlaceholder }
-                }
+            if active, let artwork, artwork.url == playback.track?.artwork {
+                Image(decorative: artwork.image, scale: 1).resizable().scaledToFill()
             } else {
                 artworkPlaceholder
             }
@@ -1050,16 +1204,16 @@ struct SpotifyPanel: View {
             Spacer(minLength: 8)
             Image(systemName: "speaker.fill").foregroundStyle(.secondary)
             Slider(value: $volume, in: 0...100, onEditingChanged: { editing in
-                if !editing { volumeTask?.cancel(); volumeTask = Task { try? await volumeBridge.setVolume(volume) } }
+                if !editing { volumeTask?.cancel(); volumeTask = Task { try? await controller.setVolume(volume) } }
             })
             .frame(minWidth: 120, idealWidth: 200, maxWidth: 220)
-            .accessibilityLabel("Spotify volume")
+            .accessibilityLabel("Volume")
             .onChange(of: volume) { value in
                 volumeTask?.cancel()
-                volumeTask = Task { try? await Task.sleep(nanoseconds: 100_000_000); if !Task.isCancelled { try? await volumeBridge.setVolume(value) } }
+                volumeTask = Task { try? await Task.sleep(nanoseconds: 100_000_000); if !Task.isCancelled { try? await controller.setVolume(value) } }
             }
         }
-        .task { if !isDemo, let current = try? await volumeBridge.volume() { volume = current } }
+        .task(id: controller.source) { if !isDemo, let current = try? await controller.volume() { volume = current } }
         .disabled(isDemo)
     }
 
@@ -1520,6 +1674,23 @@ private enum LyricsPayload: Equatable {
     }
 }
 
+enum LyricsTiming {
+    // The lyric providers can return timestamps out of order. The panel sorts once on load.
+    static func nextLine(in lines: [SyncedLyricLine], after position: Double) -> Int {
+        var lower = 0
+        var upper = lines.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if lines[middle].seconds <= position + 0.05 {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        return lower
+    }
+}
+
 struct SpotifyLyricsPanel: View {
     let track: SpotifyTrack?
     let playback: SpotifyPlayback?
@@ -1531,6 +1702,7 @@ struct SpotifyLyricsPanel: View {
     @State private var sourceName = ""
     @State private var displayedTrackKey = ""
     @State private var hoveredLine: Int?
+    @State private var activeLine: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1562,11 +1734,13 @@ struct SpotifyLyricsPanel: View {
                     }
                 case .synced(let lines):
                     if followsCurrentTrack, let playback {
-                        TimelineView(.animation(minimumInterval: 0.12, paused: !active || !playback.playing)) { context in
-                            syncedLyrics(lines, at: playback.position(at: context.date), interactive: true)
-                        }
+                        syncedLyrics(lines, activeIndex: activeLine, interactive: true)
+                            .task(id: active ? playback : nil) {
+                                await followLyrics(lines, playback: playback)
+                            }
+                            .id(displayedTrackKey)
                     } else {
-                        syncedLyrics(lines, at: -1, interactive: false)
+                        syncedLyrics(lines, activeIndex: nil, interactive: false)
                     }
                 }
             }
@@ -1576,7 +1750,9 @@ struct SpotifyLyricsPanel: View {
                 .foregroundStyle(.tertiary)
                 .padding(.top, 10)
         }
-        .task(id: trackKey) { await loadLyrics() }
+        .task(id: active || isDemo ? trackKey : "") {
+            if active || isDemo { await loadLyrics() }
+        }
     }
 
     private var trackKey: String {
@@ -1588,14 +1764,16 @@ struct SpotifyLyricsPanel: View {
         !displayedTrackKey.isEmpty && displayedTrackKey == trackKey
     }
 
-    private func syncedLyrics(_ lines: [SyncedLyricLine], at position: Double, interactive: Bool) -> some View {
-        let activeID = interactive ? activeLineID(in: lines, at: position) : nil
+    private func syncedLyrics(_ lines: [SyncedLyricLine], activeIndex: Int?, interactive: Bool) -> some View {
+        let current = activeIndex.flatMap { lines.indices.contains($0) ? lines[$0] : nil }
+        let activeID = current?.id
+        let activeTime = current?.seconds ?? 0
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(lines) { line in
                         let isActive = line.id == activeID
-                        let isPast = line.seconds < (lines.first { $0.id == activeID }?.seconds ?? 0)
+                        let isPast = line.seconds < activeTime
                         Button {
                             guard !isDemo, interactive else { return }
                             seek(line.seconds)
@@ -1642,13 +1820,18 @@ struct SpotifyLyricsPanel: View {
         }
     }
 
-    private func activeLineID(in lines: [SyncedLyricLine], at position: Double) -> Int? {
-        guard !lines.isEmpty else { return nil }
-        var current = lines[0].id
-        for line in lines {
-            if line.seconds <= position + 0.05 { current = line.id } else { break }
+    @MainActor private func followLyrics(_ lines: [SyncedLyricLine], playback: SpotifyPlayback) async {
+        while !Task.isCancelled {
+            let position = playback.position(at: .now)
+            let next = LyricsTiming.nextLine(in: lines, after: position)
+            let current = lines.isEmpty ? nil : max(0, next - 1)
+            if activeLine != current { activeLine = current }
+            guard active, playback.playing, lines.indices.contains(next),
+                  let duration = playback.track?.duration, lines[next].seconds - 0.05 <= duration else { return }
+            let delay = max(0.01, lines[next].seconds - position - 0.05)
+            do { try await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(25)) }
+            catch { return }
         }
-        return current
     }
 
     private func trackTime(_ seconds: Double) -> String {
@@ -1682,7 +1865,7 @@ struct SpotifyLyricsPanel: View {
         switch document?.body {
         case .synced(let lines):
             sourceName = document?.source.rawValue ?? ""
-            payload = .synced(lines)
+            payload = .synced(lines.sorted { ($0.seconds, $0.id) < ($1.seconds, $1.id) })
         case .plain(let lines):
             sourceName = document?.source.rawValue ?? ""
             payload = .plain(lines)

@@ -153,8 +153,6 @@ final class PomodoroController: ObservableObject {
     @Published private(set) var cycle: PomodoroCycle
     /// Shows the Focus window when a phase changes.
     var onAlert: (() -> Void)?
-    /// Rounds after the first reuse the group, so the subject prompt is skipped.
-    var skipsSubjectPrompt: Bool { cycle.phase == .focus && cycle.completed > 0 }
 
     private let store: Store
     private let defaults: UserDefaults
@@ -186,9 +184,7 @@ final class PomodoroController: ObservableObject {
         runningObserver = store.$running.removeDuplicates().dropFirst().sink { [weak self] running in
             self?.runningChanged(running, now: Date(), alert: true)
         }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick(now: Date()) }
-        RunLoop.main.add(timer, forMode: .common)
-        ticker = timer
+        scheduleBreakEnd()
     }
 
     func start() {
@@ -253,6 +249,24 @@ final class PomodoroController: ObservableObject {
         if !alert { update { $0.tick(now: now) } }
     }
 
+    private func scheduleBreakEnd() {
+        let end = cycle.isBreakRunning ? cycle.breakEnd : nil
+        if ticker?.fireDate == end { return }
+        ticker?.invalidate()
+        ticker = nil
+        guard let end else { return }
+        let timer = Timer(fire: end, interval: 0, repeats: false) { [weak self] _ in
+            self?.ticker = nil
+            self?.tick(now: Date())
+            self?.scheduleBreakEnd()
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
+    }
+
+    deinit { ticker?.invalidate() }
+
     private func tick(now: Date) {
         var finished = false
         update { finished = $0.tick(now: now) }
@@ -276,6 +290,7 @@ final class PomodoroController: ObservableObject {
         change(&next)
         guard next != cycle else { return }
         cycle = next
+        if runningObserver != nil { scheduleBreakEnd() }
         guard persists else { return }
         if next.phase == .idle {
             defaults.removeObject(forKey: PomodoroSettings.Key.cycle)
@@ -453,6 +468,7 @@ struct SessionEndSoundControls: View {
 }
 
 struct PomodoroSettingsEditor: View {
+    @Environment(\.dismiss) private var dismiss
     @AppStorage(PomodoroSettings.Key.focus) private var focus = PomodoroSettings.standard.focusMinutes
     @AppStorage(PomodoroSettings.Key.shortBreak) private var shortBreak = PomodoroSettings.standard.shortBreakMinutes
     @AppStorage(PomodoroSettings.Key.longBreak) private var longBreak = PomodoroSettings.standard.longBreakMinutes
@@ -463,8 +479,23 @@ struct PomodoroSettingsEditor: View {
     @AppStorage(PomodoroSettings.Key.display) private var display = PomodoroDisplay.digits
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Pomodoro settings").font(.headline).padding(16)
+            Divider()
+            ScrollView {
+                settings.padding(16)
+            }
+            Divider()
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.defaultAction)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(12)
+        }
+        .frame(width: 360, height: 480)
+    }
+
+    private var settings: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Pomodoro settings").font(.headline)
             Picker("Timer display", selection: $display) {
                 ForEach(PomodoroDisplay.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -481,8 +512,6 @@ struct PomodoroSettingsEditor: View {
             Divider()
             SessionEndSoundControls()
         }
-        .padding(16)
-        .frame(width: 320)
     }
 
     private func row(_ title: String, value: Binding<Int>, range: ClosedRange<Int>, step: Int, unit: String) -> some View {
@@ -550,6 +579,7 @@ struct PomodoroPanel: View {
     @AppStorage(PomodoroSettings.Key.display) private var display = PomodoroDisplay.digits
     @State private var selection: PomodoroPhase = .focus
     @AppStorage("focusDialScale") private var timerScale = 100.0
+    @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @State private var editing = false
 
     private var cycle: PomodoroCycle { pomodoro.cycle }
@@ -569,7 +599,7 @@ struct PomodoroPanel: View {
         switch phase {
         case .shortBreak: return Color(nsColor: .systemTeal)
         case .longBreak: return Color(nsColor: .systemIndigo)
-        default: return .accentColor
+        default: return FocusThemeColor.color(dialColor)
         }
     }
     private var length: TimeInterval {
@@ -585,26 +615,8 @@ struct PomodoroPanel: View {
     private var start: Date? { focusSession?.start ?? cycle.breakStart }
 
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    display = display == .digits ? .dial : .digits
-                } label: {
-                    Image(systemName: display == .digits ? "timer" : "number")
-                }
-                .accessibilityLabel(display == .digits ? "Switch to dial" : "Switch to digits")
-                .help(display == .digits ? "Switch to dial" : "Switch to digits")
-                Button {
-                    editing.toggle()
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .accessibilityLabel("Pomodoro settings")
-                .help("Pomodoro settings")
-            }
-            .buttonStyle(.borderless)
-
-            VStack(spacing: large ? 14 : 7) {
+        VStack(spacing: large ? 14 : 8) {
+            VStack(spacing: large ? 12 : 7) {
                 if canChoosePhase {
                     Picker("Pomodoro phase", selection: phaseSelection) {
                         Text("Focus").tag(PomodoroPhase.focus)
@@ -613,11 +625,36 @@ struct PomodoroPanel: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 310)
+                    .frame(maxWidth: 280)
                 } else {
                     Text(phase == .longBreak ? "Long Break" : phase == .shortBreak ? "Short Break" : "Focus")
                         .font(.callout.weight(.semibold))
                 }
+
+                HStack(spacing: 8) {
+                    if focusSession == nil && phase == .focus {
+                        BlockGroupPicker(store: store, style: .caption)
+                            .disabled(store.startingBlock)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        display = display == .digits ? .dial : .digits
+                    } label: {
+                        Image(systemName: display == .digits ? "timer" : "number")
+                            .frame(width: 18, height: 18)
+                    }
+                    .accessibilityLabel(display == .digits ? "Switch to dial" : "Switch to digits")
+                    .help(display == .digits ? "Switch to dial" : "Switch to digits")
+                    Button { editing.toggle() } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .frame(width: 18, height: 18)
+                    }
+                    .accessibilityLabel("Pomodoro settings")
+                    .help("Pomodoro settings")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(maxWidth: 280)
 
                 Button { editing = true } label: {
                     if let end {
@@ -631,17 +668,15 @@ struct PomodoroPanel: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .help("Click the timer to change its duration, display, or size")
+                .help("Open Pomodoro settings")
                 .accessibilityHint("Opens Pomodoro settings")
-                .popover(isPresented: $editing) { PomodoroSettingsEditor() }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, large ? 18 : 0)
             .frame(maxWidth: 440)
 
             if let session = focusSession {
                 HStack {
-                    PomodoroProgress(cycle: cycle, rounds: roundCount)
+                    PomodoroProgress(cycle: cycle, rounds: roundCount, color: FocusThemeColor.color(dialColor))
                     if !sameGroup(session.name, "Focus session") {
                         Circle().fill(store.displayColor(session.name)).frame(width: 8, height: 8)
                             .accessibilityHidden(true)
@@ -649,19 +684,14 @@ struct PomodoroPanel: View {
                     }
                     SessionGroupButton(store: store, session: session)
                 }
-                BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
+                BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
             } else {
-                if phase == .focus {
-                    BlockGroupPicker(store: store)
-                        .frame(maxWidth: 340)
-                        .disabled(store.startingBlock)
-                }
                 breakOrStartControls
             }
             if cycle.isActive && cycle.standaloneBreak != true {
                 HStack(spacing: 10) {
                     if focusSession == nil {
-                        PomodoroProgress(cycle: cycle, rounds: roundCount)
+                        PomodoroProgress(cycle: cycle, rounds: roundCount, color: FocusThemeColor.color(dialColor))
                     }
                     Button("End Cycle") { pomodoro.stop() }
                         .controlSize(.small)
@@ -670,6 +700,7 @@ struct PomodoroPanel: View {
                 }
             }
         }
+        .sheet(isPresented: $editing) { PomodoroSettingsEditor() }
         .onChange(of: cycle.phase) { next in
             if next == .idle { selection = .focus }
         }

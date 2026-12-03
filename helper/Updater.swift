@@ -1,15 +1,18 @@
 import AppKit
 import Foundation
+import Security
 import SwiftUI
 
 struct FocusRelease {
     var version: String
     var zipURL: URL
-    var checksumURL: URL?
+    var checksumURL: URL
 }
 
 enum FocusUpdate {
     static let repo = "advayc/focus"
+    private static let installerQueue = DispatchQueue(label: "com.focus.updater", qos: .utility)
+    private static let installerLabel = "local.focusledger.update"
     static let userAgent = "Focus/\(currentVersion) (+https://github.com/advayc/focus)"
 
     static var currentVersion: String {
@@ -49,8 +52,10 @@ enum FocusUpdate {
             }
             return nil
         }
-        guard let zip = asset("Focus.zip") else { return nil }
-        return FocusRelease(version: version, zipURL: zip, checksumURL: asset("Focus.zip.sha256"))
+        guard let zip = asset("Focus.zip"), let checksum = asset("Focus.zip.sha256"),
+              [zip, checksum].allSatisfy({ $0.scheme == "https" && $0.host == "github.com" &&
+                  $0.path.hasPrefix("/\(repo)/releases/download/") }) else { return nil }
+        return FocusRelease(version: version, zipURL: zip, checksumURL: checksum)
     }
 
     static func isNewer(_ candidate: String, than current: String) -> Bool {
@@ -66,8 +71,11 @@ enum FocusUpdate {
     }
 
     static func install(_ release: FocusRelease, completion: @escaping (Error?) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
+        installerQueue.async {
             do {
+                if (try? run("/bin/launchctl", ["print", "gui/\(getuid())/\(installerLabel)"])) != nil {
+                    throw FocusBlockError("Focus is already installing an update.")
+                }
                 try installBlocking(release)
                 completion(nil)
             } catch {
@@ -100,8 +108,8 @@ enum FocusUpdate {
         var zipRequest = URLRequest(url: release.zipURL)
         zipRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         try urlData(zipRequest).write(to: zip, options: .atomic)
-        if let checksumURL = release.checksumURL {
-            var checksumRequest = URLRequest(url: checksumURL)
+        do {
+            var checksumRequest = URLRequest(url: release.checksumURL)
             checksumRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             let text = String(decoding: try urlData(checksumRequest), as: UTF8.self)
             let expected = text.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
@@ -113,7 +121,13 @@ enum FocusUpdate {
         let extract = incoming.appendingPathComponent("extract", isDirectory: true)
         try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: true)
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, extract.path])
-        guard let app = firstApp(in: extract) else { throw FocusBlockError("The update did not contain Focus.app.") }
+        let app = extract.appendingPathComponent("Focus.app", isDirectory: true)
+        guard let candidate = Bundle(url: app),
+              candidate.bundleIdentifier == Bundle.main.bundleIdentifier,
+              candidate.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.version else {
+            throw FocusBlockError("The download does not match this Focus release.")
+        }
+        try verifyUpdate(app)
         let installer = Bundle.main.url(forResource: "install-app", withExtension: "sh")
             ?? extract.appendingPathComponent("install-app.sh")
         guard FileManager.default.isReadableFile(atPath: installer.path) else {
@@ -128,14 +142,21 @@ enum FocusUpdate {
         try detachInstall(script: copiedInstaller, app: app)
     }
 
-    private static func firstApp(in directory: URL) -> URL? {
-        let enumerator = FileManager.default.enumerator(
-            at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-        )
-        while let url = enumerator?.nextObject() as? URL {
-            if url.pathExtension == "app" { enumerator?.skipDescendants(); return url }
+    private static func verifyUpdate(_ app: URL) throws {
+        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+        try run("/usr/sbin/spctl", ["--assess", "--type", "execute", app.path])
+        guard let updateTeam = signingTeam(at: app),
+              signingTeam(at: Bundle.main.bundleURL).map({ $0 == updateTeam }) ?? true else {
+            throw FocusBlockError("The update was signed by a different developer.")
         }
-        return nil
+    }
+
+    private static func signingTeam(at app: URL) -> String? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { return nil }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess else { return nil }
+        return (information as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
     }
 
     private static func sha256(of file: URL) throws -> String {
@@ -171,16 +192,15 @@ enum FocusUpdate {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
         try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let output = String(data: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let output = String(decoding: data, as: UTF8.self)
         if process.terminationStatus != 0 {
-            let err = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? output
-            let message = err.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = output.trimmingCharacters(in: .whitespacesAndNewlines)
             throw FocusBlockError(message.isEmpty ? "Command failed: \(launchPath)" : message)
         }
         return output
@@ -188,30 +208,28 @@ enum FocusUpdate {
 
     private static func detachInstall(script: URL, app: URL) throws {
         let log = FocusBlock.supportURL.appendingPathComponent("update.log")
-        let command = "nohup /bin/bash \(shellQuote(script.path)) \(shellQuote(app.path)) >\(shellQuote(log.path)) 2>&1 &"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", command]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            throw FocusBlockError("Could not start the updater.")
-        }
+        let command = """
+        FOCUS_OPEN=1 /bin/bash "$1" "$2"
+        result=$?
+        if [ "$result" -ne 0 ]; then
+            /usr/bin/open -a TextEdit "$3"
+        fi
+        /bin/launchctl remove "$4"
+        exit "$result"
+        """
+        // The updater must live in another launchd job. Booting out Focus also
+        // terminates processes that only detached from its shell with nohup.
+        try run("/bin/launchctl", ["submit", "-l", installerLabel, "-o", log.path, "-e", log.path, "--",
+                                   "/bin/bash", "-c", command, "focus-update", script.path, app.path, log.path, installerLabel])
     }
 
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
+
 }
 
 struct FocusAboutSettings: View {
     var isDemo: Bool
     @State private var busy = false
     @State private var detail = ""
-    @State private var pending: FocusRelease?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -222,43 +240,33 @@ struct FocusAboutSettings: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let pending {
-                Button("Install \(pending.version)…") { install(pending) }
-                    .disabled(busy || isDemo)
-                    .buttonHover()
-            } else {
-                Button(busy ? "Checking…" : "Check for updates") { check() }
-                    .disabled(busy || isDemo)
-                    .buttonHover()
-            }
+            Button(busy ? "Updating…" : "Check for updates") { check() }
+                .disabled(busy || isDemo)
+                .buttonHover()
         }
     }
 
     private func check() {
         busy = true
-        detail = ""
+        detail = "Checking GitHub for a new release…"
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let release = try FocusUpdate.latestRelease()
                 DispatchQueue.main.async {
                     busy = false
                     guard let release else {
-                        pending = nil
                         detail = "No prebuilt update is published yet."
                         return
                     }
                     if FocusUpdate.isNewer(release.version, than: FocusUpdate.currentVersion) {
-                        pending = release
-                        detail = "Version \(release.version) is available."
+                        install(release)
                     } else {
-                        pending = nil
                         detail = "Focus is up to date (\(FocusUpdate.currentVersion))."
                     }
                 }
             } catch {
                 DispatchQueue.main.async {
                     busy = false
-                    pending = nil
                     detail = error.localizedDescription
                 }
             }

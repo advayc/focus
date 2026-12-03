@@ -123,17 +123,39 @@ enum BlockedAppFeedback {
     private var panels: [CGWindowID: ShieldPanel] = [:]
     private var trackingTimer: Timer?
     private var dragMonitor: Any?
+    private var spaceObserver: NSObjectProtocol?
+    private var displayObserver: NSObjectProtocol?
+    private var blockedIdentifiers: Set<String>?
+    private var trackedPID: pid_t?
+    private var lastScan: TimeInterval = -.infinity
+    private var followUntil: TimeInterval = 0
     weak var store: Store?
 
-    func refresh(activation: Bool = false) {
-        guard let app = NSWorkspace.shared.frontmostApplication, FocusBlock.isBlocked(app) else {
+    func refresh(activation: Bool = false, recheckBlock: Bool = true) {
+        guard let store, store.running else {
+            blockedIdentifiers = nil
             hide()
             return
         }
+        if recheckBlock || blockedIdentifiers == nil {
+            blockedIdentifiers = FocusBlock.activeAppIdentifiers()
+        }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let identifier = app.bundleIdentifier?.lowercased(),
+              blockedIdentifiers?.contains(identifier) == true else {
+            hide()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if trackedPID != app.processIdentifier || activation {
+            followUntil = now + 0.5
+        }
+        trackedPID = app.processIdentifier
+        lastScan = now
         let pid = Int(app.processIdentifier)
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let screenFrames = NSScreen.screens.map(\.frame)
         let screenScales = NSScreen.screens.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
+        let screenFrames = screenScales.map(\.frame)
         let primaryHeight = OverlayGeometry.primaryHeight(from: screenFrames)
         var candidates: [(id: CGWindowID, frame: NSRect)] = []
         for window in windows {
@@ -148,50 +170,86 @@ enum BlockedAppFeedback {
             let scale = OverlayGeometry.scale(for: raw, screens: screenScales)
             candidates.append((number, OverlayGeometry.aligned(raw, scale: scale)))
         }
-        guard let primary = OverlayGeometry.primary(candidates) else {
-            for id in Array(panels.keys) {
+        if let primary = OverlayGeometry.primary(candidates) {
+            let radius = OverlayGeometry.cornerRadius(for: primary.1, screens: screenFrames)
+            if let panel = panels[primary.0] {
+                panel.apply(frame: primary.1, radius: radius)
+                if activation { panel.pulse.deny() }
+            } else {
+                let panel = ShieldPanel.make(frame: primary.1, radius: radius, app: app, store: store)
+                panels[primary.0] = panel
+                panel.orderFrontRegardless()
+            }
+            for id in Array(panels.keys) where id != primary.0 {
                 panels.removeValue(forKey: id)?.orderOut(nil)
             }
-            startTracking()
-            return
-        }
-        let radius = OverlayGeometry.cornerRadius(for: primary.1, screens: screenFrames)
-        if let panel = panels[primary.0] {
-            panel.apply(frame: primary.1, radius: radius)
-            if activation { panel.pulse.deny() }
         } else {
-            let panel = ShieldPanel.make(frame: primary.1, radius: radius, app: app, store: store)
-            panels[primary.0] = panel
-            panel.orderFrontRegardless()
-        }
-        for id in Array(panels.keys) where id != primary.0 {
-            panels.removeValue(forKey: id)?.orderOut(nil)
+            removePanels()
         }
         startTracking()
     }
 
     private func startTracking() {
-        if trackingTimer == nil {
-            let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { _ in
-                Task { @MainActor in BlockedAppOverlay.shared.refresh() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            trackingTimer = timer
+        trackingTimer?.invalidate()
+        // Mouse and workspace events drive interactive updates. The slower fallback catches
+        // keyboard-driven and programmatic window changes without Accessibility permission.
+        let interval = ProcessInfo.processInfo.systemUptime < followUntil ? 0.1 : 1.0
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.refresh(recheckBlock: false) }
         }
+        timer.tolerance = interval * 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        trackingTimer = timer
         if dragMonitor == nil {
-            dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseDown, .leftMouseUp]) { _ in
-                Task { @MainActor in BlockedAppOverlay.shared.refresh() }
+            dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseDown, .leftMouseUp]) { [weak self] event in
+                let dragged = event.type == .leftMouseDragged
+                Task { @MainActor in self?.windowInteraction(coalesce: dragged) }
+            }
+        }
+        if spaceObserver == nil {
+            spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.windowInteraction() }
+            }
+        }
+        if displayObserver == nil {
+            displayObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.windowInteraction() }
             }
         }
     }
 
+    private func windowInteraction(coalesce: Bool = false) {
+        guard trackedPID != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        followUntil = now + 0.5
+        guard !coalesce || now - lastScan >= 0.1 else { return }
+        refresh(recheckBlock: false)
+    }
+
     private func hide() {
+        trackedPID = nil
         trackingTimer?.invalidate()
         trackingTimer = nil
         if let dragMonitor {
             NSEvent.removeMonitor(dragMonitor)
             self.dragMonitor = nil
         }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+            self.spaceObserver = nil
+        }
+        if let displayObserver {
+            NotificationCenter.default.removeObserver(displayObserver)
+            self.displayObserver = nil
+        }
+        removePanels()
+    }
+
+    private func removePanels() {
         panels.values.forEach { $0.orderOut(nil) }
         panels.removeAll()
     }
@@ -201,7 +259,7 @@ private final class ShieldPanel: NSPanel {
     private let backdrop = ShieldBackdrop()
     let pulse = BlockedAppPulse()
 
-    static func make(frame: NSRect, radius: CGFloat, app: NSRunningApplication, store: Store?) -> ShieldPanel {
+    static func make(frame: NSRect, radius: CGFloat, app: NSRunningApplication, store: Store) -> ShieldPanel {
         let panel = ShieldPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
@@ -307,39 +365,37 @@ private final class ShieldBackdrop: NSVisualEffectView {
 private struct BlockedAppMessage: View {
     let name: String
     let icon: NSImage?
-    let store: Store?
+    @ObservedObject var store: Store
     @ObservedObject var pulse: BlockedAppPulse
     @State private var shown = false
     @State private var shakes = 0
     @State private var flash = 0.0
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let session = store?.sessions.first { $0.actualEnd == nil }
-            GeometryReader { geo in
-                let compact = geo.size.width < 340 || geo.size.height < 260
-                let accent = groupAccent(for: session)
-                ZStack {
-                    Color.black.opacity(0.18)
-                    if let accent {
-                        RadialGradient(
-                            colors: [accent.opacity(0.34), accent.opacity(0.1), .clear],
-                            center: .center,
-                            startRadius: 8,
-                            endRadius: compact ? 150 : 230
-                        )
-                    }
-                    content(session: session, now: context.date, compact: compact, accent: accent)
-                        .scaleEffect(shown ? 1 : 0.88)
-                        .opacity(shown ? 1 : 0)
-                        .modifier(BlockedShake(animatableData: CGFloat(shakes)))
-                    Color(red: 1, green: 0.27, blue: 0.22).opacity(flash)
+        let session = store.sessions.first { $0.actualEnd == nil }
+        let accent = groupAccent(for: session)
+        GeometryReader { geo in
+            let compact = geo.size.width < 340 || geo.size.height < 260
+            ZStack {
+                Color.black.opacity(0.18)
+                if let accent {
+                    RadialGradient(
+                        colors: [accent.opacity(0.34), accent.opacity(0.1), .clear],
+                        center: .center,
+                        startRadius: 8,
+                        endRadius: compact ? 150 : 230
+                    )
                 }
+                content(session: session, compact: compact, accent: accent)
+                    .scaleEffect(shown ? 1 : 0.88)
+                    .opacity(shown ? 1 : 0)
+                    .modifier(BlockedShake(animatableData: CGFloat(shakes)))
+                Color(red: 1, green: 0.27, blue: 0.22).opacity(flash)
             }
-            .foregroundStyle(.white)
-            .background(Color.clear)
-            .accessibilityElement(children: .combine)
         }
+        .foregroundStyle(.white)
+        .background(Color.clear)
+        .accessibilityElement(children: .combine)
         .onAppear {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.68)) { shown = true }
             BlockedAppFeedback.play()
@@ -355,10 +411,10 @@ private struct BlockedAppMessage: View {
 
     private func groupAccent(for session: Session?) -> Color? {
         guard let session, BlockedAppChrome.showsGroupColor(for: session.name) else { return nil }
-        return store?.displayColor(session.name)
+        return store.displayColor(session.name)
     }
 
-    private func content(session: Session?, now: Date, compact: Bool, accent: Color?) -> some View {
+    private func content(session: Session?, compact: Bool, accent: Color?) -> some View {
         VStack(spacing: compact ? 8 : 12) {
             if let icon {
                 Image(nsImage: icon)
@@ -379,9 +435,11 @@ private struct BlockedAppMessage: View {
                 .font(.system(size: compact ? 16 : 20, weight: .semibold))
             if let session {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Text(countdownText(session.plannedEnd.timeIntervalSince(now)))
-                        .font(.system(size: compact ? 18 : 22, weight: .medium).monospacedDigit())
-                        .foregroundStyle(accent ?? .white)
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(countdownText(session.plannedEnd.timeIntervalSince(context.date)))
+                            .font(.system(size: compact ? 18 : 22, weight: .medium).monospacedDigit())
+                            .foregroundStyle(accent ?? .white)
+                    }
                     Text("remaining")
                         .font(.system(size: compact ? 11 : 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.46))

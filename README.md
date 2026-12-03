@@ -14,17 +14,29 @@ Focus is a macOS menu-bar app that blocks distracting websites and apps while yo
 
 ## Install
 
-macOS 13 or later. Download [Focus.zip](https://github.com/advayc/focus/releases/latest/download/Focus.zip) or [Focus.dmg](https://github.com/advayc/focus/releases/latest/download/Focus.dmg), then open **Focus.app**.
+Focus requires macOS 13 or later. For a notarized release, open [Focus.dmg](https://github.com/advayc/focus/releases/latest/download/Focus.dmg), drag Focus.app to Applications, and open it. Focus runs from the menu bar and starts at login. The app bundles its blocker and requires no developer tools or separate SelfControl installation.
 
-If macOS says it cannot be opened, right-click Focus.app and choose **Open**. Focus puts itself in the menu bar and starts at login. Homebrew, Xcode, Git, Rust, Terminal, and [SelfControl](https://github.com/SelfControlApp/selfcontrol) are not required.
+The v1.2.1 download predates notarization, so macOS may block it. Use a notarized release for a normal install.
 
 macOS will ask for an administrator password the first time you start a block.
 
-To send Focus to someone else, send them the zip or the disk image.
-
 ### Updates
 
-Choose **Settings → Check for updates**, or download the latest zip and open Focus.app again. Focus also looks for a new GitHub release about once a day.
+Choose **Settings → Check for updates** to download and install the latest verified release in one step. Focus reopens after installation. Focus also checks GitHub Releases at startup if its last automatic check was at least a day ago.
+
+### Early stop approval
+
+Pair Focus with an [approval service](approval/README.md) in **Settings → Stop Approval** before starting a block. During a paired block, **Request Early Stop** emails the configured approver. They can approve or deny in their browser. Focus ends the block after an approval is received, usually within 40 seconds while the Mac is online. An ignored or denied request leaves the block running until its scheduled end.
+
+### Packaging a release
+
+For an update, advance both version fields in `helper/Info.plist` before building. On a build Mac with Apple developer tools, Rust, and an installed Developer ID Application certificate, create a `notarytool` keychain profile using your Apple Developer team's notarization credentials. Set `FOCUS_SIGN_IDENTITY` to the certificate's full name and `FOCUS_NOTARY_PROFILE` to the profile name, then run:
+
+```sh
+./scripts/package.sh --notarize
+```
+
+This builds and verifies the signed, notarized universal app and disk image. Upload `dist/Focus.dmg`, `dist/Focus.zip`, and `dist/Focus.zip.sha256` together to the matching GitHub release. Tag CI checks the build, and release uploads use the notarized files from the build Mac.
 
 ### Terminal
 
@@ -62,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.s
 
 1. Open Focus from the menu bar. Use **Edit blocklist** in the timer toolbar to add websites and apps to block in both timer modes.
 2. Choose a duration, start the block, and name your session. macOS will ask for an administrator password to install the blocking rules.
-3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify controls. The queue can add the current song or a song you already played, and you can reorder Up Next with ⌘↑ and ⌘↓ or a right-click. Reauthorize Spotify once if you signed in before queue editing.
+3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify and Apple Music controls. Lyrics work with either player. The Spotify queue can add the current song or a song you already played, and you can reorder Up Next with ⌘↑ and ⌘↓ or a right-click. Reauthorize Spotify once if you signed in before queue editing.
 
 Choose **Pomodoro** in the timer toolbar for a dedicated countdown. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound. Focus rounds use regular blocking. Breaks are unblocked.
 

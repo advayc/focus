@@ -1,20 +1,22 @@
 #!/bin/bash
 # Build Focus.app, and optionally a GitHub-release zip, from this checkout.
-# Usage: package.sh [--universal] [--app-dir DIR] [--zip]
+# Usage: package.sh [--universal] [--app-dir DIR] [--zip] [--notarize]
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
 universal=0
 app_dir=""
 want_zip=0
+notarize=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --universal) universal=1; shift ;;
     --app-dir) app_dir="${2:-}"; shift 2 ;;
     --zip) want_zip=1; shift ;;
+    --notarize) notarize=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--universal] [--app-dir DIR] [--zip]" >&2
+      echo "Usage: $0 [--universal] [--app-dir DIR] [--zip] [--notarize]" >&2
       exit 0
       ;;
     *)
@@ -26,6 +28,20 @@ done
 
 if [ -z "$app_dir" ]; then
   app_dir="$project_dir/dist"
+  want_zip=1
+fi
+
+if [ "$notarize" -eq 1 ]; then
+  : "${FOCUS_SIGN_IDENTITY:?Set FOCUS_SIGN_IDENTITY to a Developer ID Application identity}"
+  : "${FOCUS_NOTARY_PROFILE:?Set FOCUS_NOTARY_PROFILE to a notarytool keychain profile}"
+  if [[ "$FOCUS_SIGN_IDENTITY" != "Developer ID Application: "* ]] ||
+     ! /usr/bin/security find-identity -v -p codesigning | /usr/bin/grep -Fq -- "$FOCUS_SIGN_IDENTITY"; then
+    echo "The requested Developer ID Application identity is unavailable." >&2
+    exit 1
+  fi
+  xcrun --find notarytool >/dev/null
+  xcrun --find stapler >/dev/null
+  universal=1
   want_zip=1
 fi
 
@@ -67,7 +83,7 @@ build_blocker() {
   if command -v rustup >/dev/null 2>&1; then
     rustup target add "$rust_target" >/dev/null
   fi
-  cargo build --release --locked --manifest-path "$project_dir/blocker/Cargo.toml" --target "$rust_target"
+  MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --locked --manifest-path "$project_dir/blocker/Cargo.toml" --target "$rust_target"
   /bin/cp "$project_dir/blocker/target/$rust_target/release/focus-block" "$output"
 }
 
@@ -91,21 +107,11 @@ compile_helper "${arch}-apple-macosx13.0" "$stage/bin/Focus-$arch"
 
 if [ "$universal" -eq 1 ]; then
   echo "Building $other_arch slice…"
-  set +e
   build_blocker "$rust_other" "$stage/bin/focus-block-$other_arch"
-  blocker_ok=$?
   compile_helper "${other_arch}-apple-macosx13.0" "$stage/bin/Focus-$other_arch"
-  helper_ok=$?
-  set -e
-  if [ "$blocker_ok" -eq 0 ] && [ "$helper_ok" -eq 0 ]; then
-    echo "Creating universal binaries…"
-    lipo -create "$stage/bin/Focus-$arch" "$stage/bin/Focus-$other_arch" -output "$stage/bin/Focus"
-    lipo -create "$stage/bin/focus-block-$arch" "$stage/bin/focus-block-$other_arch" -output "$stage/bin/focus-block"
-  else
-    echo "Could not build the $other_arch slice; packaging a $arch app." >&2
-    /bin/cp "$stage/bin/Focus-$arch" "$stage/bin/Focus"
-    /bin/cp "$stage/bin/focus-block-$arch" "$stage/bin/focus-block"
-  fi
+  echo "Creating universal binaries…"
+  lipo -create "$stage/bin/Focus-$arch" "$stage/bin/Focus-$other_arch" -output "$stage/bin/Focus"
+  lipo -create "$stage/bin/focus-block-$arch" "$stage/bin/focus-block-$other_arch" -output "$stage/bin/focus-block"
 else
   /bin/cp "$stage/bin/Focus-$arch" "$stage/bin/Focus"
   /bin/cp "$stage/bin/focus-block-$arch" "$stage/bin/focus-block"
@@ -125,56 +131,67 @@ chmod 755 "$app/Contents/Resources/install-app.sh"
 /bin/cp "$stage/bin/Focus" "$app/Contents/MacOS/Focus"
 /bin/cp "$stage/bin/focus-block" "$app/Contents/MacOS/focus-block"
 chmod 755 "$app/Contents/MacOS/Focus" "$app/Contents/MacOS/focus-block"
-xattr -cr "$app" 2>/dev/null || true
-codesign --force --deep --sign - "$app"
+if [ "$notarize" -eq 1 ]; then
+  codesign --force --options runtime --timestamp --sign "$FOCUS_SIGN_IDENTITY" \
+    "$app/Contents/MacOS/focus-block"
+  codesign --force --options runtime --timestamp --sign "$FOCUS_SIGN_IDENTITY" \
+    --entitlements "$project_dir/helper/Distribution.entitlements" "$app"
+else
+  codesign --force --deep --sign - "$app"
+fi
 codesign --verify --deep --strict "$app"
 
-rm -rf "$app_dir/Focus.app"
-/usr/bin/ditto "$app" "$app_dir/Focus.app"
-echo "Wrote $app_dir/Focus.app"
+notarize_and_staple() {
+  local submission="$1"
+  local target="$2"
+  local result
+  result="$(xcrun notarytool submit "$submission" --keychain-profile "$FOCUS_NOTARY_PROFILE" \
+    --wait --output-format json)"
+  if [ "$(printf '%s' "$result" | /usr/bin/plutil -extract status raw -o - -)" != "Accepted" ]; then
+    printf '%s\n' "$result" >&2
+    return 1
+  fi
+  xcrun stapler staple "$target"
+  xcrun stapler validate "$target"
+}
+
+if [ "$notarize" -eq 1 ]; then
+  /usr/bin/ditto -c -k --keepParent "$app" "$stage/notary-app.zip"
+  notarize_and_staple "$stage/notary-app.zip" "$app"
+  /usr/sbin/spctl --assess --type execute --verbose "$app"
+fi
 
 if [ "$want_zip" -eq 1 ]; then
   bundle="$stage/zip"
   mkdir -p "$bundle"
   /usr/bin/ditto "$app" "$bundle/Focus.app"
   /bin/cp "$project_dir/scripts/install-app.sh" "$bundle/install-app.sh"
-  chmod 755 "$bundle/install-app.sh"
   cat > "$bundle/How to open.txt" <<'EOF'
-Open Focus.app.
-
-If macOS says it cannot be opened:
-1. Close that warning.
-2. Right-click Focus.app.
-3. Choose Open, then Open again.
-
-Focus appears in the menu bar and starts at login. You do not need Homebrew, Xcode, or Terminal.
-
-If right-click Open still fails, double-click "Install Focus.command".
+Open Focus.app. Focus appears in the menu bar and starts at login.
+macOS will ask for administrator permission the first time you start a block.
 EOF
-  cat > "$bundle/Install Focus.command" <<'EOF'
-#!/bin/bash
-set -euo pipefail
-cd "$(dirname "$0")"
-echo "Installing Focus…"
-/usr/bin/xattr -cr "./Focus.app" 2>/dev/null || true
-FOCUS_OPEN=1 /bin/bash ./install-app.sh "$(pwd)/Focus.app"
-echo
-echo "Focus is in the menu bar. You can close this window."
-EOF
-  chmod 755 "$bundle/Install Focus.command"
-  rm -f "$app_dir/Focus.zip"
-  COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc "$bundle" "$app_dir/Focus.zip"
+  /usr/bin/ditto -c -k "$bundle" "$stage/Focus.zip"
   (
-    cd "$app_dir"
+    cd "$stage"
     /usr/bin/shasum -a 256 Focus.zip > Focus.zip.sha256
   )
-  echo "Wrote $app_dir/Focus.zip"
 
   dmg="$stage/dmg"
   mkdir -p "$dmg"
   /usr/bin/ditto "$app" "$dmg/Focus.app"
   /bin/cp "$bundle/How to open.txt" "$dmg/How to open.txt"
-  rm -f "$app_dir/Focus.dmg"
-  /usr/bin/hdiutil create -volname "Focus" -srcfolder "$dmg" -ov -format UDZO "$app_dir/Focus.dmg" >/dev/null
-  echo "Wrote $app_dir/Focus.dmg"
+  /bin/ln -s /Applications "$dmg/Applications"
+  /usr/bin/hdiutil create -volname "Focus" -srcfolder "$dmg" -format UDZO "$stage/Focus.dmg" >/dev/null
+  if [ "$notarize" -eq 1 ]; then
+    codesign --sign "$FOCUS_SIGN_IDENTITY" --timestamp "$stage/Focus.dmg"
+    notarize_and_staple "$stage/Focus.dmg" "$stage/Focus.dmg"
+    /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose "$stage/Focus.dmg"
+  fi
+
+  /bin/mv -f "$stage/Focus.zip" "$stage/Focus.zip.sha256" "$stage/Focus.dmg" "$app_dir/"
+  echo "Wrote $app_dir/Focus.zip and $app_dir/Focus.dmg"
 fi
+
+rm -rf "$app_dir/Focus.app"
+/usr/bin/ditto "$app" "$app_dir/Focus.app"
+echo "Wrote $app_dir/Focus.app"
