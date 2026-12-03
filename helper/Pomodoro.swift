@@ -55,6 +55,18 @@ struct PomodoroSettings: Equatable {
     }
 
     private static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int { min(range.upperBound, max(range.lowerBound, value)) }
+
+    /// Minutes typed into a phase clock. Empty or invalid text keeps the saved duration.
+    static func minutes(from text: String, phase: PomodoroPhase) -> Int? {
+        guard let value = FocusDial.rawMinutes(text) else { return nil }
+        let range: ClosedRange<Int>
+        switch phase {
+        case .shortBreak: range = shortBreakRange
+        case .longBreak: range = longBreakRange
+        case .focus, .idle, .ready: range = focusRange
+        }
+        return clamp(Int(value.rounded()), range)
+    }
 }
 
 enum PomodoroPhase: String, Codable, Hashable {
@@ -360,6 +372,13 @@ final class PomodoroController: ObservableObject {
             precondition(PomodoroSettings.load(defaults).focusMinutes == 50 && PomodoroSettings.load(defaults).autoStartFocus)
             defaults.removePersistentDomain(forName: suite)
         }
+        precondition(PomodoroSettings.minutes(from: "15:00", phase: .longBreak) == 15)
+        precondition(PomodoroSettings.minutes(from: "90", phase: .longBreak) == 60)
+        precondition(PomodoroSettings.minutes(from: "3", phase: .shortBreak) == 3)
+        precondition(PomodoroSettings.minutes(from: "1", phase: .focus) == minBlockMinutes)
+        precondition(PomodoroSettings.minutes(from: "40:00", phase: .focus) == 40)
+        precondition(PomodoroSettings.minutes(from: "", phase: .shortBreak) == nil)
+        precondition(FocusDial.parseMinutes("15:00") == 15)
     }
 }
 
@@ -610,6 +629,10 @@ struct PomodoroPanel: View {
     @AppStorage("focusDialScale") private var timerScale = 100.0
     @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @State private var editing = false
+    @State private var editingDuration = false
+    @State private var durationDraft = ""
+    @State private var editedPhase: PomodoroPhase?
+    @FocusState private var durationFocused: Bool
 
     private var cycle: PomodoroCycle { pomodoro.cycle }
     private var phase: PomodoroPhase {
@@ -622,7 +645,10 @@ struct PomodoroPanel: View {
     }
     private var canChoosePhase: Bool { !cycle.isActive && !store.running && !store.startingBlock }
     private var phaseSelection: Binding<PomodoroPhase> {
-        Binding(get: { phase }, set: { selection = $0 })
+        Binding(get: { phase }, set: { next in
+            if editingDuration { commitDuration() }
+            selection = next
+        })
     }
     private var dialAccent: Color {
         switch phase {
@@ -663,10 +689,10 @@ struct PomodoroPanel: View {
                         FocusCountdown(active: windowActive) { date in
                             let remaining = max(0, end.timeIntervalSince(date))
                             let duration = start.map { end.timeIntervalSince($0) } ?? length
-                            clock(remaining: remaining, progress: min(1, remaining / max(1, duration)))
+                            clock(remaining: remaining, progress: min(1, remaining / max(1, duration)), editable: false)
                         }
                     } else {
-                        clock(remaining: length, progress: 1)
+                        clock(remaining: length, progress: 1, editable: canEditDuration)
                     }
                 }
 
@@ -708,7 +734,49 @@ struct PomodoroPanel: View {
         .onChange(of: cycle.phase) { next in
             if next == .idle { selection = .focus }
         }
+        .onChange(of: phase) { _ in
+            if editingDuration { commitDuration() }
+        }
+        .onChange(of: durationFocused) { focused in
+            if editingDuration && !focused { commitDuration() }
+        }
         .disabled(disabled)
+    }
+
+    private var canEditDuration: Bool {
+        end == nil && !store.startingBlock && !store.running
+    }
+
+    private func beginDurationEdit() {
+        let minutes = Int(length / 60)
+        durationDraft = String(format: "%02d:00", minutes)
+        editedPhase = phase
+        editingDuration = true
+        DispatchQueue.main.async { durationFocused = true }
+    }
+
+    private func cancelDurationEdit() {
+        editingDuration = false
+        editedPhase = nil
+        durationDraft = ""
+        durationFocused = false
+    }
+
+    /// Writes the draft onto the phase that was open when editing started, and leaves the others alone.
+    private func commitDuration() {
+        guard editingDuration else { return }
+        let target = editedPhase ?? phase
+        let draft = durationDraft
+        editingDuration = false
+        editedPhase = nil
+        durationDraft = ""
+        durationFocused = false
+        guard let minutes = PomodoroSettings.minutes(from: draft, phase: target) else { return }
+        switch target {
+        case .shortBreak: shortBreak = minutes
+        case .longBreak: longBreak = minutes
+        default: focusMinutes = minutes
+        }
     }
 
     private var roundCount: Int { min(max(rounds, 2), 8) }
@@ -723,7 +791,7 @@ struct PomodoroPanel: View {
 
     private var toolsRow: some View {
         HStack(spacing: 10) {
-            if focusSession == nil && phase == .focus {
+            if focusSession == nil {
                 BlockGroupPicker(store: store, style: .caption)
                     .disabled(store.startingBlock)
             }
@@ -765,7 +833,7 @@ struct PomodoroPanel: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(large ? .large : .regular)
-            .keyboardShortcut(.defaultAction)
+            .keyboardShortcut(editingDuration ? nil : .defaultAction)
             .disabled(store.startingBlock || store.running)
         }
     }
@@ -780,13 +848,15 @@ struct PomodoroPanel: View {
         }
     }
 
-    private func clock(remaining: TimeInterval, progress: Double) -> some View {
+    @ViewBuilder private func clock(remaining: TimeInterval, progress: Double, editable: Bool) -> some View {
         let seconds = max(0, Int(ceil(remaining)))
         let time = String(format: "%02d:%02d", seconds / 60, seconds % 60)
         let scale = min(140, max(60, timerScale)) / 100
         let size: CGFloat = large ? min(diameter * 0.82, 340) : 92 * scale
         let ring = large ? 7.0 : 5.0
-        return ZStack {
+        let fontSize = display == .dial ? size * 0.22 : (large ? 84 : 54) * scale
+        let editingThis = editable && editingDuration
+        let face = ZStack {
             if display == .dial {
                 Circle().strokeBorder(Color.primary.opacity(0.10), lineWidth: ring)
                 Circle()
@@ -795,15 +865,46 @@ struct PomodoroPanel: View {
                     .padding(ring / 2)
                     .rotationEffect(.degrees(-90))
             }
-            Text(time)
-                .font(.system(size: display == .dial ? size * 0.22 : (large ? 84 : 54) * scale, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
+            if editingThis {
+                TextField("15:00", text: $durationDraft)
+                    .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .multilineTextAlignment(.center)
+                    .textFieldStyle(.plain)
+                    .focused($durationFocused)
+                    .frame(maxWidth: display == .dial ? size * 0.7 : 240)
+                    .onSubmit { commitDuration() }
+                    .onExitCommand { cancelDurationEdit() }
+                    .onAppear {
+                        DispatchQueue.main.async {
+                            durationFocused = true
+                            DispatchQueue.main.async {
+                                NSApp.keyWindow?.fieldEditor(true, for: nil)?.selectAll(nil)
+                            }
+                        }
+                    }
+            } else {
+                Text(time)
+                    .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+            }
         }
         .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 118 : 66) * scale)
-        .accessibilityLabel("Time remaining")
-        .accessibilityValue("\(seconds / 60) minutes, \(seconds % 60) seconds")
+        .accessibilityLabel(editingThis ? "Duration" : "Time remaining")
+        .accessibilityValue(editingThis ? durationDraft : "\(seconds / 60) minutes, \(seconds % 60) seconds")
+
+        if editable && !editingDuration {
+            face
+                .contentShape(display == .dial ? AnyShape(Circle()) : AnyShape(Rectangle()))
+                .onTapGesture { beginDurationEdit() }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Click to change this duration")
+                .help("Click to change this duration")
+        } else {
+            face
+        }
     }
 }
 

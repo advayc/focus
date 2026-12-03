@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Raycast-style confirmation HUD shown when a block or Pomodoro phase ends.
+/// Screen-edge glow and confirmation HUD shown when a block or Pomodoro phase ends.
 enum SessionFinish {
     private static let alarm = PomodoroAlarm()
     private static let state = FinishState()
     private static var panel: FinishPanel?
+    private static var glowPanel: FinishGlowPanel?
     private static var hideWork: DispatchWorkItem?
 
     static func hudTitle(sessionName: String) -> String {
@@ -38,6 +39,7 @@ enum SessionFinish {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         guard let screen else { return }
+        showGlow(on: screen)
         state.title = title
         state.appeared = true
         let panel = panel ?? FinishPanel(state: state)
@@ -62,6 +64,80 @@ enum SessionFinish {
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.1, execute: work)
+    }
+
+    private static func showGlow(on screen: NSScreen) {
+        glowPanel?.orderOut(nil)
+        let glow = FinishGlowPanel(frame: screen.frame)
+        glowPanel = glow
+        let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        glow.alphaValue = reducedMotion ? 0.45 : 0
+        glow.orderFrontRegardless()
+        if !reducedMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.2
+                glow.animator().alphaValue = 1
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak glow] in
+            guard let glow, glowPanel === glow else { return }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = reducedMotion ? 0 : 0.8
+                glow.animator().alphaValue = 0
+            } completionHandler: {
+                glow.orderOut(nil)
+                if glowPanel === glow { glowPanel = nil }
+            }
+        }
+    }
+}
+
+private final class FinishGlowPanel: NSPanel {
+    init(frame: NSRect) {
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        hidesOnDeactivate = false
+        ignoresMouseEvents = true
+        animationBehavior = .none
+        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        contentView = FinishGlowView(frame: NSRect(origin: .zero, size: frame.size))
+        setFrame(frame, display: true)
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class FinishGlowView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let green = NSColor(srgbRed: 0.18, green: 0.91, blue: 0.56, alpha: 1)
+        guard let gradient = NSGradient(
+            colors: [green.withAlphaComponent(0.62), green.withAlphaComponent(0.46),
+                     green.withAlphaComponent(0.13), green.withAlphaComponent(0)],
+            atLocations: [0, 0.28, 0.68, 1],
+            colorSpace: .sRGB
+        ) else { return }
+
+        let glowWidth = min(bounds.width, bounds.height) * 0.12
+        let oppositeX = bounds.maxX - glowWidth
+        let oppositeY = bounds.maxY - glowWidth
+        gradient.draw(in: NSRect(x: 0, y: 0, width: glowWidth, height: bounds.height), angle: 0)
+        gradient.draw(in: NSRect(x: oppositeX, y: 0, width: glowWidth, height: bounds.height), angle: 180)
+        gradient.draw(in: NSRect(x: 0, y: 0, width: bounds.width, height: glowWidth), angle: 90)
+        gradient.draw(in: NSRect(x: 0, y: oppositeY, width: bounds.width, height: glowWidth), angle: 270)
+
+        green.withAlphaComponent(0.34).setStroke()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 10, yRadius: 10).stroke()
     }
 }
 

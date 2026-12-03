@@ -255,6 +255,7 @@ enum FocusBlocklistInput {
 }
 
 struct BlocklistEditor: View {
+    var isDemo = false
     @Environment(\.dismiss) private var dismiss
     @State private var sites: [String] = []
     @State private var draft = ""
@@ -339,6 +340,7 @@ struct BlocklistEditor: View {
                 Button("Save") { save() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(isDemo)
                     .buttonHover()
             }
         }
@@ -460,6 +462,14 @@ struct BlocklistEditor: View {
     }
 
     private func load() {
+        if isDemo {
+            sites = ["instagram.com", "x.com", "reddit.com", "youtube.com", "tiktok.com", "netflix.com"]
+            apps = []
+            allowlist = false
+            commonSubdomains = true
+            allowLocalNetworks = true
+            return
+        }
         let list = FocusBlock.load()
         sites = FocusBlocklistInput.unique(list.entries)
         apps = list.apps
@@ -469,6 +479,7 @@ struct BlocklistEditor: View {
     }
 
     private func save() {
+        if isDemo { return }
         var list = FocusBlocklist()
         list.entries = FocusBlocklistInput.unique(sites)
         list.apps = apps

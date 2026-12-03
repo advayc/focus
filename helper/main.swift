@@ -925,10 +925,22 @@ struct Dashboard: View {
     @State private var showBlocklist = false
     @State private var blockMinutes: Double = 35
 
-    private enum Page { case timer, history, groups, settings }
+    private enum Page { case timer, history, groups, settings, blocklist }
+    private var previewPomodoro: Bool {
+        CommandLine.arguments.contains("--preview-pomodoro") || CommandLine.arguments.contains("--export-pomodoro")
+    }
+    private var previewSettings: Bool {
+        CommandLine.arguments.contains("--preview-settings") || CommandLine.arguments.contains("--export-settings")
+    }
+    private var previewBlocklist: Bool {
+        CommandLine.arguments.contains("--preview-blocklist") || CommandLine.arguments.contains("--export-blocklist")
+    }
+    private var demoTimerMode: String { isDemo && previewPomodoro ? "pomodoro" : timerMode }
     private var largeTimer: Bool { isDemo ? previewTimer : expanded }
-    private var settingsAsOverlay: Bool { settingsStyle == "overlay" }
-    private var useLargeWindow: Bool { page == .history || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer) }
+    private var settingsAsOverlay: Bool { settingsStyle == "overlay" || (isDemo && previewSettings) }
+    private var useLargeWindow: Bool {
+        page == .history || page == .blocklist || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer)
+    }
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
     init(store: Store, pomodoro: PomodoroController, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
@@ -938,8 +950,11 @@ struct Dashboard: View {
         self.isDemo = isDemo
         self.previewTimer = previewTimer
         self.snapshot = snapshot
-        _page = State(initialValue: isDemo && !previewTimer ? .history : .timer)
-        _range = State(initialValue: isDemo && CommandLine.arguments.contains("--preview-month") ? .month : .week)
+        let arguments = CommandLine.arguments
+        let settingsPreview = arguments.contains("--preview-settings") || arguments.contains("--export-settings")
+        let blocklistPreview = arguments.contains("--preview-blocklist") || arguments.contains("--export-blocklist")
+        _page = State(initialValue: settingsPreview ? .settings : blocklistPreview ? .blocklist : (isDemo && !previewTimer ? .history : .timer))
+        _range = State(initialValue: isDemo && arguments.contains("--preview-month") ? .month : .week)
     }
 
     var body: some View {
@@ -949,7 +964,8 @@ struct Dashboard: View {
             switch page {
             case .timer:
                 if largeTimer {
-                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, timerMode: timerMode, musicEnabled: showSpotify || isDemo,
+                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, timerMode: demoTimerMode,
+                              musicEnabled: (showSpotify || isDemo) && !previewPomodoro,
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
             case .history:
@@ -961,6 +977,8 @@ struct Dashboard: View {
                 groupManagement
             case .settings:
                 settingsOverlay
+            case .blocklist:
+                BlocklistEditor(isDemo: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -991,7 +1009,7 @@ struct Dashboard: View {
             CalendarExportSheet(store: store, initialGroup: groupFilter)
         }
         .sheet(isPresented: $showBlocklist) {
-            BlocklistEditor()
+            BlocklistEditor(isDemo: isDemo)
         }
     }
 
@@ -1026,7 +1044,7 @@ struct Dashboard: View {
                 .disabled(isDemo)
             }
             if page == .timer {
-                TimerModePicker(mode: $timerMode)
+                TimerModePicker(mode: Binding(get: { demoTimerMode }, set: { timerMode = $0 }))
                     .disabled(isDemo || store.running || store.startingBlock || pomodoro.cycle.isActive)
                 Button { showBlocklist = true } label: {
                     Image(systemName: "list.bullet.rectangle").frame(width: 20)
@@ -1352,7 +1370,7 @@ struct Dashboard: View {
     }
 
     private var showsPomodoro: Bool {
-        pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive))
+        pomodoro.cycle.phase == .focus || (!store.running && (demoTimerMode == "pomodoro" || pomodoro.cycle.isActive))
     }
 
     @ViewBuilder private var compactTimer: some View {
@@ -1528,10 +1546,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var reopenObserver: NSObjectProtocol?
     private var subjectPromptOpen = false
     override init() {
-        let timerDemo = CommandLine.arguments.contains("--preview-timer") || CommandLine.arguments.contains("--export-timer")
-        let demo = timerDemo || CommandLine.arguments.contains("--demo") || CommandLine.arguments.contains("--export-demo")
+        let arguments = CommandLine.arguments
+        let timerDemo = arguments.contains("--preview-timer") || arguments.contains("--export-timer")
+        let pomodoroDemo = arguments.contains("--preview-pomodoro") || arguments.contains("--export-pomodoro")
+        let settingsDemo = arguments.contains("--preview-settings") || arguments.contains("--export-settings")
+        let blocklistDemo = arguments.contains("--preview-blocklist") || arguments.contains("--export-blocklist")
+        let demo = timerDemo || pomodoroDemo || settingsDemo || blocklistDemo
+            || arguments.contains("--demo") || arguments.contains("--export-demo")
         isDemo = demo
-        previewTimer = timerDemo
+        previewTimer = timerDemo || pomodoroDemo
         if demo {
             let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
             let exampleStore = Store(archiveURL: archive, startTimer: false)
@@ -1641,7 +1664,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let interval = Double(CommandLine.arguments[index + 3]) ?? 0.3
             writeDemoFrames(directory: directory, count: count, interval: interval)
         }
-        if let argument = CommandLine.arguments.firstIndex(where: { $0 == "--export-demo" || $0 == "--export-timer" }), argument + 1 < CommandLine.arguments.count {
+        if let argument = CommandLine.arguments.firstIndex(where: {
+            $0 == "--export-demo" || $0 == "--export-timer" || $0 == "--export-pomodoro" || $0 == "--export-settings"
+        }), argument + 1 < CommandLine.arguments.count {
             if window == nil { createDashboard() }
             let destination = URL(fileURLWithPath: CommandLine.arguments[argument + 1])
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1793,7 +1818,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + interval) { tick(index + 1) }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { tick(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { tick(0) }
     }
 
     private func rasterize(_ view: NSView, scale: CGFloat) -> CGImage? {
@@ -1814,16 +1839,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 bitsPerPixel: 0
               ) else { return nil }
         rep.size = bounds.size
-        guard let pdfData = view.dataWithPDF(inside: bounds) as Data?,
-              let pdf = NSPDFImageRep(data: pdfData) else { return nil }
-        pdf.currentPage = 0
         window.effectiveAppearance.performAsCurrentDrawingAppearance {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
             NSGraphicsContext.current?.imageInterpolation = .high
             NSColor(calibratedWhite: 0.14, alpha: 1).setFill()
             bounds.fill()
-            pdf.draw(in: bounds)
+            view.cacheDisplay(in: bounds, to: rep)
             NSGraphicsContext.restoreGraphicsState()
         }
         return rep.cgImage

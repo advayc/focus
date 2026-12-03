@@ -368,11 +368,12 @@ struct FocusMode: View {
     }
 
     private func spotifyPanel(width: CGFloat, lyricsPlacement: SpotifyLyricsPlacement) -> some View {
-        SpotifyPanel(active: windowActive, isDemo: isDemo, lyricsPlacement: lyricsPlacement)
-            .frame(width: max(0, width), alignment: .topLeading)
-            .frame(maxHeight: heightLimit, alignment: .center)
-            .fixedSize(horizontal: false, vertical: true)
-            .clipped()
+        // Top pin: a centered clip hid the Queue / Lyrics bar once lyrics opened.
+        CappedTopHeight(fallbackMaxHeight: heightLimit) {
+            SpotifyPanel(active: windowActive, isDemo: isDemo, lyricsPlacement: lyricsPlacement)
+        }
+        .frame(width: max(0, width), alignment: .topLeading)
+        .clipped()
     }
 
     /// Keeps timer + divider + Spotify inside `total` without overflowing when the window is narrow.
@@ -417,6 +418,32 @@ struct FocusMode: View {
                 Text(error).foregroundStyle(.red).font(.callout).multilineTextAlignment(.center)
             }
         }
+    }
+}
+
+/// Keeps the music card's header in view. A bounded parent height is the cap;
+/// an unbounded proposal falls back so stacked Focus Mode does not grow without limit.
+private struct CappedTopHeight: Layout {
+    var fallbackMaxHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let ideal = child.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let cap: CGFloat
+        if let height = proposal.height, height.isFinite, height > 1 {
+            cap = height
+        } else {
+            cap = fallbackMaxHeight
+        }
+        return CGSize(width: proposal.width ?? ideal.width, height: min(max(0, ideal.height), cap))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
     }
 }
 
@@ -624,6 +651,12 @@ struct FocusDial: View {
     }
 
     static func parseMinutes(_ text: String) -> Double? {
+        guard let value = rawMinutes(text) else { return nil }
+        return BlockStartControls.clamp(value)
+    }
+
+    /// Minutes from a duration field, before a block or Pomodoro range clamp.
+    static func rawMinutes(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
@@ -662,6 +695,6 @@ struct FocusDial: View {
         }
 
         guard value.isFinite else { return nil }
-        return BlockStartControls.clamp(value)
+        return value
     }
 }

@@ -949,6 +949,7 @@ struct SpotifyPanel: View {
         }
         .onAppear {
             controller.preference = sourcePreference
+            if isDemo { showLyrics = true }
             if lyricsPlacement == .trailing && centerLyricsPreferred && playback?.track != nil {
                 showLyrics = true
             }
@@ -986,6 +987,7 @@ struct SpotifyPanel: View {
                     .font(.headline)
                     .labelStyle(.titleAndIcon)
                     .lineLimit(1)
+                    .layoutPriority(1)
                 Spacer(minLength: 8)
                 if showsQueue {
                     Button {
@@ -1018,12 +1020,15 @@ struct SpotifyPanel: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            .layoutPriority(1)
             if let playback {
                 trackRow(playback)
+                    .layoutPriority(1)
                 if playback.track != nil {
                     FocusCountdown(active: active && playback.playing) { date in
                         playbackProgress(playback, at: date)
                     }
+                    .layoutPriority(1)
                 }
             } else {
                 HStack(spacing: 14) {
@@ -1048,6 +1053,7 @@ struct SpotifyPanel: View {
                     isDemo: isDemo,
                     seek: { controller.perform(.seek($0)) }
                 )
+                .layoutPriority(-1)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
             if let message = controller.message {
@@ -1077,7 +1083,8 @@ struct SpotifyPanel: View {
     }
 
     private var artworkURL: URL? {
-        active && !isDemo ? playback?.track?.artwork : nil
+        if isDemo { return playback?.track?.artwork }
+        return active ? playback?.track?.artwork : nil
     }
 
     @MainActor private func loadArtwork(_ url: URL?) async {
@@ -1750,11 +1757,13 @@ struct SpotifyLyricsPanel: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 220, idealHeight: 280, maxHeight: 340, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 72, idealHeight: 280, maxHeight: 340, alignment: .topLeading)
+            .layoutPriority(-1)
             Text(sourceName.isEmpty ? " " : "Lyrics from \(sourceName)")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .padding(.top, 10)
+                .layoutPriority(1)
         }
         .task(id: active || isDemo ? trackKey : "") {
             if active || isDemo { await loadLyrics() }
