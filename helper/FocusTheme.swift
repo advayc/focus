@@ -56,7 +56,15 @@ enum FocusThemeCatalog {
         FocusTheme(id: "orange", name: "Orange", accent: "FF9500"),
         FocusTheme(id: "purple", name: "Purple", accent: "AF52DE"),
         FocusTheme(id: "pink", name: "Pink", accent: "FF2D55"),
-        FocusTheme(id: "teal", name: "Teal", accent: "30B0C7")
+        FocusTheme(id: "teal", name: "Teal", accent: "30B0C7"),
+        FocusTheme(id: "red", name: "Red", accent: "FF3B30"),
+        FocusTheme(id: "indigo", name: "Indigo", accent: "5856D6"),
+        FocusTheme(id: "mint", name: "Mint", accent: "00C7BE"),
+        FocusTheme(id: "yellow", name: "Yellow", accent: "FFD60A"),
+        FocusTheme(id: "graphite", name: "Graphite", accent: "636366"),
+        FocusTheme(id: "coral", name: "Coral", accent: "FF6961"),
+        FocusTheme(id: "sky", name: "Sky", accent: "64D2FF"),
+        FocusTheme(id: "violet", name: "Violet", accent: "BF5AF2")
     ]
 
     static func isBuiltin(_ id: String) -> Bool { builtins.contains { $0.id == id } }
@@ -154,8 +162,14 @@ enum FocusThemeCatalog {
         precondition(FocusThemeColor.normalized("GGGGGG") == nil)
         precondition(!FocusThemeColor.isLight("007AFF") && !FocusThemeColor.isLight("FF2D55"))
         precondition(FocusThemeColor.isLight("FFFFFF") && FocusThemeColor.isLight("34C759") && FocusThemeColor.isLight("FF9500"))
+        precondition(FocusThemeColor.isLight("FFD60A") && FocusThemeColor.isLight("64D2FF") && !FocusThemeColor.isLight("5856D6"))
         precondition(Set(builtins.map(\.id)).count == builtins.count)
+        precondition(Set(builtins.map(\.name)).count == builtins.count)
+        precondition(builtins.count >= 12)
         precondition(builtins.contains { $0.id == "blue" && $0.accent == "007AFF" })
+        precondition(builtins.contains { $0.id == "indigo" && $0.accent == "5856D6" })
+        precondition(inferredSelection(dialColor: "FF3B30", custom: []) == "red")
+        precondition(inferredSelection(dialColor: "64D2FF", custom: []) == "sky")
         precondition(sanitize([
             FocusTheme(id: "blue", name: "Sneaky", accent: "111111"),
             FocusTheme(id: "", name: "Blank", accent: "111111"),
@@ -240,8 +254,8 @@ struct FocusThemeSettings: View {
     @State private var error: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: 8)], spacing: 10) {
                 ForEach(FocusThemeCatalog.builtins) { theme in
                     swatch(theme)
                 }

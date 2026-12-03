@@ -358,7 +358,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     private var noticeAt = Date.distantPast
     private let artwork: NSCache<NSString, NSURL> = {
         let cache = NSCache<NSString, NSURL>()
-        cache.countLimit = 64
+        cache.countLimit = FocusIdle.artworkCacheLimit
         return cache
     }()
     private var refreshTask: Task<Void, Never>?
@@ -872,7 +872,9 @@ struct SpotifyPanel: View {
         await controller.refresh()
         // Notifications handle track changes. A sparse refresh corrects seek drift and missed events.
         while !Task.isCancelled {
-            do { try await Task.sleep(for: .seconds(15)) } catch { break }
+            let playing = controller.playback?.playing == true
+            let delay = playing ? FocusIdle.playbackRefreshPlaying : FocusIdle.playbackRefreshPaused
+            do { try await Task.sleep(for: .seconds(delay), tolerance: .seconds(delay * 0.3)) } catch { break }
             guard !Task.isCancelled else { break }
             await controller.refresh()
         }
@@ -1019,8 +1021,8 @@ struct SpotifyPanel: View {
             if let playback {
                 trackRow(playback)
                 if playback.track != nil {
-                    TimelineView(.animation(minimumInterval: 1, paused: !active || !playback.playing)) { context in
-                        playbackProgress(playback, at: context.date)
+                    FocusCountdown(active: active && playback.playing) { date in
+                        playbackProgress(playback, at: date)
                     }
                 }
             } else {
@@ -1833,7 +1835,7 @@ struct SpotifyLyricsPanel: View {
             guard active, playback.playing, lines.indices.contains(next),
                   let duration = playback.track?.duration, lines[next].seconds - 0.05 <= duration else { return }
             let delay = max(0.01, lines[next].seconds - position - 0.05)
-            do { try await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(25)) }
+            do { try await Task.sleep(for: .seconds(delay), tolerance: FocusIdle.lyricsSleepTolerance) }
             catch { return }
         }
     }

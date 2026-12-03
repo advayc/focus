@@ -393,13 +393,13 @@ struct FocusMode: View {
     }
 
     private func timerSection(diameter: CGFloat) -> some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 16) {
             if pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
                 PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo,
                               large: true, diameter: diameter, windowActive: windowActive)
             } else if let session = activeSession {
-                TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
-                    FocusDial(store: store, session: session, minutes: $minutes, now: context.date, diameter: diameter,
+                FocusCountdown(active: windowActive) { date in
+                    FocusDial(store: store, session: session, minutes: $minutes, now: date, diameter: diameter,
                               groupName: session.name, groupColor: store.displayColor(session.name))
                 }
                 SessionGroupButton(store: store, session: session)

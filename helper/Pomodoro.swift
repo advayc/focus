@@ -260,7 +260,7 @@ final class PomodoroController: ObservableObject {
             self?.tick(now: Date())
             self?.scheduleBreakEnd()
         }
-        timer.tolerance = 0.25
+        timer.tolerance = FocusIdle.timerTolerance(until: end)
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
     }
@@ -365,17 +365,39 @@ final class PomodoroController: ObservableObject {
 
 /// Owns its sound instance so overlapping end chimes do not share volume or repeat state.
 final class PomodoroAlarm: NSObject, NSSoundDelegate {
-    static let choices = ["None", "Glass", "Ping", "Pop", "Purr", "Tink", "Hero"]
+    static let groups: [(title: String, names: [String])] = [
+        ("Quiet", ["Purr", "Pop", "Tink", "Bottle"]),
+        ("Bright", ["Glass", "Ping", "Hero", "Funk", "Blow"]),
+        ("Classic", ["Sosumi", "Submarine", "Morse", "Frog", "Basso"])
+    ]
+    static var choices: [String] { ["None"] + groups.flatMap(\.names) }
     static let defaultSound = "Glass"
     private var sound: NSSound?
     private var remaining = 0
+
+    static func soundPath(for name: String) -> String? {
+        guard name != "None", choices.contains(name) else { return nil }
+        let path = "/System/Library/Sounds/\(name).aiff"
+        return FileManager.default.isReadableFile(atPath: path) ? path : nil
+    }
+
+    static func selfTest() {
+        precondition(choices.contains("None") && choices.contains(defaultSound))
+        precondition(choices.contains("Submarine") && choices.contains("Bottle") && choices.contains("Funk"))
+        precondition(Set(choices).count == choices.count)
+        for name in choices where name != "None" {
+            precondition(soundPath(for: name) != nil, "Missing system sound \(name)")
+        }
+        precondition(soundPath(for: "None") == nil)
+        precondition(soundPath(for: "Nope") == nil)
+    }
 
     func play(defaults: UserDefaults = .standard) {
         stop()
         let key = PomodoroSettings.Key.self
         let name = defaults.string(forKey: key.alarm) ?? Self.defaultSound
-        guard name != "None", Self.choices.contains(name),
-              let next = NSSound(contentsOfFile: "/System/Library/Sounds/\(name).aiff", byReference: true) else { return }
+        guard let path = Self.soundPath(for: name),
+              let next = NSSound(contentsOfFile: path, byReference: true) else { return }
         let volume = defaults.object(forKey: key.volume) as? Double ?? 0.75
         next.volume = Float(min(1, max(0, volume)))
         remaining = min(5, max(1, defaults.object(forKey: key.repeats) as? Int ?? 1)) - 1
@@ -446,7 +468,12 @@ struct SessionEndSoundControls: View {
                 Text("End sound").font(.subheadline.weight(.semibold))
             }
             Picker("Sound", selection: $alarm) {
-                ForEach(PomodoroAlarm.choices, id: \.self) { Text($0).tag($0) }
+                Text("None").tag("None")
+                ForEach(PomodoroAlarm.groups, id: \.title) { group in
+                    Section(group.title) {
+                        ForEach(group.names, id: \.self) { Text($0).tag($0) }
+                    }
+                }
             }
             Group {
                 Slider(value: $volume, in: 0...1) { Text("Volume") }
@@ -493,11 +520,11 @@ struct PomodoroSettingsEditor: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(12)
         }
-        .frame(width: 360, height: 480)
+        .frame(width: 380, height: 520)
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             Picker("Timer display", selection: $display) {
                 ForEach(PomodoroDisplay.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -536,14 +563,14 @@ struct PomodoroProgress: View {
     var color: Color = .accentColor
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
                 ForEach(0..<rounds, id: \.self) { index in
                     let done = index < cycle.finishedDots(of: rounds)
                     let current = cycle.phase == .focus && index == cycle.finishedDots(of: rounds)
                     Circle()
                         .fill(done ? color : (current ? color.opacity(0.45) : Color.primary.opacity(0.14)))
-                        .frame(width: 7, height: 7)
+                        .frame(width: 8, height: 8)
                 }
             }
             Text(label)
@@ -617,51 +644,24 @@ struct PomodoroPanel: View {
     private var start: Date? { focusSession?.start ?? cycle.breakStart }
 
     var body: some View {
-        VStack(spacing: large ? 14 : 8) {
-            VStack(spacing: large ? 12 : 7) {
+        VStack(spacing: large ? 24 : 16) {
+            VStack(spacing: large ? 20 : 14) {
                 if canChoosePhase {
-                    Picker("Pomodoro phase", selection: phaseSelection) {
-                        Text("Focus").tag(PomodoroPhase.focus)
-                        Text("Short Break").tag(PomodoroPhase.shortBreak)
-                        Text("Long Break").tag(PomodoroPhase.longBreak)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 280)
+                    PomodoroPhaseChooser(selection: phaseSelection, accent: dialAccent, compact: !large)
                 } else {
-                    Text(phase == .longBreak ? "Long Break" : phase == .shortBreak ? "Short Break" : "Focus")
-                        .font(.callout.weight(.semibold))
+                    Text(phaseTitle)
+                        .font(.caption.weight(.semibold))
+                        .tracking(0.4)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule(style: .continuous).fill(dialAccent.opacity(0.16)))
+                        .foregroundStyle(dialAccent)
                 }
 
-                HStack(spacing: 8) {
-                    if focusSession == nil && phase == .focus {
-                        BlockGroupPicker(store: store, style: .caption)
-                            .disabled(store.startingBlock)
-                    }
-                    Spacer(minLength: 0)
-                    Button {
-                        display = display == .digits ? .dial : .digits
-                    } label: {
-                        Image(systemName: display == .digits ? "timer" : "number")
-                            .frame(width: 18, height: 18)
-                    }
-                    .accessibilityLabel(display == .digits ? "Switch to dial" : "Switch to digits")
-                    .help(display == .digits ? "Switch to dial" : "Switch to digits")
-                    Button { editing.toggle() } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .frame(width: 18, height: 18)
-                    }
-                    .accessibilityLabel("Pomodoro settings")
-                    .help("Pomodoro settings")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .frame(maxWidth: 280)
-
-                Button { editing = true } label: {
+                Group {
                     if let end {
-                        TimelineView(.animation(minimumInterval: 1, paused: !windowActive)) { context in
-                            let remaining = max(0, end.timeIntervalSince(context.date))
+                        FocusCountdown(active: windowActive) { date in
+                            let remaining = max(0, end.timeIntervalSince(date))
                             let duration = start.map { end.timeIntervalSince($0) } ?? length
                             clock(remaining: remaining, progress: min(1, remaining / max(1, duration)))
                         }
@@ -669,16 +669,18 @@ struct PomodoroPanel: View {
                         clock(remaining: length, progress: 1)
                     }
                 }
-                .buttonStyle(.plain)
-                .help("Open Pomodoro settings")
-                .accessibilityHint("Opens Pomodoro settings")
+
+                PomodoroProgress(cycle: cycle, rounds: roundCount, color: FocusThemeColor.color(dialColor))
+                    .padding(.top, large ? 2 : 0)
+
+                toolsRow
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: 440)
+            .padding(.horizontal, large ? 24 : 16)
+            .padding(.vertical, large ? 10 : 4)
+            .frame(maxWidth: 480)
 
             if let session = focusSession {
-                HStack {
-                    PomodoroProgress(cycle: cycle, rounds: roundCount, color: FocusThemeColor.color(dialColor))
+                HStack(spacing: 10) {
                     if !sameGroup(session.name, "Focus session") {
                         Circle().fill(store.displayColor(session.name)).frame(width: 8, height: 8)
                             .accessibilityHidden(true)
@@ -686,20 +688,20 @@ struct PomodoroPanel: View {
                     }
                     SessionGroupButton(store: store, session: session)
                 }
+                .padding(.top, 2)
                 BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
             } else {
                 breakOrStartControls
+                    .padding(.top, large ? 2 : 0)
             }
             if cycle.isActive && cycle.standaloneBreak != true {
-                HStack(spacing: 10) {
-                    if focusSession == nil {
-                        PomodoroProgress(cycle: cycle, rounds: roundCount, color: FocusThemeColor.color(dialColor))
-                    }
-                    Button("End Cycle") { pomodoro.stop() }
-                        .controlSize(.small)
-                        .disabled(store.startingBlock)
-                        .help(focusSession == nil ? "End the Pomodoro cycle." : "End the cycle. The current focus block runs until its timer ends.")
-                }
+                Button("End Cycle") { pomodoro.stop() }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .foregroundStyle(.secondary)
+                    .disabled(store.startingBlock)
+                    .help(focusSession == nil ? "End the Pomodoro cycle." : "End the cycle. The current focus block runs until its timer ends.")
+                    .padding(.top, 2)
             }
         }
         .sheet(isPresented: $editing) { PomodoroSettingsEditor() }
@@ -711,11 +713,46 @@ struct PomodoroPanel: View {
 
     private var roundCount: Int { min(max(rounds, 2), 8) }
 
+    private var phaseTitle: String {
+        switch phase {
+        case .longBreak: return "Long Break"
+        case .shortBreak: return "Short Break"
+        default: return "Focus"
+        }
+    }
+
+    private var toolsRow: some View {
+        HStack(spacing: 10) {
+            if focusSession == nil && phase == .focus {
+                BlockGroupPicker(store: store, style: .caption)
+                    .disabled(store.startingBlock)
+            }
+            Spacer(minLength: 0)
+            Button {
+                display = display == .digits ? .dial : .digits
+            } label: {
+                Image(systemName: display == .digits ? "timer" : "number")
+                    .frame(width: 18, height: 18)
+            }
+            .accessibilityLabel(display == .digits ? "Switch to dial" : "Switch to digits")
+            .help(display == .digits ? "Switch to dial" : "Switch to digits")
+            Button { editing.toggle() } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .frame(width: 18, height: 18)
+            }
+            .accessibilityLabel("Pomodoro settings")
+            .help("Pomodoro settings")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .frame(maxWidth: large ? 360 : 300)
+    }
+
     @ViewBuilder private var breakOrStartControls: some View {
         if cycle.isBreakRunning {
             Button(cycle.standaloneBreak == true ? "End Break" : "Skip Break") { pomodoro.skipBreak() }
                 .buttonStyle(.borderless)
-                .padding(.vertical, 4)
+                .padding(.vertical, 6)
         } else {
             Button {
                 if phase.isBreak { pomodoro.startBreak(phase) }
@@ -724,6 +761,7 @@ struct PomodoroPanel: View {
             } label: {
                 Text(startTitle)
                     .font(.callout.weight(.semibold))
+                    .frame(minWidth: large ? 168 : 132)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(large ? .large : .regular)
@@ -746,24 +784,65 @@ struct PomodoroPanel: View {
         let seconds = max(0, Int(ceil(remaining)))
         let time = String(format: "%02d:%02d", seconds / 60, seconds % 60)
         let scale = min(140, max(60, timerScale)) / 100
-        let size: CGFloat = large ? min(diameter * 0.8, 320) : 85 * scale
+        let size: CGFloat = large ? min(diameter * 0.82, 340) : 92 * scale
+        let ring = large ? 7.0 : 5.0
         return ZStack {
             if display == .dial {
-                Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 4)
+                Circle().strokeBorder(Color.primary.opacity(0.10), lineWidth: ring)
                 Circle()
                     .trim(from: 0, to: progress)
-                    .stroke(dialAccent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                    .padding(2)
+                    .stroke(dialAccent, style: StrokeStyle(lineWidth: ring, lineCap: .round))
+                    .padding(ring / 2)
                     .rotationEffect(.degrees(-90))
             }
             Text(time)
-                .font(.system(size: display == .dial ? size * 0.24 : (large ? 76 : 49) * scale, weight: .semibold, design: .rounded))
+                .font(.system(size: display == .dial ? size * 0.22 : (large ? 84 : 54) * scale, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
         }
-        .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 100 : 58) * scale)
+        .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 118 : 66) * scale)
         .accessibilityLabel("Time remaining")
         .accessibilityValue("\(seconds / 60) minutes, \(seconds % 60) seconds")
+    }
+}
+
+private struct PomodoroPhaseChooser: View {
+    @Binding var selection: PomodoroPhase
+    var accent: Color
+    var compact: Bool
+
+    var body: some View {
+        HStack(spacing: compact ? 6 : 8) {
+            chip("Focus", .focus)
+            chip(compact ? "Short" : "Short Break", .shortBreak)
+            chip(compact ? "Long" : "Long Break", .longBreak)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Pomodoro phase")
+    }
+
+    private func chip(_ title: String, _ phase: PomodoroPhase) -> some View {
+        let selected = selection == phase
+        return Button {
+            selection = phase
+        } label: {
+            Text(title)
+                .font(.callout.weight(selected ? .semibold : .medium))
+                .padding(.horizontal, compact ? 11 : 14)
+                .padding(.vertical, compact ? 6 : 8)
+                .frame(minWidth: compact ? 58 : 86)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(selected ? accent.opacity(0.18) : Color.primary.opacity(0.055))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(selected ? accent.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel(title)
     }
 }
