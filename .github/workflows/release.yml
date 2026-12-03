@@ -1,4 +1,4 @@
-name: Release
+name: Release build check
 
 on:
   push:
@@ -6,24 +6,16 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   package:
-    name: Package Focus.app
+    name: Verify universal build
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - name: Package
-        run: ./scripts/package.sh --universal
-      - name: Upload
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/Focus.zip
-            dist/Focus.zip.sha256
-            dist/Focus.dmg
-          generate_release_notes: true
+      - name: Build and test both architectures
+        run: ./scripts/package.sh --universal --app-dir "$RUNNER_TEMP/focus-package"

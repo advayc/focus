@@ -16,6 +16,13 @@ struct FocusStatus: Codable {
     var end: Double?
     var apps: [String] = []
     var error: String?
+    var approvalID: String?
+    var approvedStop: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case running, end, apps, error, approvedStop
+        case approvalID = "approvalId"
+    }
 }
 
 private struct FocusRequest: Codable {
@@ -24,6 +31,7 @@ private struct FocusRequest: Codable {
     var status: String
     var uid: Int
     var gid: Int
+    var approval: FocusApprovalTicket?
 }
 
 struct FocusBlockError: LocalizedError {
@@ -78,32 +86,29 @@ enum FocusBlock {
         do { data = try Data(contentsOf: statusURL) }
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
         let status = try JSONDecoder().decode(FocusStatus.self, from: data)
-        return BlockState(running: status.running, end: status.end.map { Date(timeIntervalSince1970: $0) })
+        return BlockState(running: status.running, end: status.end.map { Date(timeIntervalSince1970: $0) },
+                          approvalID: status.approvalID, approvedStop: status.approvedStop == true)
     }
 
-    static func activeApps() -> [String] {
+    static func activeAppIdentifiers() -> Set<String> {
         guard let data = try? Data(contentsOf: statusURL), let status = try? JSONDecoder().decode(FocusStatus.self, from: data),
               status.running, status.end.map({ $0 > Date().timeIntervalSince1970 }) ?? true else { return [] }
-        return Array(Set(status.apps + load().apps))
+        let apps = Set(status.apps + load().apps)
+        return Set(apps.map { bundleIdentifier(for: $0).lowercased() }).subtracting(protectedApps)
     }
 
-    static func start(minutes: Int) throws {
+    static func start(minutes: Int, approval: FocusApprovalTicket? = nil) throws {
         let list = load()
         if list.entries.isEmpty && list.apps.isEmpty { throw FocusBlockError("Add at least one website or app in Settings.") }
         if list.allowlist && list.entries.isEmpty { throw FocusBlockError("An allowlist needs at least one website. An empty allowlist would block the whole network.") }
         try save(list)
         let end = Int(Date().addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970)
-        try run(command: "start", end: end)
+        try run(command: "start", end: end, approval: approval)
     }
 
     static func extend(by minutes: Int) throws {
         guard let state = try readStatus(), state.isActive(at: Date()), let end = state.end else { throw FocusBlockError("Start a block before extending it.") }
         try run(command: "extend", end: Int(end.addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970))
-    }
-
-    static func isBlocked(_ app: NSRunningApplication?) -> Bool {
-        guard let bundle = app?.bundleIdentifier, !protectedApps.contains(bundle.lowercased()) else { return false }
-        return activeApps().contains { bundleIdentifier(for: $0).caseInsensitiveCompare(bundle) == .orderedSame }
     }
 
     private static func bundleIdentifier(for app: String) -> String {
@@ -113,10 +118,10 @@ enum FocusBlock {
         return app
     }
 
-    private static func run(command: String, end: Int) throws {
+    private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil) throws {
         guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
-        let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()))
+        let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), approval: approval)
         let url = supportURL.appendingPathComponent("block-request.json")
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
         let shell = "\(shellQuote(binary.path)) \(shellQuote(command)) --request \(shellQuote(url.path))"

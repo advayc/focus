@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 import Darwin
 
 struct Session: Codable, Identifiable {
@@ -21,6 +22,8 @@ struct Archive: Codable {
 struct BlockState {
     var running: Bool
     var end: Date?
+    var approvalID: String? = nil
+    var approvedStop = false
 
     func isActive(at now: Date) -> Bool {
         running && (end.map { $0 > now } ?? true)
@@ -170,10 +173,14 @@ final class Store: ObservableObject {
     @Published var running = false
     @Published var readError: String? = nil
     @Published var startingBlock = false
-    private var timer: Timer?
+    @Published private(set) var activeApprovalID: String?
+    private var statusTimer: Timer?
+    private var directoryWatchers: [DispatchSourceFileSystemObject] = []
+    private var monitoring = false
     private var archiveHealthy = true
     var onSessionStarted: ((UUID) -> Void)?
     var onSessionEnded: ((Session) -> Void)?
+    var onApprovedStop: (() -> Void)?
     let archiveURL: URL
     init(archiveURL: URL? = nil, startTimer: Bool = true) {
         self.archiveURL = archiveURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Focus Ledger/sessions.json")
@@ -225,20 +232,69 @@ final class Store: ObservableObject {
         save()
     }
     func startMonitoring() {
+        guard !monitoring else { return }
+        monitoring = true
+        watchDirectories()
         poll()
-        let monitor = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
-        RunLoop.main.add(monitor, forMode: .common)
-        timer = monitor
+    }
+
+    private func watchDirectories() {
+        directoryWatchers.forEach { $0.cancel() }
+        let directories = Set([FocusBlock.supportURL, groupDirectory, commandDirectory])
+        directoryWatchers = directories.compactMap { directory in
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let descriptor = open(directory.path, O_EVTONLY)
+            guard descriptor >= 0 else { return nil }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: descriptor, eventMask: [.write, .rename, .delete, .revoke], queue: .main
+            )
+            source.setCancelHandler { close(descriptor) }
+            source.setEventHandler { [weak self, weak source] in
+                guard let self, let source else { return }
+                if !source.data.intersection([.rename, .delete, .revoke]).isEmpty {
+                    self.watchDirectories()
+                }
+                self.poll()
+            }
+            source.resume()
+            return source
+        }
+    }
+
+    private func scheduleStatusCheck(deadline: Date? = nil, retry: Bool = false) {
+        guard monitoring else { return }
+        let watching = directoryWatchers.count == Set([FocusBlock.supportURL, groupDirectory, commandDirectory]).count
+        let retryDate = retry || !watching ? Date().addingTimeInterval(5) : nil
+        let nextCheck = [deadline, retryDate].compactMap { $0 }.min()
+        if statusTimer?.fireDate == nextCheck { return }
+        statusTimer?.invalidate()
+        statusTimer = nil
+        guard let nextCheck else { return }
+        let timer = Timer(fire: nextCheck, interval: 0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.statusTimer = nil
+            if !watching { self.watchDirectories() }
+            self.poll()
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        statusTimer = timer
+    }
+
+    deinit {
+        statusTimer?.invalidate()
+        directoryWatchers.forEach { $0.cancel() }
     }
     /// `completion` receives whether the block started.
     func startBlock(minutes: Int, completion: ((Bool) -> Void)? = nil) {
         guard !startingBlock && !running else { completion?(false); return }
         startingBlock = true
         readError = nil
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try FocusBlock.start(minutes: minutes)
+                let approval = try await FocusApproval.prepare()
+                try FocusBlock.start(minutes: minutes, approval: approval)
                 self.startingBlock = false
                 self.poll()
                 completion?(true)
@@ -279,15 +335,28 @@ final class Store: ObservableObject {
         processCommands()
         do {
             let block = try FocusBlock.readStatus()
-            if block == nil {
+            if let block {
+                if block.approvedStop && sessions.contains(where: { $0.actualEnd == nil }) { onApprovedStop?() }
+                apply(block, now: now)
+                updateApprovalID(block.isActive(at: now) ? block.approvalID : nil)
+                scheduleStatusCheck(deadline: block.isActive(at: now) ? block.end : nil)
+            } else {
+                scheduleStatusCheck()
+                updateApprovalID(nil)
                 if status != "Ready for your next block" { status = "Ready for your next block" }
                 if running { running = false }
-                Task { @MainActor in BlockedAppOverlay.shared.refresh() }
-                return
             }
             Task { @MainActor in BlockedAppOverlay.shared.refresh() }
-            apply(block!, now: now)
-        } catch { status = "Connection unavailable"; readError = "Could not read the block status. History is preserved; tracking will retry." }
+        } catch {
+            scheduleStatusCheck(retry: true)
+            status = "Connection unavailable"
+            readError = "Could not read the block status. History is preserved; tracking will retry."
+        }
+    }
+    private func updateApprovalID(_ id: String?) {
+        guard id != activeApprovalID else { return }
+        activeApprovalID = id
+        Task { @MainActor in FocusApproval.shared.reconcile(id: id) }
     }
     func apply(_ block: BlockState, now: Date) {
         guard archiveHealthy else { return }
@@ -365,19 +434,36 @@ final class Store: ObservableObject {
         }
         return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
-    func addGroup(_ input: String) throws {
+    func addGroup(_ input: String, color: Color? = nil) throws {
         let name = try validatedGroupName(input)
-        if groups().contains(where: { sameGroup($0, name) }) { return }
-        let previous = storedGroups
+        let exists = groups().contains(where: { sameGroup($0, name) })
+        if exists {
+            if color != nil { throw groupError("A group with that name already exists.") }
+            return
+        }
+        let hex = try color.map(Self.colorHex)
+        let previousGroups = storedGroups
+        let previousColors = customColors
+        let previousNextName = nextName
         storedGroups.append(name)
-        if !save() { storedGroups = previous; throw groupError("Could not save the group. Try again.") }
+        if let hex {
+            customColors[name] = hex
+            nextName = name
+        }
+        if !save() {
+            storedGroups = previousGroups
+            customColors = previousColors
+            nextName = previousNextName
+            throw groupError("Could not save the group. Try again.")
+        }
     }
-    func renameGroup(_ oldInput: String, to newInput: String) throws {
+    func renameGroup(_ oldInput: String, to newInput: String, color: Color? = nil) throws {
         let oldName = try validatedGroupName(oldInput)
         let newName = try validatedGroupName(newInput)
         let existing = groups()
         guard existing.contains(where: { sameGroup($0, oldName) }) else { throw groupError("That group no longer exists.") }
         guard !existing.contains(where: { sameGroup($0, newName) && !sameGroup($0, oldName) }) else { throw groupError("A group with that name already exists.") }
+        let hex = try color.map(Self.colorHex)
         let previousGroups = storedGroups
         let previousSessions = sessions
         let previousNextName = nextName
@@ -385,6 +471,7 @@ final class Store: ObservableObject {
         let previousCustomColors = customColors
         if let key = customColors.keys.first(where: { sameGroup($0, oldName) }), let color = customColors.removeValue(forKey: key) { customColors[newName] = color }
         if let key = groupColors.keys.first(where: { sameGroup($0, oldName) }), let color = groupColors.removeValue(forKey: key) { groupColors[newName] = color }
+        if let hex { customColors[newName] = hex }
         storedGroups.removeAll { sameGroup($0, oldName) }
         storedGroups.append(newName)
         for index in sessions.indices where sameGroup(sessions[index].name, oldName) { sessions[index].name = newName }
@@ -405,9 +492,12 @@ final class Store: ObservableObject {
         }
         return Self.palette[colorIndex(name)]
     }
-    func setCustomColor(_ name: String, color: Color) throws {
+    private static func colorHex(_ color: Color) throws -> String {
         guard let value = NSColor(color).usingColorSpace(.sRGB) else { throw groupError("Could not use that color.") }
-        let hex = String(format: "%02X%02X%02X", Int((value.redComponent * 255).rounded()), Int((value.greenComponent * 255).rounded()), Int((value.blueComponent * 255).rounded()))
+        return String(format: "%02X%02X%02X", Int((value.redComponent * 255).rounded()), Int((value.greenComponent * 255).rounded()), Int((value.blueComponent * 255).rounded()))
+    }
+    func setCustomColor(_ name: String, color: Color) throws {
+        let hex = try Self.colorHex(color)
         let previous = customColors
         if let key = customColors.keys.first(where: { sameGroup($0, name) }) { customColors.removeValue(forKey: key) }
         customColors[name] = hex
@@ -570,12 +660,6 @@ struct GroupEditorRequest: Identifiable {
     let id = UUID()
     let original: String?
 }
-private let presetColorList: NSColorList = {
-    let list = NSColorList(name: "SelfControl Presets")
-    let colors: [(String, NSColor)] = [("Blue", .systemBlue), ("Green", .systemGreen), ("Orange", .systemOrange), ("Purple", .systemPurple), ("Pink", .systemPink), ("Teal", .systemTeal)]
-    for (name, color) in colors { list.setColor(color, forKey: name) }
-    return list
-}()
 struct GroupEditor: View {
     @ObservedObject var store: Store
     let original: String?
@@ -583,6 +667,7 @@ struct GroupEditor: View {
     @State private var name: String
     @State private var selectedColor: Color
     @State private var error: String?
+    @FocusState private var nameFocused: Bool
     init(store: Store, original: String?) {
         self.store = store
         self.original = original
@@ -591,17 +676,37 @@ struct GroupEditor: View {
     }
     private func save() {
         do {
-            if let original { try store.renameGroup(original, to: name) }
-            else { try store.addGroup(name) }
-            try store.setCustomColor(name.trimmingCharacters(in: .whitespacesAndNewlines), color: selectedColor)
+            if let original { try store.renameGroup(original, to: name, color: selectedColor) }
+            else { try store.addGroup(name, color: selectedColor) }
             dismiss()
         } catch { self.error = error.localizedDescription }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(original == nil ? "New Group" : "Rename Group").font(.headline)
-            TextField("Subject or group", text: $name).onSubmit(save)
-            ColorPicker("Color", selection: $selectedColor, supportsOpacity: false)
+            Text(original == nil ? "New Group" : "Edit Group").font(.headline)
+            TextField("Subject or group", text: $name)
+                .focused($nameFocused)
+                .onSubmit(save)
+            HStack(spacing: 8) {
+                ForEach(Array(Store.palette.enumerated()), id: \.offset) { index, color in
+                    Button { selectedColor = color } label: {
+                        Circle().fill(color).frame(width: 18, height: 18)
+                            .overlay {
+                                if selectedColor == color {
+                                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                                }
+                            }
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(["Blue", "Green", "Orange", "Purple", "Pink", "Teal"][index])
+                    .accessibilityAddTraits(selectedColor == color ? .isSelected : [])
+                }
+                Spacer()
+                ColorPicker("Custom color", selection: $selectedColor, supportsOpacity: false)
+                    .labelsHidden()
+                    .help("Choose a custom color")
+            }
             if let error { Text(error).font(.caption).foregroundColor(.red) }
             HStack {
                 Spacer()
@@ -609,7 +714,7 @@ struct GroupEditor: View {
                 Button("Save", action: save).keyboardShortcut(.defaultAction)
             }
         }.padding(20).frame(width: 360)
-        .onAppear { NSColorPanel.shared.attachColorList(presetColorList) }
+        .defaultFocus($nameFocused, true)
     }
 }
 struct SessionGroupEditor: View {
@@ -733,8 +838,9 @@ struct Dashboard: View {
     let isDemo: Bool
     let previewTimer: Bool
     var snapshot = false
-    @AppStorage("expandedFocusMode") private var expanded = false
+    @AppStorage("expandedFocusMode") private var expanded = true
     @AppStorage("showSpotify") private var showSpotify = true
+    @AppStorage("musicSource") private var musicSource = "auto"
     @AppStorage("spotifyPosition") private var spotifyPosition = "bottom"
     @AppStorage("spotifySplit") private var spotifySplit = 50.0
     @AppStorage("spotifyAlbumTint") private var spotifyAlbumTint = true
@@ -752,7 +858,7 @@ struct Dashboard: View {
     @State private var groupEditor: GroupEditorRequest?
     @State private var scheduleBlock = false
     @State private var exportSessions = false
-    @AppStorage("focusDialColor") private var dialColor = "007AFF"
+    @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @AppStorage("timerMode") private var timerMode = "block"
     @AppStorage("settingsStyle") private var settingsStyle = "popup"
     @State private var showSettings = false
@@ -800,6 +906,7 @@ struct Dashboard: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: dashboardBackground))
+        .tint(FocusThemeColor.color(dialColor))
         .onAppear { if !snapshot { updateWindowSize() } }
         .onChange(of: useLargeWindow) { _ in updateWindowSize() }
         .onChange(of: useRegularSpotifyWindow) { _ in updateWindowSize() }
@@ -878,7 +985,7 @@ struct Dashboard: View {
                     Button { showLayoutControls.toggle() } label: {
                         Label("Layout", systemImage: "slider.horizontal.3")
                     }
-                    .help("Adjust the timer and Spotify layout")
+                    .help("Adjust the timer and music layout")
                     .buttonHover()
                     .popover(isPresented: $showLayoutControls) {
                         VStack(alignment: .leading, spacing: 12) {
@@ -1010,24 +1117,29 @@ struct Dashboard: View {
                 }
             }
 
+            settingsSection("Theme") {
+                FocusThemeSettings()
+            }
+
             settingsSection("Focus") {
-                ColorPicker("Timer dial color", selection: Binding(
-                    get: {
-                        let value = UInt(dialColor, radix: 16) ?? 0x007AFF
-                        return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
-                    },
-                    set: { color in
-                        guard let rgb = NSColor(color).usingColorSpace(.deviceRGB) else { return }
-                        dialColor = String(format: "%02X%02X%02X", Int((rgb.redComponent * 255).rounded()), Int((rgb.greenComponent * 255).rounded()), Int((rgb.blueComponent * 255).rounded()))
-                    }
-                ), supportsOpacity: false)
                 Toggle("Expanded Focus Mode", isOn: $expanded)
                     .onChange(of: expanded) { _ in page = .timer }
-                Toggle("Show Spotify panel", isOn: $showSpotify)
+                Toggle("Show music panel", isOn: $showSpotify)
                 if showSpotify {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Spotify position")
-                        Picker("Spotify position", selection: $spotifyPosition) {
+                        Text("Music source")
+                        Picker("Music source", selection: $musicSource) {
+                            Text("Automatic").tag("auto")
+                            Text("Spotify").tag("spotify")
+                            Text("Apple Music").tag("music")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .help("Automatic uses whichever player is playing, or the one that is open.")
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Panel position")
+                        Picker("Panel position", selection: $spotifyPosition) {
                             Text("Bottom").tag("bottom")
                             Text("Left").tag("left")
                             Text("Center").tag("center")
@@ -1051,10 +1163,10 @@ struct Dashboard: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text("Spotify").font(.caption)
+                            Text("Music").font(.caption)
                         }
                         Slider(value: $spotifySplit, in: 30...70, step: 5)
-                            .accessibilityLabel("Timer and Spotify split")
+                            .accessibilityLabel("Timer and music split")
                             .accessibilityValue("\(Int(spotifySplit)) percent timer")
                         HStack(spacing: 6) {
                             splitPreset("1:1", 50)
@@ -1110,7 +1222,7 @@ struct Dashboard: View {
                     .help("Sign in with Spotify Web API to show the upcoming queue.")
                     .buttonHover()
                 } else {
-                    Text("Turn on the Spotify panel to connect queue access.")
+                    Text("Turn on the music panel and use Spotify to connect queue access.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1129,6 +1241,10 @@ struct Dashboard: View {
                 .help("Export study blocks to Apple Calendar, Google Calendar, Notion Calendar, or an ICS file.")
                 .disabled(isDemo)
                 .buttonHover()
+            }
+
+            settingsSection("Stop Approval") {
+                FocusApprovalSettings(disabled: store.running || store.startingBlock || isDemo)
             }
 
             settingsSection("About", showsDivider: false) {
@@ -1251,7 +1367,7 @@ struct Dashboard: View {
                     Text(countdownText(seconds))
                         .font(.system(size: 42)).monospacedDigit().lineLimit(1)
                 }
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
             } else {
                 Text(store.status).font(.headline)
                 BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
@@ -1370,8 +1486,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pomodoro = PomodoroController(store: store, persists: !demo)
         super.init()
     }
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+    private func createDashboard() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: isDemo && !previewTimer ? 440 : 330), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Focus"; window.center(); window.delegate = self; window.isReleasedWhenClosed = false
         window.backgroundColor = dashboardBackground
@@ -1390,12 +1505,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         window.contentView = hostingView
         window.contentMinSize = NSSize(width: 360, height: 220)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
         if !isDemo {
             BlockedAppOverlay.shared.store = store
             NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in BlockedAppOverlay.shared.refresh(activation: true) }
+                Task { @MainActor in BlockedAppOverlay.shared.refresh(activation: true, recheckBlock: false) }
             }
-            BlockedAppOverlay.shared.refresh()
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.autosaveName = NSStatusItem.AutosaveName("SelfControlTracker")
             item.isVisible = true
@@ -1406,10 +1524,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.button?.target = self
             item.button?.action = #selector(toggleWindow)
             statusItem = item
-            store.onSessionStarted = { [weak self] id in
+            store.onSessionStarted = { [weak self] _ in
                 NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSessionStarted"), object: nil)
-                self?.showWindow()
-                if self?.pomodoro.skipsSubjectPrompt != true { self?.askForSubject(id) }
                 self?.showWindow()
             }
             showWindowObserver = NotificationCenter.default.addObserver(forName: Notification.Name("FocusShowWindow"), object: nil, queue: .main) { [weak self] _ in
@@ -1420,6 +1536,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ) { [weak self] _ in
                 self?.showWindow()
             }
+            store.onApprovedStop = { [weak self] in self?.pomodoro.stop() }
             store.startMonitoring()
             store.onSessionEnded = { [weak self] session in
                 guard let self, !self.pomodoro.cycle.isActive else { return }
@@ -1438,12 +1555,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if !CommandLine.arguments.contains("--background") { showWindow() }
         if let index = CommandLine.arguments.firstIndex(of: "--write-frames"), index + 3 < CommandLine.arguments.count {
+            if window == nil { createDashboard() }
             let directory = CommandLine.arguments[index + 1]
             let count = Int(CommandLine.arguments[index + 2]) ?? 8
             let interval = Double(CommandLine.arguments[index + 3]) ?? 0.3
             writeDemoFrames(directory: directory, count: count, interval: interval)
         }
         if let argument = CommandLine.arguments.firstIndex(where: { $0 == "--export-demo" || $0 == "--export-timer" }), argument + 1 < CommandLine.arguments.count {
+            if window == nil { createDashboard() }
             let destination = URL(fileURLWithPath: CommandLine.arguments[argument + 1])
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 guard let view = self.window.contentView, let representation = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
@@ -1486,11 +1605,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     @objc func showWindow() {
+        if window == nil { createDashboard() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         setWindowVisible(true)
     }
-    @objc func toggleWindow() { if window.isVisible && window.isKeyWindow { window.close() } else { showWindow() } }
+    @objc func toggleWindow() {
+        if let window, window.isVisible && window.isKeyWindow { window.close() } else { showWindow() }
+    }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     private func resizeWindow(large: Bool, showsSpotify: Bool, position: String, centerLyrics: Bool) {
@@ -1703,6 +1825,11 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(moved.track?.title == "Next" && moved.position == 1.5 && moved.track?.duration == 90 && moved.track?.artwork == nil)
     precondition(SpotifyDesktop.notice(from: [:]) == nil)
     precondition(SpotifyDesktop.notice(from: ["Player State": "Stopped"])?.track == nil)
+    let musicNotice = MusicDesktop.notice(from: ["Player State": "Playing", "Name": "Helium", "Artist": "Sia", "Album": "This Is Acting", "Total Time": 241000, "Persistent ID": "ABCD1234"])
+    precondition(musicNotice?.state == "playing" && musicNotice?.track?.duration == 241 && musicNotice?.track?.uri == "music://track/ABCD1234")
+    precondition(FocusMusicSource.auto.player(spotifyPlaying: false, musicPlaying: true, spotifyRunning: true, musicRunning: true, last: .spotify, spotifyInstalled: true) == .music)
+    precondition(FocusMusicSource.auto.player(spotifyPlaying: false, musicPlaying: false, spotifyRunning: false, musicRunning: false, last: .spotify, spotifyInstalled: false) == .music)
+    precondition(FocusMusicSource.music.player(spotifyPlaying: true, musicPlaying: false, spotifyRunning: true, musicRunning: false, last: .spotify, spotifyInstalled: true) == .music)
     let verifier = "sample-code-verifier-value-0123456789abcdef"
     precondition(SpotifyAPI.codeChallenge(for: verifier) == "0lncBWiFW8HaG5_bW4kIreuqqvDvFxqWmiOQvrgzkkc")
     precondition(SpotifyAPI.authorizationURL(clientID: "client", verifier: verifier, state: "state")?.absoluteString.contains("code_challenge_method=S256") == true)
@@ -1973,6 +2100,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(FocusBlocklistInput.sites(from: "Reddit.com\nreddit.com") == ["Reddit.com"])
     precondition(FocusBlocklistInput.appName(for: "/tmp/Notes.app") == "Notes")
     PomodoroController.selfTest()
+    FocusThemeCatalog.selfTest()
     precondition(SessionFinish.hudTitle(sessionName: "Focus session") == "Session finished")
     precondition(SessionFinish.hudTitle(sessionName: "  ") == "Session finished")
     precondition(SessionFinish.hudTitle(sessionName: "Math") == "Math finished")
@@ -1992,6 +2120,10 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(LyricsHold.shouldReplace(existingHasLyrics: true, with: LyricDocument(source: .lrclib, body: .plain(["Hello"]))))
     let lyric = LyricsCatalog.parseLRC("[01:02.50] Hello\nnot a stamp\n[00:03] Next")
     precondition(lyric.count == 2 && abs(lyric[0].seconds - 62.5) < 0.001 && lyric[0].text == "Hello" && lyric[1].text == "Next")
+    let timedLines = lyric.sorted { $0.seconds < $1.seconds }
+    precondition(LyricsTiming.nextLine(in: timedLines, after: 0) == 0)
+    precondition(LyricsTiming.nextLine(in: timedLines, after: 2.96) == 1)
+    precondition(LyricsTiming.nextLine(in: timedLines, after: 62.6) == 2)
     let musix = LyricsCatalog.parseMusixmatchSubtitle(#"[{"text":"One","time":{"total":1.25}},{"text":"Two","time":{"total":4}}]"#)
     precondition(musix.count == 2 && abs(musix[0].seconds - 1.25) < 0.001 && musix[1].text == "Two")
     var timing = Data(count: 0xCE)
@@ -2015,6 +2147,14 @@ if CommandLine.arguments.contains("--self-test") {
     swatch.unlockFocus()
     let wash = AlbumTint.palette(from: swatch)
     precondition(wash?.tinted == true && (wash?.topR ?? 0) > (wash?.topB ?? 1) && (wash?.topG ?? 1) < (wash?.topR ?? 0))
+    let cover = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 512, bitsPerSample: 8,
+                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    memset(cover.bitmapData!, 0xFF, cover.bytesPerPlane)
+    let coverData = cover.representation(using: .png, properties: [:])!
+    let coverSource = CGImageSourceCreateWithData(coverData as CFData, nil)!
+    let thumbnail = SpotifyArtwork.thumbnail(from: coverSource)
+    precondition(thumbnail?.width == SpotifyArtwork.maxPixels && thumbnail?.height == SpotifyArtwork.maxPixels / 2)
 
     try? FileManager.default.removeItem(at: path.deletingLastPathComponent()); print("Self-test passed")
 } else {

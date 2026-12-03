@@ -85,6 +85,7 @@ struct BlockGroupPicker: View {
 
     @ObservedObject var store: Store
     var style: Style = .row
+    @State private var editor: GroupEditorRequest?
 
     private var groupChoices: [String] {
         let current = store.rememberedGroup()
@@ -96,9 +97,27 @@ struct BlockGroupPicker: View {
     }
 
     private var current: String { store.rememberedGroup() }
-    private var currentTitle: String { current.isEmpty ? "Group" : current }
+    private var currentTitle: String { current.isEmpty ? "Choose Group" : current }
 
     var body: some View {
+        Group {
+            if groupChoices.isEmpty {
+                Button {
+                    editor = GroupEditorRequest(original: nil)
+                } label: {
+                    Label("New Group", systemImage: "plus")
+                }
+                .controlSize(.small)
+            } else {
+                picker
+            }
+        }
+        .sheet(item: $editor) { GroupEditor(store: store, original: $0.original) }
+        .fixedSize(horizontal: style == .caption, vertical: true)
+        .frame(maxWidth: style == .row ? .infinity : nil)
+    }
+
+    private var picker: some View {
         HStack(spacing: 5) {
             if !current.isEmpty {
                 Circle()
@@ -107,6 +126,11 @@ struct BlockGroupPicker: View {
                     .accessibilityHidden(true)
             }
             Menu {
+                Button("New Group…") { editor = GroupEditorRequest(original: nil) }
+                if groupChoices.contains(current) {
+                    Button("Edit Selected Group…") { editor = GroupEditorRequest(original: current) }
+                }
+                Divider()
                 item("No group", selected: current.isEmpty) { store.rememberGroup("") }
                 ForEach(groupChoices, id: \.self) { name in
                     item(name, selected: sameGroup(name, current)) { store.rememberGroup(name) }
@@ -115,15 +139,14 @@ struct BlockGroupPicker: View {
                 Text(currentTitle)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
+                    .frame(maxWidth: 150, alignment: .leading)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.visible)
-            .help("Choose a group")
+            .help(current.isEmpty ? "Choose a group" : current)
             .accessibilityLabel("Group")
             .accessibilityValue(current.isEmpty ? "No group" : current)
         }
-        .fixedSize(horizontal: style == .caption, vertical: true)
-        .frame(maxWidth: style == .row ? .infinity : nil)
     }
 
     private func item(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -141,8 +164,19 @@ struct BlockTimeControls: View {
     var disabled = false
     let extend: (Int) -> Void
     let custom: () -> Void
+    var approvalID: String? = nil
 
     var body: some View {
+        VStack(spacing: 8) {
+            extensionButtons
+            if let approvalID {
+                FocusApprovalButton(id: approvalID)
+                    .disabled(disabled)
+            }
+        }
+    }
+
+    private var extensionButtons: some View {
         HStack(spacing: 8) {
             extendButton(15)
             extendButton(30)
@@ -220,7 +254,7 @@ struct FocusSplitDivider: View {
                         dragStartSplit = nil
                     }
             )
-            .help("Drag to resize the timer and Spotify areas")
+            .help("Drag to resize the timer and music areas")
     }
 }
 
@@ -333,7 +367,8 @@ struct FocusMode: View {
     private func spotifyPanel(width: CGFloat, lyricsPlacement: SpotifyLyricsPlacement) -> some View {
         SpotifyPanel(active: windowActive, isDemo: isDemo, lyricsPlacement: lyricsPlacement)
             .frame(width: max(0, width), alignment: .topLeading)
-            .frame(maxHeight: heightLimit, alignment: .top)
+            .frame(maxHeight: heightLimit, alignment: .center)
+            .fixedSize(horizontal: false, vertical: true)
             .clipped()
     }
 
@@ -366,7 +401,7 @@ struct FocusMode: View {
                 }
                 SessionGroupButton(store: store, session: session)
                     .frame(maxWidth: 380)
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) })
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
             } else {
                 let group = store.rememberedGroup()
                 FocusDial(store: store, session: nil, minutes: $minutes, now: .now, diameter: diameter,
@@ -415,13 +450,16 @@ struct TimerSizeSlider: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            Text("Timer size").accessibilityHidden(true)
             Slider(value: $scale, in: 60...140, step: 5) {
                 Text("Timer size")
             }
+            .labelsHidden()
             .accessibilityValue("\(Int(scale)) percent")
             Text("\(Int(scale))%")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
+                .frame(width: 40, alignment: .trailing)
                 .accessibilityHidden(true)
         }
     }
@@ -437,7 +475,7 @@ struct FocusDial: View {
     let groupColor: Color
     var picksGroup = false
 
-    @AppStorage("focusDialColor") private var dialColor = "007AFF"
+    @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @State private var showDialSettings = false
     @State private var editing = false
     @State private var draft = ""
@@ -448,10 +486,7 @@ struct FocusDial: View {
         guard let session else { return 1 }
         return min(1, remaining / max(1, session.plannedEnd.timeIntervalSince(session.start)))
     }
-    private var accent: Color {
-        let value = UInt(dialColor, radix: 16) ?? 0x007AFF
-        return Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
-    }
+    private var accent: Color { FocusThemeColor.color(dialColor) }
     private var time: String {
         let text = countdownText(remaining)
         return text.hasPrefix("00:") ? String(text.dropFirst(3)) : text
@@ -531,16 +566,19 @@ struct FocusDial: View {
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Dial settings")
                 .help("Dial settings")
-                .popover(isPresented: $showDialSettings) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Dial settings").font(.headline)
-                        TimerSizeSlider()
-                    }
-                    .padding(16)
-                    .frame(width: 270)
-                }
                 .padding(.bottom, diameter * 0.10)
             }
+        }
+        .sheet(isPresented: $showDialSettings) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Dial settings").font(.headline)
+                TimerSizeSlider()
+                Button("Done") { showDialSettings = false }
+                    .keyboardShortcut(.defaultAction)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .padding(16)
+            .frame(width: 310)
         }
         .onChange(of: fieldFocused) { focused in
             if editing && !focused { commitEdit() }
