@@ -919,6 +919,7 @@ struct Dashboard: View {
     @State private var exportSessions = false
     @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @AppStorage("timerMode") private var timerMode = "block"
+    @AppStorage("showBlockTimer") private var showBlockTimer = true
     @AppStorage("settingsStyle") private var settingsStyle = "popup"
     @State private var showSettings = false
     @State private var showLayoutControls = false
@@ -935,7 +936,10 @@ struct Dashboard: View {
     private var previewBlocklist: Bool {
         CommandLine.arguments.contains("--preview-blocklist") || CommandLine.arguments.contains("--export-blocklist")
     }
-    private var demoTimerMode: String { isDemo && previewPomodoro ? "pomodoro" : timerMode }
+    private var selectedTimerMode: String {
+        if isDemo && previewPomodoro { return "pomodoro" }
+        return showBlockTimer || store.running || store.startingBlock ? timerMode : "pomodoro"
+    }
     private var largeTimer: Bool { isDemo ? previewTimer : expanded }
     private var settingsAsOverlay: Bool { settingsStyle == "overlay" || (isDemo && previewSettings) }
     private var useLargeWindow: Bool {
@@ -964,7 +968,7 @@ struct Dashboard: View {
             switch page {
             case .timer:
                 if largeTimer {
-                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, timerMode: demoTimerMode,
+                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, timerMode: selectedTimerMode,
                               musicEnabled: (showSpotify || isDemo) && !previewPomodoro,
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
@@ -1044,8 +1048,10 @@ struct Dashboard: View {
                 .disabled(isDemo)
             }
             if page == .timer {
-                TimerModePicker(mode: Binding(get: { demoTimerMode }, set: { timerMode = $0 }))
-                    .disabled(isDemo || store.running || store.startingBlock || pomodoro.cycle.isActive)
+                if showBlockTimer {
+                    TimerModePicker(mode: Binding(get: { selectedTimerMode }, set: { timerMode = $0 }))
+                        .disabled(isDemo || store.running || store.startingBlock || pomodoro.cycle.isActive)
+                }
                 Button { showBlocklist = true } label: {
                     Image(systemName: "list.bullet.rectangle").frame(width: 20)
                 }
@@ -1263,6 +1269,12 @@ struct Dashboard: View {
             }
 
             settingsSection("Block") {
+                Toggle("Show Block timer", isOn: $showBlockTimer)
+                    .disabled(isDemo || store.running || store.startingBlock || pomodoro.cycle.isActive)
+                Text("Turn this off to show only Pomodoro. Pomodoro focus rounds still use your blocklist.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !isDemo && FocusBlock.touchIDConfigured {
                     FocusTouchIDSettings(disabled: store.running || store.startingBlock)
                 }
@@ -1287,7 +1299,7 @@ struct Dashboard: View {
                 .buttonHover()
                 Text(store.running
                      ? "Extra time is added to the end. A running block cannot be shortened from here."
-                     : "Start a block from the timer. You can add time while it is running.")
+                     : "You can add time once a block starts.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1370,7 +1382,7 @@ struct Dashboard: View {
     }
 
     private var showsPomodoro: Bool {
-        pomodoro.cycle.phase == .focus || (!store.running && (demoTimerMode == "pomodoro" || pomodoro.cycle.isActive))
+        pomodoro.cycle.phase == .focus || (!store.running && (selectedTimerMode == "pomodoro" || pomodoro.cycle.isActive))
     }
 
     @ViewBuilder private var compactTimer: some View {

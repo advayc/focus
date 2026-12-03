@@ -7,8 +7,8 @@
   <key>CFBundleName</key><string>Focus</string>
   <key>CFBundleIconFile</key><string>SelfControlIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.3.0</string>
-  <key>CFBundleVersion</key><string>6</string>
+  <key>CFBundleShortVersionString</key><string>1.4.0</string>
+  <key>CFBundleVersion</key><string>7</string>
   <key>NSAppleEventsUsageDescription</key><string>Allow Focus to show and control Spotify and Apple Music playback in Focus Mode.</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>

@@ -20,6 +20,8 @@ The v1.2.1 download predates notarization, so macOS may block it. Use a notarize
 
 Focus 1.3.0 cuts idle CPU by replacing display-link timers with one-second clocks, skipping unchanged block-status reads, scanning blocked windows less often, and dropping the Focus window’s SwiftUI tree when you close it. End-of-session sounds now include the rest of the macOS system catalog, and Settings includes a larger set of built-in dial themes.
 
+In Focus 1.4.0, turn off **Settings → Block → Show Block timer** to keep Pomodoro as the only timer mode. Pomodoro focus rounds still use your blocklist. You can also edit Pomodoro durations directly from the timer.
+
 If Touch ID is already enabled for sudo on your Mac, Focus can use it to start or extend a block. Test it under **Settings → Block**. Turn off **Use Touch ID for blocks** there to use the macOS administrator password prompt.
 
 macOS will ask for an administrator password the first time you start a block.
