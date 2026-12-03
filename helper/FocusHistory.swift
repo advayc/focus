@@ -30,11 +30,16 @@ struct FocusHistory: View {
     }
 
     private func periods(groups: [String]) -> [Period] {
-        let sessions = store.sessions.map { session in
+        let buckets = range.buckets(now: now)
+        let rangeStart = buckets[0].start
+        let rangeEnd = buckets[buckets.count - 1].end
+        let sessions = store.sessions.compactMap { session -> (group: String, start: Date, end: Date)? in
+            let stop = end(session)
+            guard session.start < rangeEnd, stop > rangeStart else { return nil }
             let group = groups.first { sameGroup($0, name(session)) } ?? "Focus session"
-            return (group: group, start: session.start, end: end(session))
+            return (group: group, start: session.start, end: stop)
         }
-        return range.buckets(now: now).map { bucket in
+        return buckets.map { bucket in
             var totals: [String: Double] = [:]
             for session in sessions where session.end > bucket.start && session.start < bucket.end {
                 let seconds = min(session.end, bucket.end).timeIntervalSince(max(session.start, bucket.start))

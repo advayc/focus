@@ -57,9 +57,11 @@ enum SessionFinish {
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         let work = DispatchWorkItem {
             withAnimation(.easeIn(duration: 0.22)) { state.appeared = false }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                guard !state.appeared else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak panel] in
+                guard let panel, self.panel === panel, !state.appeared else { return }
                 panel.orderOut(nil)
+                self.panel = nil
+                hideWork = nil
             }
         }
         hideWork = work

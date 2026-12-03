@@ -108,14 +108,14 @@ enum FocusBlock {
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
         let status = try JSONDecoder().decode(FocusStatus.self, from: data)
         return BlockState(running: status.running, end: status.end.map { Date(timeIntervalSince1970: $0) },
-                          approvalID: status.approvalID, approvedStop: status.approvedStop == true)
+                          approvalID: status.approvalID, approvedStop: status.approvedStop == true, apps: status.apps)
     }
 
-    static func activeAppIdentifiers() -> Set<String> {
-        guard let data = try? Data(contentsOf: statusURL), let status = try? JSONDecoder().decode(FocusStatus.self, from: data),
-              status.running, status.end.map({ $0 > Date().timeIntervalSince1970 }) ?? true else { return [] }
-        let apps = Set(status.apps + load().apps)
-        return Set(apps.map { bundleIdentifier(for: $0).lowercased() }).subtracting(protectedApps)
+    static func appIdentifiers(for apps: [String]) -> Set<String> {
+        Set(Set(apps + load().apps).compactMap { app in
+            let identifier = bundleIdentifier(for: app).lowercased()
+            return identifier.isEmpty || protectedApps.contains(identifier) ? nil : identifier
+        })
     }
 
     @MainActor static func start(minutes: Int, approval: FocusApprovalTicket? = nil) async throws {

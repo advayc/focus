@@ -422,7 +422,14 @@ fn pf_specs(entries: &[Entry], allowlist: bool, resolver: &dyn Fn(&str) -> Vec<S
             }
             continue;
         }
-        let addresses = resolutions.entry(entry.host.as_str()).or_insert_with(|| resolver(&entry.host));
+        let addresses = resolutions.entry(entry.host.as_str()).or_insert_with(|| {
+            let mut addresses = resolver(&entry.host);
+            // DNS can rotate the order of identical answers. Keep the rendered rules
+            // stable so a reorder won't reload PF or kill existing connections.
+            addresses.sort_unstable();
+            addresses.dedup();
+            addresses
+        });
         for address in addresses {
             if forbidden_host(address) || !is_ip(address) {
                 continue;
@@ -696,5 +703,13 @@ mod tests {
         });
         assert_eq!(calls.get(), 1);
         assert_eq!(specs.iter().map(|spec| spec.port).collect::<Vec<_>>(), (8000..8010).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reordered_dns_answers_produce_the_same_plan() {
+        let list = Blocklist { entries: vec!["example.com".into()], ..Blocklist::default() };
+        let first = plan(&list, &|_| vec!["203.0.113.10".into(), "203.0.113.20".into()]).unwrap();
+        let second = plan(&list, &|_| vec!["203.0.113.20".into(), "203.0.113.10".into(), "203.0.113.10".into()]).unwrap();
+        assert_eq!(first, second);
     }
 }

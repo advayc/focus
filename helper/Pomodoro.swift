@@ -698,8 +698,6 @@ struct PomodoroPanel: View {
 
                 PomodoroProgress(cycle: cycle, rounds: roundCount, color: FocusThemeColor.color(dialColor))
                     .padding(.top, large ? 2 : 0)
-
-                toolsRow
             }
             .padding(.horizontal, large ? 24 : 16)
             .padding(.vertical, large ? 10 : 4)
@@ -715,10 +713,18 @@ struct PomodoroPanel: View {
                     SessionGroupButton(store: store, session: session)
                 }
                 .padding(.top, 2)
-                BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
+                BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) },
+                                  custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID) {
+                    timerTools
+                }
             } else {
-                breakOrStartControls
-                    .padding(.top, large ? 2 : 0)
+                BlockGroupPicker(store: store, style: .caption)
+                    .disabled(store.startingBlock)
+                HStack(spacing: 8) {
+                    breakOrStartControls
+                    timerTools
+                }
+                .padding(.top, large ? 2 : 0)
             }
             if cycle.isActive && cycle.standaloneBreak != true {
                 Button("End Cycle") { pomodoro.stop() }
@@ -789,31 +795,26 @@ struct PomodoroPanel: View {
         }
     }
 
-    private var toolsRow: some View {
-        HStack(spacing: 10) {
-            if focusSession == nil {
-                BlockGroupPicker(store: store, style: .caption)
-                    .disabled(store.startingBlock)
-            }
-            Spacer(minLength: 0)
+    private var timerTools: some View {
+        HStack(spacing: 8) {
             Button {
                 display = display == .digits ? .dial : .digits
             } label: {
                 Image(systemName: display == .digits ? "timer" : "number")
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16)
             }
             .accessibilityLabel(display == .digits ? "Switch to dial" : "Switch to digits")
             .help(display == .digits ? "Switch to dial" : "Switch to digits")
             Button { editing.toggle() } label: {
                 Image(systemName: "slider.horizontal.3")
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16)
             }
             .accessibilityLabel("Pomodoro settings")
             .help("Pomodoro settings")
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
-        .frame(maxWidth: large ? 360 : 300)
+        .fixedSize()
     }
 
     @ViewBuilder private var breakOrStartControls: some View {

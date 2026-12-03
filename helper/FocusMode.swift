@@ -163,15 +163,35 @@ struct BlockGroupPicker: View {
     }
 }
 
-struct BlockTimeControls: View {
-    var disabled = false
+struct BlockTimeControls<AdditionalActions: View>: View {
+    var disabled: Bool
     let extend: (Int) -> Void
     let custom: () -> Void
-    var approvalID: String? = nil
+    var approvalID: String?
+    let additionalActions: () -> AdditionalActions
+
+    init(disabled: Bool = false, extend: @escaping (Int) -> Void, custom: @escaping () -> Void,
+         approvalID: String? = nil, @ViewBuilder additionalActions: @escaping () -> AdditionalActions = { EmptyView() }) {
+        self.disabled = disabled
+        self.extend = extend
+        self.custom = custom
+        self.approvalID = approvalID
+        self.additionalActions = additionalActions
+    }
 
     var body: some View {
         VStack(spacing: 8) {
-            extensionButtons
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    extensionButtons
+                    additionalActions()
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                VStack(spacing: 8) {
+                    extensionButtons
+                    additionalActions()
+                }
+            }
             if let approvalID {
                 FocusApprovalButton(id: approvalID)
                     .disabled(disabled)

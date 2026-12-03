@@ -235,10 +235,13 @@ fn daemon() -> Result<(), String> {
         common_subdomains: session.common_subdomains,
     };
     let built = plan(&list, &resolve_host)?;
-    let previous_token = session.pf_token.clone();
-    apply(&mut session, &built, false)?;
-    if session.pf_token != previous_token {
-        write_session(&session)?;
+    // An app-only block has no system network files to maintain after starting.
+    if !session.entries.is_empty() || session.allowlist {
+        let previous_token = session.pf_token.clone();
+        apply(&mut session, &built, false)?;
+        if session.pf_token != previous_token {
+            write_session(&session)?;
+        }
     }
     write_status(&session, true, &built.apps, false)?;
     Ok(())

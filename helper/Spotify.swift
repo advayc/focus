@@ -954,21 +954,8 @@ struct SpotifyPanel: View {
                 showLyrics = true
             }
         }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
-            guard active, connected, !isDemo else { return }
-            if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
-                controller.apply(notice, from: .spotify)
-            } else {
-                controller.requestRefresh()
-            }
-        }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.changes)) { applyMusicNotice($0) }
-        .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.iTunesChanges)) { applyMusicNotice($0) }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
-            guard active, connected, !isDemo else { return }
-            let id = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            guard id == controller.source.identifier else { return }
-            Task { await controller.refresh() }
+        .background {
+            if activity == 2 { playbackEvents }
         }
         .sheet(isPresented: $showQueue) { SpotifyQueueSheet(controller: controller, isDemo: isDemo) }
         .sheet(isPresented: $showSpotifyAccount) {
@@ -978,6 +965,24 @@ struct SpotifyPanel: View {
             guard !isDemo else { return }
             showSpotifyAccount = true
         }
+    }
+
+    private var playbackEvents: some View {
+        Color.clear
+            .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
+                if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
+                    controller.apply(notice, from: .spotify)
+                } else {
+                    controller.requestRefresh()
+                }
+            }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.changes)) { applyMusicNotice($0) }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.iTunesChanges)) { applyMusicNotice($0) }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
+                let id = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                guard id == controller.source.identifier else { return }
+                Task { await controller.refresh() }
+            }
     }
 
     private var panelContent: some View {

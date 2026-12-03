@@ -24,6 +24,7 @@ struct BlockState: Equatable {
     var end: Date?
     var approvalID: String? = nil
     var approvedStop = false
+    var apps: [String] = []
 
     func isActive(at now: Date) -> Bool {
         running && (end.map { $0 > now } ?? true)
@@ -163,9 +164,9 @@ struct StatisticsSummary {
 }
 
 final class Store: ObservableObject {
-    @Published var sessions: [Session] = []
+    @Published var sessions: [Session] = [] { didSet { cachedGroups = nil } }
     @Published var nextName = ""
-    @Published var storedGroups: [String] = []
+    @Published var storedGroups: [String] = [] { didSet { cachedGroups = nil } }
     @Published var groupColors: [String: Int] = [:]
     @Published var customColors: [String: String] = [:]
     private var importedGroupFiles: Set<String> = []
@@ -179,14 +180,35 @@ final class Store: ObservableObject {
     private var directoryWatchers: [DispatchSourceFileSystemObject] = []
     private var monitoring = false
     private var archiveHealthy = true
-    private var lastBlock: BlockState?
-    private var lastStatusRevision: (mtime: TimeInterval, size: Int)?
+    private var cachedGroups: [String]?
+    private var lastStatus: (revision: FileRevision?, block: BlockState?)?
+    private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?)?
     var onSessionStarted: ((UUID) -> Void)?
     var onSessionEnded: ((Session) -> Void)?
     var onApprovedStop: (() -> Void)?
+    var onBlockedAppsChanged: ((Set<String>, Date?) -> Void)?
+
+    private struct FileRevision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        }
+    }
+
     let archiveURL: URL
     init(archiveURL: URL? = nil, startTimer: Bool = true) {
-        self.archiveURL = archiveURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Focus Ledger/sessions.json")
+        self.archiveURL = archiveURL ?? FocusBlock.supportURL.appendingPathComponent("sessions.json")
         if FileManager.default.fileExists(atPath: self.archiveURL.path) {
             do {
                 let data = try Data(contentsOf: self.archiveURL)
@@ -284,7 +306,7 @@ final class Store: ObservableObject {
             guard let self else { return }
             self.statusTimer = nil
             if !watching { self.watchDirectories() }
-            self.poll()
+            self.poll(importGroups: !watching, processIncoming: !watching)
         }
         timer.tolerance = FocusIdle.timerTolerance(until: nextCheck)
         RunLoop.main.add(timer, forMode: .common)
@@ -349,55 +371,60 @@ final class Store: ObservableObject {
         if importGroups { importLegacyGroups() }
         if processIncoming { processCommands() }
         do {
-            if let cached = cachedBlockIfUnchanged() {
-                if cached.approvedStop && sessions.contains(where: { $0.actualEnd == nil }) { onApprovedStop?() }
-                if cached.isActive(at: now) {
-                    updateApprovalID(cached.approvalID)
-                    scheduleStatusCheck(deadline: cached.end)
-                    return
-                }
-                apply(cached, now: now)
-                updateApprovalID(nil)
-                scheduleStatusCheck()
-                return
+            // Sample the identity before reading so an atomic replacement during the read
+            // cannot leave the cache keyed to a newer file than the data it contains.
+            let revision = FileRevision(FocusBlock.statusURL)
+            let unchanged = lastStatus.map { $0.revision == revision } ?? false
+            let block: BlockState?
+            if unchanged {
+                block = lastStatus?.block
+            } else {
+                block = try FocusBlock.readStatus()
+                lastStatus = (revision, block)
             }
-            let block = try FocusBlock.readStatus()
-            rememberStatusRevision()
-            lastBlock = block
             if let block {
+                let active = block.isActive(at: now)
                 if block.approvedStop && sessions.contains(where: { $0.actualEnd == nil }) { onApprovedStop?() }
-                apply(block, now: now)
-                updateApprovalID(block.isActive(at: now) ? block.approvalID : nil)
-                scheduleStatusCheck(deadline: block.isActive(at: now) ? block.end : nil)
+                if !unchanged || (running && !active) { apply(block, now: now) }
+                updateApprovalID(active ? block.approvalID : nil)
+                scheduleStatusCheck(deadline: active ? block.end : nil)
+                updateBlockedApps(active ? block : nil)
             } else {
                 scheduleStatusCheck()
                 updateApprovalID(nil)
                 if status != "Ready for your next block" { status = "Ready for your next block" }
                 setRunning(false)
+                updateBlockedApps(nil)
             }
         } catch {
-            lastBlock = nil
-            lastStatusRevision = nil
+            lastStatus = nil
             scheduleStatusCheck(retry: true)
-            status = "Connection unavailable"
-            readError = "Could not read the block status. History is preserved; tracking will retry."
+            if status != "Connection unavailable" { status = "Connection unavailable" }
+            let message = "Could not read the block status. History is preserved; tracking will retry."
+            if readError != message { readError = message }
         }
     }
 
-    private func cachedBlockIfUnchanged() -> BlockState? {
-        guard let lastBlock, let lastStatusRevision else { return nil }
-        let attributes = (try? FileManager.default.attributesOfItem(atPath: FocusBlock.statusURL.path)) ?? [:]
-        let mtime = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let size = attributes[.size] as? Int ?? -1
-        guard lastStatusRevision.mtime == mtime, lastStatusRevision.size == size else { return nil }
-        return lastBlock
-    }
-
-    private func rememberStatusRevision() {
-        let attributes = (try? FileManager.default.attributesOfItem(atPath: FocusBlock.statusURL.path)) ?? [:]
-        let mtime = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let size = attributes[.size] as? Int ?? -1
-        lastStatusRevision = (mtime, size)
+    private func updateBlockedApps(_ block: BlockState?) {
+        guard let onBlockedAppsChanged else { return }
+        guard let block else {
+            let wasBlockingApps = appRules?.identifiers.isEmpty == false
+            appRules = nil
+            if wasBlockingApps { onBlockedAppsChanged([], nil) }
+            return
+        }
+        let revision = FileRevision(FocusBlock.blocklistURL)
+        let previous = appRules
+        let identifiers: Set<String>
+        if let previous, previous.revision == revision, previous.apps == block.apps {
+            identifiers = previous.identifiers
+        } else {
+            identifiers = FocusBlock.appIdentifiers(for: block.apps)
+        }
+        appRules = (revision, block.apps, identifiers, block.end)
+        if identifiers != (previous?.identifiers ?? []) || (!identifiers.isEmpty && block.end != previous?.end) {
+            onBlockedAppsChanged(identifiers, block.end)
+        }
     }
     private func updateApprovalID(_ id: String?) {
         guard id != activeApprovalID else { return }
@@ -407,7 +434,6 @@ final class Store: ObservableObject {
     private func setRunning(_ next: Bool) {
         guard running != next else { return }
         running = next
-        Task { @MainActor in BlockedAppOverlay.shared.refresh() }
     }
 
     func apply(_ block: BlockState, now: Date) {
@@ -479,12 +505,18 @@ final class Store: ObservableObject {
         }
     }
     func groups() -> [String] {
+        if let cachedGroups { return cachedGroups }
+        var seen = Set<String>()
         var result: [String] = []
-        for rawName in storedGroups + sessions.map({ $0.name }) {
-            guard let name = try? validatedGroupName(rawName) else { continue }
+        func include(_ rawName: String) {
+            guard seen.insert(rawName).inserted, let name = try? validatedGroupName(rawName) else { return }
             if !result.contains(where: { sameGroup($0, name) }) { result.append(name) }
         }
-        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        storedGroups.forEach(include)
+        for session in sessions { include(session.name) }
+        result.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        cachedGroups = result
+        return result
     }
     func addGroup(_ input: String, color: Color? = nil) throws {
         let name = try validatedGroupName(input)
@@ -1552,6 +1584,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var spotifyWindowPosition = "right"
     private var spotifySideLyrics = false
     private var compactFrame: NSRect?
+    private var closedFrame: NSRect?
     var statusItem: NSStatusItem?
     static let reopenNotification = Notification.Name("local.controltrack.tracker.reopen")
     private var showWindowObserver: NSObjectProtocol?
@@ -1600,6 +1633,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.titlebarAppearsTransparent = true
         if isDemo { window.appearance = NSAppearance(named: .darkAqua) }
+        if let closedFrame {
+            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(closedFrame) }) {
+                window.setFrame(closedFrame, display: false)
+            } else {
+                largeWindow = false
+                spotifyWindow = false
+                spotifySideLyrics = false
+                compactFrame = nil
+            }
+        }
         if CommandLine.arguments.contains("--retina"),
            let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor }) {
             window.setFrame(screen.visibleFrame.insetBy(dx: 44, dy: 44), display: false)
@@ -1621,8 +1664,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.setActivationPolicy(.accessory)
         if !isDemo {
             BlockedAppOverlay.shared.store = store
-            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in BlockedAppOverlay.shared.refresh(activation: true) }
+            store.onBlockedAppsChanged = { identifiers, end in
+                MainActor.assumeIsolated { BlockedAppOverlay.shared.configure(identifiers: identifiers, end: end) }
             }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.autosaveName = NSStatusItem.AutosaveName("SelfControlTracker")
@@ -1634,10 +1677,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.button?.target = self
             item.button?.action = #selector(toggleWindow)
             statusItem = item
-            store.onSessionStarted = { [weak self] _ in
-                NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSessionStarted"), object: nil)
-                self?.showWindow()
-            }
             showWindowObserver = NotificationCenter.default.addObserver(forName: Notification.Name("FocusShowWindow"), object: nil, queue: .main) { [weak self] _ in
                 self?.showWindow()
             }
@@ -1648,6 +1687,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             store.onApprovedStop = { [weak self] in self?.pomodoro.stop() }
             store.startMonitoring()
+            // A block restored at login should keep Focus in the menu bar.
+            store.onSessionStarted = { [weak self] _ in
+                NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSessionStarted"), object: nil)
+                self?.showWindow()
+            }
             store.onSessionEnded = { [weak self] session in
                 guard let self, !self.pomodoro.cycle.isActive else { return }
                 SessionFinish.announce(title: SessionFinish.hudTitle(sessionName: session.name), playSound: true)
@@ -1660,7 +1704,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 do { return try FocusBlock.readStatus()?.isActive(at: .now) != true }
                 catch { return false }
             }
-            if store.running { showWindow() }
         }
         if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.askForSubject(UUID()) } }
         if CommandLine.arguments.contains("--preview-finish") {
@@ -1723,7 +1766,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func showWindow() {
         if window == nil { createDashboard() }
-        else if window.contentView == nil { attachDashboard() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         setWindowVisible(true)
@@ -1734,7 +1776,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     private func resizeWindow(large: Bool, showsSpotify: Bool, position: String, centerLyrics: Bool) {
-        guard !window.styleMask.contains(.fullScreen) else { return }
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
         let showsSpotify = showsSpotify && !large
         let sideLyrics = showsSpotify && position == "center" && centerLyrics
         let targetCentered = showsSpotify && position == "center"
@@ -1781,6 +1823,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window, notification.object as? NSWindow === window else { return }
         let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
         setWindowVisible(visible)
     }
@@ -1914,8 +1957,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let window, notification.object as? NSWindow === window else { return }
         setWindowVisible(false)
-        if !isDemo { window.contentView = nil }
+        if !isDemo {
+            if window.styleMask.contains(.fullScreen) {
+                closedFrame = compactFrame
+                largeWindow = false
+                spotifyWindow = false
+                spotifySideLyrics = false
+            } else {
+                closedFrame = window.frame
+            }
+            windowState.resize = nil
+            window.contentView = nil
+            self.window = nil
+        }
         NSApp.setActivationPolicy(.accessory)
     }
 }
@@ -2199,10 +2255,8 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(abs(aligned.origin.x - 10.5) < 0.001 && abs(aligned.origin.y - 20.5) < 0.001)
     precondition(OverlayGeometry.cornerRadius(for: NSRect(x: 0, y: 0, width: 1440, height: 900), screens: [NSRect(x: 0, y: 0, width: 1440, height: 900)]) == 0)
     precondition(OverlayGeometry.cornerRadius(for: NSRect(x: 80, y: 80, width: 800, height: 500), screens: [NSRect(x: 0, y: 0, width: 1440, height: 900)]) > 0)
-    let kept = OverlayGeometry.outermost([(1, NSRect(x: 0, y: 0, width: 800, height: 600)), (2, NSRect(x: 0, y: 40, width: 800, height: 560))])
-    precondition(kept.contains(1) && kept.count == 1)
-    let sideBySide = OverlayGeometry.outermost([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 400, height: 400))])
-    precondition(sideBySide.count == 2)
+    let nested = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 800, height: 600)), (2, NSRect(x: 0, y: 40, width: 800, height: 560))])
+    precondition(nested?.0 == 1)
     let primary = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 900, height: 700))])
     precondition(primary?.0 == 2)
     precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0).offsetX == 0)
