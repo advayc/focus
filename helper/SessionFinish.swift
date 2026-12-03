@@ -50,7 +50,7 @@ enum SessionFinish {
         panel.alphaValue = 1
         panel.orderFrontRegardless()
         DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+            withAnimation(.easeOut(duration: 0.2)) {
                 state.appeared = true
             }
         }
@@ -150,31 +150,27 @@ private struct SessionFinishHUDView: View {
     @ObservedObject var state: FinishState
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(Color(red: 0.32, green: 0.86, blue: 0.48))
-                .shadow(color: Color(red: 0.32, green: 0.86, blue: 0.48).opacity(0.7), radius: 8)
+        let corner = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let success = Color(red: 0.57, green: 0.84, blue: 0.68)
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(success)
+                .frame(width: 24, height: 24)
+                .background(success.opacity(0.13), in: Circle())
+                .accessibilityHidden(true)
             Text(state.title)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Color(white: 0.95))
                 .lineLimit(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.black.opacity(0.48))
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color(red: 0.32, green: 0.86, blue: 0.48).opacity(0.42), lineWidth: 1)
-            }
-        )
-        .shadow(color: Color(red: 0.18, green: 0.72, blue: 0.36).opacity(0.4), radius: 18, y: 4)
-        .padding(20)
-        .scaleEffect(state.appeared ? 1 : 0.86)
+        .background(Color(red: 0.11, green: 0.12, blue: 0.13), in: corner)
+        .overlay { corner.strokeBorder(.white.opacity(0.13), lineWidth: 1) }
+        .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+        .padding(12)
+        .offset(y: state.appeared ? 0 : 5)
         .opacity(state.appeared ? 1 : 0)
         .fixedSize()
     }
