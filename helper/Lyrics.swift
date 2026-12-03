@@ -167,7 +167,9 @@ enum LyricsCatalog {
     private static func store(_ document: LyricDocument?, for key: String) {
         guard let document else { return }
         memoryLock.lock()
-        if memory.count > 24 { memory.removeAll() }
+        if memory.count >= FocusIdle.lyricsCacheLimit, memory[key] == nil {
+            if let oldest = memory.keys.first { memory.removeValue(forKey: oldest) }
+        }
         memory[key] = document
         memoryLock.unlock()
     }

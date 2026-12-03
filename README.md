@@ -18,6 +18,8 @@ Focus requires macOS 13 or later. For a notarized release, open [Focus.dmg](http
 
 The v1.2.1 download predates notarization, so macOS may block it. Use a notarized release for a normal install.
 
+Focus 1.3.0 cuts idle CPU by replacing display-link timers with one-second clocks, skipping unchanged block-status reads, scanning blocked windows less often, and dropping the Focus window’s SwiftUI tree when you close it. End-of-session sounds now include the rest of the macOS system catalog, and Settings includes a larger set of built-in dial themes.
+
 If Touch ID is already enabled for sudo on your Mac, Focus can use it to start or extend a block. Test it under **Settings → Block**. Turn off **Use Touch ID for blocks** there to use the macOS administrator password prompt.
 
 macOS will ask for an administrator password the first time you start a block.
@@ -78,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.s
 2. Choose a duration, start the block, and name your session. macOS will ask for an administrator password to install the blocking rules.
 3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify and Apple Music controls. Lyrics work with either player. The Spotify queue can add the current song or a song you already played, and you can reorder Up Next with ⌘↑ and ⌘↓ or a right-click. Reauthorize Spotify once if you signed in before queue editing.
 
-Choose **Pomodoro** in the timer toolbar for a dedicated countdown. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound. Focus rounds use regular blocking. Breaks are unblocked.
+Choose **Pomodoro** in the timer toolbar for a dedicated countdown. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound (quiet, bright, and classic macOS system sounds). Focus rounds use regular blocking. Breaks are unblocked.
 
 Focus blocks websites using macOS hosts and packet-filter rules and closes blocked apps during the session. The block survives a restart and ends when the timer expires; it cannot be stopped early from the app. You can extend it if you need more time.
 

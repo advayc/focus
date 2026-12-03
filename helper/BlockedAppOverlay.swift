@@ -150,6 +150,14 @@ enum BlockedAppFeedback {
         if trackedPID != app.processIdentifier || activation {
             followUntil = now + 0.5
         }
+        if !activation,
+           trackedPID == app.processIdentifier,
+           now >= followUntil,
+           now - lastScan < FocusIdle.overlayIdleInterval,
+           !panels.isEmpty {
+            startTracking()
+            return
+        }
         trackedPID = app.processIdentifier
         lastScan = now
         let pid = Int(app.processIdentifier)
@@ -193,11 +201,11 @@ enum BlockedAppFeedback {
         trackingTimer?.invalidate()
         // Mouse and workspace events drive interactive updates. The slower fallback catches
         // keyboard-driven and programmatic window changes without Accessibility permission.
-        let interval = ProcessInfo.processInfo.systemUptime < followUntil ? 0.1 : 1.0
+        let interval = ProcessInfo.processInfo.systemUptime < followUntil ? FocusIdle.overlayFollowInterval : FocusIdle.overlayIdleInterval
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.refresh(recheckBlock: false) }
         }
-        timer.tolerance = interval * 0.1
+        timer.tolerance = min(0.6, interval * 0.25)
         RunLoop.main.add(timer, forMode: .common)
         trackingTimer = timer
         if dragMonitor == nil {
@@ -435,8 +443,8 @@ private struct BlockedAppMessage: View {
                 .font(.system(size: compact ? 16 : 20, weight: .semibold))
             if let session {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(countdownText(session.plannedEnd.timeIntervalSince(context.date)))
+                    FocusCountdown(active: true) { date in
+                        Text(countdownText(session.plannedEnd.timeIntervalSince(date)))
                             .font(.system(size: compact ? 18 : 22, weight: .medium).monospacedDigit())
                             .foregroundStyle(accent ?? .white)
                     }

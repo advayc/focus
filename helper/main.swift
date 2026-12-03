@@ -19,7 +19,7 @@ struct Archive: Codable {
     var groupColors: [String: Int]? = nil
     var customColors: [String: String]? = nil
 }
-struct BlockState {
+struct BlockState: Equatable {
     var running: Bool
     var end: Date?
     var approvalID: String? = nil
@@ -179,6 +179,8 @@ final class Store: ObservableObject {
     private var directoryWatchers: [DispatchSourceFileSystemObject] = []
     private var monitoring = false
     private var archiveHealthy = true
+    private var lastBlock: BlockState?
+    private var lastStatusRevision: (mtime: TimeInterval, size: Int)?
     var onSessionStarted: ((UUID) -> Void)?
     var onSessionEnded: ((Session) -> Void)?
     var onApprovedStop: (() -> Void)?
@@ -236,7 +238,7 @@ final class Store: ObservableObject {
         guard !monitoring else { return }
         monitoring = true
         watchDirectories()
-        poll()
+        poll(importGroups: true, processIncoming: true)
     }
 
     private func watchDirectories() {
@@ -255,7 +257,14 @@ final class Store: ObservableObject {
                 if !source.data.intersection([.rename, .delete, .revoke]).isEmpty {
                     self.watchDirectories()
                 }
-                self.poll()
+                let path = directory.path
+                if path == self.groupDirectory.path {
+                    self.poll(importGroups: true)
+                } else if path == self.commandDirectory.path {
+                    self.poll(processIncoming: true)
+                } else {
+                    self.poll()
+                }
             }
             source.resume()
             return source
@@ -265,7 +274,7 @@ final class Store: ObservableObject {
     private func scheduleStatusCheck(deadline: Date? = nil, retry: Bool = false) {
         guard monitoring else { return }
         let watching = directoryWatchers.count == Set([FocusBlock.supportURL, groupDirectory, commandDirectory]).count
-        let retryDate = retry || !watching ? Date().addingTimeInterval(5) : nil
+        let retryDate = retry || !watching ? Date().addingTimeInterval(FocusIdle.statusRetryInterval) : nil
         let nextCheck = [deadline, retryDate].compactMap { $0 }.min()
         if statusTimer?.fireDate == nextCheck { return }
         statusTimer?.invalidate()
@@ -277,7 +286,7 @@ final class Store: ObservableObject {
             if !watching { self.watchDirectories() }
             self.poll()
         }
-        timer.tolerance = 0.25
+        timer.tolerance = FocusIdle.timerTolerance(until: nextCheck)
         RunLoop.main.add(timer, forMode: .common)
         statusTimer = timer
     }
@@ -335,12 +344,26 @@ final class Store: ObservableObject {
             }
         }
     }
-    func poll(now: Date = Date()) {
+    func poll(now: Date = Date(), importGroups: Bool = false, processIncoming: Bool = false) {
         guard archiveHealthy else { return }
-        importLegacyGroups()
-        processCommands()
+        if importGroups { importLegacyGroups() }
+        if processIncoming { processCommands() }
         do {
+            if let cached = cachedBlockIfUnchanged() {
+                if cached.approvedStop && sessions.contains(where: { $0.actualEnd == nil }) { onApprovedStop?() }
+                if cached.isActive(at: now) {
+                    updateApprovalID(cached.approvalID)
+                    scheduleStatusCheck(deadline: cached.end)
+                    return
+                }
+                apply(cached, now: now)
+                updateApprovalID(nil)
+                scheduleStatusCheck()
+                return
+            }
             let block = try FocusBlock.readStatus()
+            rememberStatusRevision()
+            lastBlock = block
             if let block {
                 if block.approvedStop && sessions.contains(where: { $0.actualEnd == nil }) { onApprovedStop?() }
                 apply(block, now: now)
@@ -350,26 +373,49 @@ final class Store: ObservableObject {
                 scheduleStatusCheck()
                 updateApprovalID(nil)
                 if status != "Ready for your next block" { status = "Ready for your next block" }
-                if running { running = false }
+                setRunning(false)
             }
-            Task { @MainActor in BlockedAppOverlay.shared.refresh() }
         } catch {
+            lastBlock = nil
+            lastStatusRevision = nil
             scheduleStatusCheck(retry: true)
             status = "Connection unavailable"
             readError = "Could not read the block status. History is preserved; tracking will retry."
         }
+    }
+
+    private func cachedBlockIfUnchanged() -> BlockState? {
+        guard let lastBlock, let lastStatusRevision else { return nil }
+        let attributes = (try? FileManager.default.attributesOfItem(atPath: FocusBlock.statusURL.path)) ?? [:]
+        let mtime = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = attributes[.size] as? Int ?? -1
+        guard lastStatusRevision.mtime == mtime, lastStatusRevision.size == size else { return nil }
+        return lastBlock
+    }
+
+    private func rememberStatusRevision() {
+        let attributes = (try? FileManager.default.attributesOfItem(atPath: FocusBlock.statusURL.path)) ?? [:]
+        let mtime = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = attributes[.size] as? Int ?? -1
+        lastStatusRevision = (mtime, size)
     }
     private func updateApprovalID(_ id: String?) {
         guard id != activeApprovalID else { return }
         activeApprovalID = id
         Task { @MainActor in FocusApproval.shared.reconcile(id: id) }
     }
+    private func setRunning(_ next: Bool) {
+        guard running != next else { return }
+        running = next
+        Task { @MainActor in BlockedAppOverlay.shared.refresh() }
+    }
+
     func apply(_ block: BlockState, now: Date) {
         guard archiveHealthy else { return }
         if readError != nil { readError = nil }
         if block.isActive(at: now) {
             guard let end = block.end else { status = "Waiting for the block to finish"; return }
-            if !running { running = true }
+            setRunning(true)
             if status != "Block in progress" { status = "Block in progress" }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 if sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
@@ -382,7 +428,7 @@ final class Store: ObservableObject {
                 onSessionStarted?(session.id)
             }
         } else {
-            if running { running = false }
+            setRunning(false)
             if status != "Ready for your next block" { status = "Ready for your next block" }
             var ended: Session?
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
@@ -907,8 +953,8 @@ struct Dashboard: View {
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
             case .history:
-                TimelineView(.animation(minimumInterval: 30, paused: !store.running || !windowState.visible)) { context in
-                    FocusHistory(store: store, isDemo: isDemo, now: max(context.date, Date()), editGroup: editGroup,
+                FocusCountdown(active: store.running && windowState.visible, interval: FocusIdle.historyInterval) { date in
+                    FocusHistory(store: store, isDemo: isDemo, now: max(date, Date()), editGroup: editGroup,
                                  deleteGroup: deleteGroup, range: $range, selected: $selectedPeriod, groupFilter: $groupFilter)
                 }
             case .groups:
@@ -1376,7 +1422,7 @@ struct Dashboard: View {
     }
 
     private var compactTimerContent: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 16) {
             if showsPomodoro {
                 PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo, windowActive: windowState.visible)
             } else if store.running, let session = store.sessions.first(where: { $0.actualEnd == nil }) {
@@ -1386,8 +1432,8 @@ struct Dashboard: View {
                     SessionGroupButton(store: store, session: session)
                 }
                 .font(.callout).foregroundStyle(.secondary)
-                TimelineView(.animation(minimumInterval: 1, paused: !windowState.visible)) { context in
-                    let seconds = session.plannedEnd.timeIntervalSince(context.date)
+                FocusCountdown(active: windowState.visible) { date in
+                    let seconds = session.plannedEnd.timeIntervalSince(date)
                     Text(countdownText(seconds))
                         .font(.system(size: 42)).monospacedDigit().lineLimit(1)
                 }
@@ -1403,7 +1449,8 @@ struct Dashboard: View {
                 .buttonHover()
                 .padding(.top, 4)
         }
-        .padding(14)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -1522,13 +1569,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
            let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor }) {
             window.setFrame(screen.visibleFrame.insetBy(dx: 44, dy: 44), display: false)
         }
+        attachDashboard()
+        window.contentMinSize = NSSize(width: 360, height: 220)
+    }
+
+    private func attachDashboard() {
         let hostingView = NSHostingView(rootView: Dashboard(store: store, pomodoro: pomodoro, windowState: windowState, isDemo: isDemo, previewTimer: previewTimer))
         hostingView.sizingOptions = []
         windowState.resize = { [weak self] large, showsSpotify, position, centerLyrics in
             self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position, centerLyrics: centerLyrics)
         }
         window.contentView = hostingView
-        window.contentMinSize = NSSize(width: 360, height: 220)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1536,7 +1587,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !isDemo {
             BlockedAppOverlay.shared.store = store
             NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in BlockedAppOverlay.shared.refresh(activation: true, recheckBlock: false) }
+                Task { @MainActor in BlockedAppOverlay.shared.refresh(activation: true) }
             }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.autosaveName = NSStatusItem.AutosaveName("SelfControlTracker")
@@ -1635,6 +1686,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func showWindow() {
         if window == nil { createDashboard() }
+        else if window.contentView == nil { attachDashboard() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         setWindowVisible(true)
@@ -1829,6 +1881,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         setWindowVisible(false)
+        if !isDemo { window.contentView = nil }
         NSApp.setActivationPolicy(.accessory)
     }
 }
@@ -2130,6 +2183,8 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(FocusBlocklistInput.appName(for: "/tmp/Notes.app") == "Notes")
     PomodoroController.selfTest()
     FocusThemeCatalog.selfTest()
+    FocusIdle.selfTest()
+    PomodoroAlarm.selfTest()
     precondition(SessionFinish.hudTitle(sessionName: "Focus session") == "Session finished")
     precondition(SessionFinish.hudTitle(sessionName: "  ") == "Session finished")
     precondition(SessionFinish.hudTitle(sessionName: "Math") == "Math finished")
