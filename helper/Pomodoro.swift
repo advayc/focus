@@ -805,12 +805,14 @@ struct PomodoroPanel: View {
             }
             .accessibilityLabel(display == .digits ? "Switch to dial" : "Switch to digits")
             .help(display == .digits ? "Switch to dial" : "Switch to digits")
+            .buttonHover()
             Button { editing.toggle() } label: {
                 Image(systemName: "slider.horizontal.3")
                     .frame(width: 16)
             }
             .accessibilityLabel("Pomodoro settings")
             .help("Pomodoro settings")
+            .buttonHover()
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
