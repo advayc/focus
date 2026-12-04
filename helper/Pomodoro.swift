@@ -91,9 +91,12 @@ struct PomodoroCycle: Codable, Equatable {
     var standaloneBreak: Bool? = nil
     /// When the break ends, or when the cycle became ready for its next round.
     var breakEnd: Date?
+    /// Seconds left on a break that was paused. The break clock does not move until resume.
+    var pausedRemaining: TimeInterval? = nil
 
     var isActive: Bool { phase != .idle }
     var isBreakRunning: Bool { phase.isBreak && breakStart != nil && breakEnd != nil }
+    var isBreakPaused: Bool { phase.isBreak && pausedRemaining != nil }
 
     /// Within the current set: the round that is running, the one a break follows, or the next one to start.
     func round(of rounds: Int) -> Int {
@@ -143,15 +146,31 @@ struct PomodoroCycle: Codable, Equatable {
         breakEnd = now.addingTimeInterval(TimeInterval(minutes * 60))
     }
 
+    /// Freezes a running break. Focus rounds pause through the block service instead.
+    mutating func pauseBreak(now: Date) {
+        guard isBreakRunning, pausedRemaining == nil, let end = breakEnd, end > now else { return }
+        pausedRemaining = end.timeIntervalSince(now)
+    }
+
+    /// Continues a paused break with the same time remaining.
+    mutating func resumeBreak(now: Date) {
+        guard let remaining = pausedRemaining, let end = breakEnd, let start = breakStart else { return }
+        let shift = now.addingTimeInterval(remaining).timeIntervalSince(end)
+        breakStart = start.addingTimeInterval(shift)
+        breakEnd = end.addingTimeInterval(shift)
+        pausedRemaining = nil
+    }
+
     /// Returns true when a break finished.
     @discardableResult mutating func tick(now: Date) -> Bool {
-        guard isBreakRunning, let end = breakEnd, now >= end else { return false }
+        guard isBreakRunning, pausedRemaining == nil, let end = breakEnd, now >= end else { return false }
         skipBreak(now: end)
         return true
     }
 
     mutating func skipBreak(now: Date) {
         guard phase.isBreak else { return }
+        pausedRemaining = nil
         if standaloneBreak == true { stop(); return }
         phase = .ready
         breakStart = nil
@@ -229,6 +248,24 @@ final class PomodoroController: ObservableObject {
         if settings.autoStartFocus { startRound() }
     }
 
+    var isPaused: Bool {
+        if cycle.phase == .focus { return store.blockPaused }
+        return cycle.isBreakPaused
+    }
+
+    /// Pauses a focus round or a break so the countdown waits while you step away.
+    func togglePause() {
+        if cycle.phase == .focus {
+            store.toggleBlockPause()
+            return
+        }
+        guard cycle.phase.isBreak else { return }
+        update {
+            if $0.isBreakPaused { $0.resumeBreak(now: Date()) }
+            else { $0.pauseBreak(now: Date()) }
+        }
+    }
+
     func stop() {
         guard !store.startingBlock else { return }
         alarm.stop()
@@ -262,7 +299,7 @@ final class PomodoroController: ObservableObject {
     }
 
     private func scheduleBreakEnd() {
-        let end = cycle.isBreakRunning ? cycle.breakEnd : nil
+        let end = cycle.isBreakRunning && !cycle.isBreakPaused ? cycle.breakEnd : nil
         if ticker?.fireDate == end { return }
         ticker?.invalidate()
         ticker = nil
@@ -303,6 +340,7 @@ final class PomodoroController: ObservableObject {
         guard next != cycle else { return }
         cycle = next
         if runningObserver != nil { scheduleBreakEnd() }
+        store.onActivity?()
         guard persists else { return }
         if next.phase == .idle {
             defaults.removeObject(forKey: PomodoroSettings.Key.cycle)
@@ -359,6 +397,14 @@ final class PomodoroController: ObservableObject {
         cycle.startBreak(.longBreak, now: start, settings: manual)
         precondition(cycle.standaloneBreak == true && cycle.completed == 0)
         precondition(cycle.tick(now: start.addingTimeInterval(15 * 60)) && cycle.phase == .idle)
+        cycle.startBreak(.shortBreak, now: start, settings: settings)
+        cycle.pauseBreak(now: start.addingTimeInterval(60))
+        precondition(cycle.isBreakPaused && cycle.pausedRemaining == 4 * 60)
+        precondition(!cycle.tick(now: start.addingTimeInterval(10 * 60)) && cycle.phase == .shortBreak)
+        cycle.resumeBreak(now: start.addingTimeInterval(10 * 60))
+        precondition(!cycle.isBreakPaused && cycle.breakEnd == start.addingTimeInterval(14 * 60))
+        precondition(!cycle.tick(now: start.addingTimeInterval(13 * 60)))
+        precondition(cycle.tick(now: start.addingTimeInterval(14 * 60)) && cycle.phase == .idle)
         let legacy = Data(#"{"phase":"shortBreak","completed":1,"breakStart":0,"breakEnd":300}"#.utf8)
         let restored = try! JSONDecoder().decode(PomodoroCycle.self, from: legacy)
         precondition(restored.isBreakRunning && restored.standaloneBreak == nil)
@@ -675,17 +721,26 @@ struct PomodoroPanel: View {
                 if canChoosePhase {
                     PomodoroPhaseChooser(selection: phaseSelection, accent: dialAccent, compact: !large)
                 } else {
-                    Text(phaseTitle)
-                        .font(.caption.weight(.semibold))
-                        .tracking(0.4)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule(style: .continuous).fill(dialAccent.opacity(0.16)))
-                        .foregroundStyle(dialAccent)
+                    HStack(spacing: 6) {
+                        Circle().fill(dialAccent).frame(width: 6, height: 6)
+                        Text(phaseTitle)
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
+                    .overlay(Capsule(style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
                 }
 
                 Group {
-                    if let end {
+                    if phase == .focus, store.blockPaused, let end {
+                        let remaining = store.blockPausedRemaining
+                        let duration = start.map { end.timeIntervalSince($0) } ?? length
+                        clock(remaining: remaining, progress: min(1, remaining / max(1, duration)), editable: false)
+                    } else if let remaining = cycle.pausedRemaining, phase.isBreak {
+                        clock(remaining: remaining, progress: min(1, remaining / max(1, length)), editable: false)
+                    } else if let end {
                         FocusCountdown(active: windowActive) { date in
                             let remaining = max(0, end.timeIntervalSince(date))
                             let duration = start.map { end.timeIntervalSince($0) } ?? length
@@ -714,7 +769,8 @@ struct PomodoroPanel: View {
                 }
                 .padding(.top, 2)
                 BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) },
-                                  custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID) {
+                                  custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID,
+                                  paused: store.blockPaused, pause: disabled ? nil : { store.toggleBlockPause() }) {
                     timerTools
                 }
             } else {
@@ -722,6 +778,17 @@ struct PomodoroPanel: View {
                     .disabled(store.startingBlock)
                 HStack(spacing: 8) {
                     breakOrStartControls
+                    if cycle.isBreakRunning {
+                        Button { pomodoro.togglePause() } label: {
+                            Image(systemName: pomodoro.isPaused ? "play.fill" : "pause.fill")
+                                .frame(width: 16)
+                        }
+                        .accessibilityLabel(pomodoro.isPaused ? "Resume" : "Pause")
+                        .help(pomodoro.isPaused ? "Continue this break." : "Freeze this break while you step away. The countdown waits until you resume.")
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .buttonHover()
+                    }
                     timerTools
                 }
                 .padding(.top, large ? 2 : 0)
@@ -788,6 +855,9 @@ struct PomodoroPanel: View {
     private var roundCount: Int { min(max(rounds, 2), 8) }
 
     private var phaseTitle: String {
+        if pomodoro.isPaused {
+            return phase.isBreak ? "Break paused" : "Focus paused"
+        }
         switch phase {
         case .longBreak: return "Long Break"
         case .shortBreak: return "Short Break"
@@ -917,11 +987,13 @@ private struct PomodoroPhaseChooser: View {
     var compact: Bool
 
     var body: some View {
-        HStack(spacing: compact ? 6 : 8) {
+        HStack(spacing: 2) {
             chip("Focus", .focus)
             chip(compact ? "Short" : "Short Break", .shortBreak)
             chip(compact ? "Long" : "Long Break", .longBreak)
         }
+        .padding(3)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Pomodoro phase")
     }
@@ -933,20 +1005,24 @@ private struct PomodoroPhaseChooser: View {
         } label: {
             Text(title)
                 .font(.callout.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? contrast(on: accent) : Color.secondary)
                 .padding(.horizontal, compact ? 11 : 14)
                 .padding(.vertical, compact ? 6 : 8)
                 .frame(minWidth: compact ? 58 : 86)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(selected ? accent.opacity(0.18) : Color.primary.opacity(0.055))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(selected ? accent.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: 1)
-                )
+                .background {
+                    if selected {
+                        Capsule(style: .continuous).fill(accent)
+                    }
+                }
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityLabel(title)
+    }
+
+    private func contrast(on color: Color) -> Color {
+        let rgb = NSColor(color).usingColorSpace(.sRGB)
+        let luminance = (rgb?.redComponent ?? 0) * 0.2126 + (rgb?.greenComponent ?? 0) * 0.7152 + (rgb?.blueComponent ?? 0) * 0.0722
+        return luminance > 0.62 ? .black : .white
     }
 }

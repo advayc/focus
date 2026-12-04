@@ -25,7 +25,36 @@ enum FocusUpdate {
 
     static var canAutomaticallyUpdate: Bool {
         Bundle.main.bundleURL.resolvingSymlinksInPath().path == FocusInstall.installedApp.resolvingSymlinksInPath().path
-            && signingTeam(at: Bundle.main.bundleURL) != nil
+    }
+
+    /// Who signed a build. Ad-hoc releases have no team.
+    enum Trust: Equatable {
+        case adHoc
+        case team(String)
+    }
+
+    enum Decision: Equatable {
+        case accept
+        case reject(String)
+    }
+
+    /// A Developer ID build only accepts that same team, and only after Gatekeeper does.
+    /// An ad-hoc build can install the next ad-hoc release from this repository, or move up to a notarized one.
+    static func decide(current: Trust, update: Trust, gatekeeperAccepted: Bool) -> Decision {
+        switch (current, update) {
+        case (.adHoc, .adHoc):
+            return .accept
+        case (_, .team(let updateTeam)):
+            guard gatekeeperAccepted else {
+                return .reject("macOS did not accept this update. A signed update has to be notarized.")
+            }
+            if case .team(let currentTeam) = current, currentTeam != updateTeam {
+                return .reject("The update was signed by a different developer.")
+            }
+            return .accept
+        case (.team, .adHoc):
+            return .reject("This update is not signed by the same developer.")
+        }
     }
 
     @MainActor static func scheduleAutomaticCheck(canRestart: @escaping @MainActor () -> Bool) {
@@ -148,7 +177,7 @@ enum FocusUpdate {
               candidate.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.version else {
             throw FocusBlockError("The download does not match this Focus release.")
         }
-        try verifyUpdate(app, automatic: automatic)
+        try verifyUpdate(app)
         let installer = Bundle.main.url(forResource: "install-app", withExtension: "sh")
             ?? app.appendingPathComponent("Contents/Resources/install-app.sh")
         guard FileManager.default.isReadableFile(atPath: installer.path) else {
@@ -166,13 +195,16 @@ enum FocusUpdate {
         return true
     }
 
-    private static func verifyUpdate(_ app: URL, automatic: Bool) throws {
+    private static func verifyUpdate(_ app: URL) throws {
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
-        try run("/usr/sbin/spctl", ["--assess", "--type", "execute", app.path])
-        let currentTeam = signingTeam(at: Bundle.main.bundleURL)
-        guard let updateTeam = signingTeam(at: app),
-              currentTeam.map({ $0 == updateTeam }) ?? !automatic else {
-            throw FocusBlockError("The update was signed by a different developer.")
+        let current = signingTeam(at: Bundle.main.bundleURL).map(Trust.team) ?? .adHoc
+        let update = signingTeam(at: app).map(Trust.team) ?? .adHoc
+        var gatekeeperAccepted = false
+        if case .team = update {
+            gatekeeperAccepted = (try? run("/usr/sbin/spctl", ["--assess", "--type", "execute", app.path])) != nil
+        }
+        if case .reject(let message) = decide(current: current, update: update, gatekeeperAccepted: gatekeeperAccepted) {
+            throw FocusBlockError(message)
         }
     }
 

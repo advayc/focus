@@ -40,6 +40,15 @@ export function duration(milliseconds: number): string {
   return hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
 }
 
+/** Seconds left while a block is paused. Missing or inactive status means the countdown is live. */
+export function blockHold(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  if (value.running !== true || value.paused !== true) return null;
+  if (typeof value.remaining !== "number" || !Number.isFinite(value.remaining) || value.remaining < 0) return null;
+  return value.remaining * 1000;
+}
+
 export function countdown(milliseconds: number): string {
   const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
   const hours = Math.floor(seconds / 3600);

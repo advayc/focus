@@ -25,9 +25,12 @@ struct BlockState: Equatable {
     var approvalID: String? = nil
     var approvedStop = false
     var apps: [String] = []
+    var paused = false
+    var remaining: TimeInterval? = nil
 
     func isActive(at now: Date) -> Bool {
-        running && (end.map { $0 > now } ?? true)
+        if running && paused { return true }
+        return running && (end.map { $0 > now } ?? true)
     }
 }
 struct TrackerCommand: Decodable { var type: String; var id: UUID?; var name: String; var oldName: String?; var response: Bool?; var colorIndex: Int? }
@@ -172,6 +175,9 @@ final class Store: ObservableObject {
     private var importedGroupFiles: Set<String> = []
     @Published var status = "Ready for your next block"
     @Published var running = false
+    /// The block is still on, and the countdown is frozen until resume.
+    @Published private(set) var blockPaused = false
+    @Published private(set) var blockPausedRemaining: TimeInterval = 0
     @Published var readError: String? = nil
     @Published var startingBlock = false
     private var extendingBlock = false
@@ -182,11 +188,13 @@ final class Store: ObservableObject {
     private var archiveHealthy = true
     private var cachedGroups: [String]?
     private var lastStatus: (revision: FileRevision?, block: BlockState?)?
-    private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?)?
+    private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?, paused: Bool, remaining: TimeInterval?)?
     var onSessionStarted: ((UUID) -> Void)?
     var onSessionEnded: ((Session) -> Void)?
     var onApprovedStop: (() -> Void)?
     var onBlockedAppsChanged: ((Set<String>, Date?) -> Void)?
+    /// Publishes the live session for the password-protected status page.
+    var onActivity: (() -> Void)?
 
     private struct FileRevision: Equatable {
         let device: dev_t
@@ -394,6 +402,7 @@ final class Store: ObservableObject {
                 updateApprovalID(nil)
                 if status != "Ready for your next block" { status = "Ready for your next block" }
                 setRunning(false)
+                if blockPaused { blockPaused = false }
                 updateBlockedApps(nil)
             }
         } catch {
@@ -421,10 +430,16 @@ final class Store: ObservableObject {
         } else {
             identifiers = FocusBlock.appIdentifiers(for: block.apps)
         }
-        appRules = (revision, block.apps, identifiers, block.end)
-        if identifiers != (previous?.identifiers ?? []) || (!identifiers.isEmpty && block.end != previous?.end) {
-            onBlockedAppsChanged(identifiers, block.end)
+        let remaining = block.paused ? block.remaining : nil
+        appRules = (revision, block.apps, identifiers, block.end, block.paused, remaining)
+        let changed: Bool
+        if let previous {
+            changed = identifiers != previous.identifiers || block.end != previous.end
+                || block.paused != previous.paused || remaining != previous.remaining
+        } else {
+            changed = true
         }
+        if changed { onBlockedAppsChanged(identifiers, block.end) }
     }
     private func updateApprovalID(_ id: String?) {
         guard id != activeApprovalID else { return }
@@ -436,15 +451,34 @@ final class Store: ObservableObject {
         running = next
     }
 
+    func toggleBlockPause() {
+        guard running, !startingBlock, !extendingBlock else { return }
+        do {
+            try FocusBlock.writeHold(blockPaused ? "resume" : "pause")
+            readError = nil
+        } catch {
+            readError = error.localizedDescription
+        }
+    }
+
     func apply(_ block: BlockState, now: Date) {
         guard archiveHealthy else { return }
         if readError != nil { readError = nil }
+        let paused = block.running && block.paused
+        if blockPaused != paused { blockPaused = paused }
+        if paused {
+            let remaining = max(0, block.remaining ?? 0)
+            if blockPausedRemaining != remaining { blockPausedRemaining = remaining }
+        }
         if block.isActive(at: now) {
             guard let end = block.end else { status = "Waiting for the block to finish"; return }
             setRunning(true)
-            if status != "Block in progress" { status = "Block in progress" }
+            if paused {
+                if status != "Paused" { status = "Paused" }
+            } else if status != "Block in progress" { status = "Block in progress" }
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
-                if sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
+                // Leave the committed end alone while paused so the history does not jump to a stale time.
+                if !paused && sessions[i].plannedEnd != end { sessions[i].plannedEnd = end; save() }
             } else {
                 let chosen = nextName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let sessionName = (chosen.isEmpty || sameGroup(chosen, "Focus session")) ? "Focus session" : chosen
@@ -453,7 +487,9 @@ final class Store: ObservableObject {
                 save()
                 onSessionStarted?(session.id)
             }
+            onActivity?()
         } else {
+            if blockPaused { blockPaused = false }
             setRunning(false)
             if status != "Ready for your next block" { status = "Ready for your next block" }
             var ended: Session?
@@ -880,9 +916,49 @@ private let dashboardBackground = NSColor(name: nil) { appearance in
     return NSColor(calibratedWhite: 0.96, alpha: 1)
 }
 
+/// Page zoom steps, matching the sizes Chrome offers around 100%.
+enum WindowZoom {
+    static let steps: [Double] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+
+    static func nearestIndex(_ value: Double) -> Int {
+        steps.indices.min { abs(steps[$0] - value) < abs(steps[$1] - value) } ?? steps.firstIndex(of: 1) ?? 0
+    }
+
+    /// `direction` is 1 to zoom in, -1 to zoom out, and 0 to return to 100%.
+    static func step(_ value: Double, by direction: Int) -> Double {
+        if direction == 0 { return 1 }
+        let index = nearestIndex(value)
+        return steps[min(max(0, index + direction), steps.count - 1)]
+    }
+}
+
 final class DashboardWindowState: ObservableObject {
     @Published var visible = false
+    @Published var zoom: Double
+    @Published var layoutSize = CGSize(width: 500, height: 330)
+    @Published var zoomHUD = false
     var resize: ((Bool, Bool, String, Bool) -> Void)?
+    var applyZoom: ((Double) -> Void)?
+    private var hideZoomHUD: DispatchWorkItem?
+
+    init() {
+        let stored = UserDefaults.standard.double(forKey: "windowZoom")
+        zoom = stored == 0 ? 1 : WindowZoom.steps[WindowZoom.nearestIndex(stored)]
+    }
+
+    func changeZoom(by direction: Int) {
+        let next = WindowZoom.step(zoom, by: direction)
+        if next != zoom {
+            zoom = next
+            UserDefaults.standard.set(next, forKey: "windowZoom")
+            applyZoom?(next)
+        }
+        zoomHUD = true
+        hideZoomHUD?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.zoomHUD = false }
+        hideZoomHUD = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+    }
     var wantsLargeWindow = false
     var wantsSpotifyWindow = false
     var spotifyPosition = "bottom"
@@ -994,6 +1070,46 @@ struct Dashboard: View {
     }
 
     var body: some View {
+        let zoom = windowState.zoom
+        let layout = windowState.layoutSize
+        ZStack(alignment: .topTrailing) {
+            dashboardBody
+                .frame(width: max(layout.width, 1), height: max(layout.height, 1))
+                .scaleEffect(zoom, anchor: .center)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if windowState.zoomHUD {
+                Text("\(Int((zoom * 100).rounded()))%")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                    .padding(12)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+                    .accessibilityLabel("Zoom \(Int((zoom * 100).rounded())) percent")
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: windowState.zoomHUD)
+        .animation(.easeOut(duration: 0.12), value: zoom)
+        .sheet(item: $groupEditor) { GroupEditor(store: store, original: $0.original) }
+        .sheet(isPresented: $scheduleBlock) {
+            CalendarPlanSheet(start: Calendar.current.date(byAdding: .hour, value: 1, to: .now) ?? .now,
+                              minutes: Int(blockMinutes))
+        }
+        .sheet(isPresented: $exportSessions) {
+            CalendarExportSheet(store: store, initialGroup: groupFilter)
+        }
+        .sheet(isPresented: $showBlocklist) {
+            BlocklistEditor(isDemo: isDemo)
+        }
+    }
+
+    private var dashboardBody: some View {
         VStack(spacing: 0) {
             toolbar
             Divider()
@@ -1035,17 +1151,6 @@ struct Dashboard: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("SelfControlTrackerSessionStarted"))) { _ in
             page = .timer
-        }
-        .sheet(item: $groupEditor) { GroupEditor(store: store, original: $0.original) }
-        .sheet(isPresented: $scheduleBlock) {
-            CalendarPlanSheet(start: Calendar.current.date(byAdding: .hour, value: 1, to: .now) ?? .now,
-                              minutes: Int(blockMinutes))
-        }
-        .sheet(isPresented: $exportSessions) {
-            CalendarExportSheet(store: store, initialGroup: groupFilter)
-        }
-        .sheet(isPresented: $showBlocklist) {
-            BlocklistEditor(isDemo: isDemo)
         }
     }
 
@@ -1330,8 +1435,8 @@ struct Dashboard: View {
                       : "Start a block first, then add more time here.")
                 .buttonHover()
                 Text(store.running
-                     ? "Extra time is added to the end. A running block cannot be shortened from here."
-                     : "You can add time once a block starts.")
+                     ? "Pause freezes the countdown while you step away. The block stays on, and it still cannot be ended early."
+                     : "You can add time once a block starts. Pause freezes the countdown without ending the block.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1377,6 +1482,10 @@ struct Dashboard: View {
 
             settingsSection("Stop Approval") {
                 FocusApprovalSettings(disabled: store.running || store.startingBlock || isDemo)
+            }
+
+            settingsSection("On another device") {
+                FocusStatusSettings(disabled: isDemo)
             }
 
             settingsSection("About", showsDivider: false) {
@@ -1494,12 +1603,18 @@ struct Dashboard: View {
                     SessionGroupButton(store: store, session: session)
                 }
                 .font(.callout).foregroundStyle(.secondary)
-                FocusCountdown(active: windowState.visible) { date in
-                    let seconds = session.plannedEnd.timeIntervalSince(date)
-                    Text(countdownText(seconds))
-                        .font(.system(size: 42)).monospacedDigit().lineLimit(1)
+                FocusCountdown(active: windowState.visible && !store.blockPaused) { date in
+                    let seconds = store.blockPaused ? store.blockPausedRemaining : session.plannedEnd.timeIntervalSince(date)
+                    VStack(spacing: 4) {
+                        Text(countdownText(seconds))
+                            .font(.system(size: 42)).monospacedDigit().lineLimit(1)
+                        if store.blockPaused {
+                            Text("Paused").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID,
+                                  paused: store.blockPaused, pause: isDemo ? nil : { store.toggleBlockPause() })
             } else {
                 Text(store.status).font(.headline)
                 BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
@@ -1585,7 +1700,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var spotifySideLyrics = false
     private var compactFrame: NSRect?
     private var closedFrame: NSRect?
+    private var zoomMonitor: Any?
+    private var placingZoom = false
+    private var unscaledContentSize = NSSize(width: 500, height: 330)
     var statusItem: NSStatusItem?
+    private var statusPublish: Timer?
+    private var sharingProgress = false
     static let reopenNotification = Notification.Name("local.controltrack.tracker.reopen")
     private var showWindowObserver: NSObjectProtocol?
     private var reopenObserver: NSObjectProtocol?
@@ -1657,7 +1777,120 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowState.resize = { [weak self] large, showsSpotify, position, centerLyrics in
             self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position, centerLyrics: centerLyrics)
         }
+        windowState.applyZoom = { [weak self] zoom in
+            self?.applyWindowZoom(zoom)
+        }
         window.contentView = hostingView
+        if closedFrame == nil {
+            unscaledContentSize = hostingView.frame.size
+            windowState.layoutSize = CGSize(width: unscaledContentSize.width, height: unscaledContentSize.height)
+            applyWindowZoom(windowState.zoom)
+        } else {
+            captureUnscaledSize()
+        }
+        installZoomMonitor()
+    }
+
+    /// Grows or shrinks the window around its center so the scaled interface stays in the middle of the screen.
+    private func applyWindowZoom(_ zoom: Double, around anchor: NSPoint? = nil) {
+        guard let window, zoom > 0, !window.styleMask.contains(.fullScreen) else { return }
+        let scale = CGFloat(zoom)
+        let contentSize = NSSize(
+            width: max(1, unscaledContentSize.width * scale),
+            height: max(1, unscaledContentSize.height * scale)
+        )
+        let center = anchor ?? NSPoint(x: window.frame.midX, y: window.frame.midY)
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
+        frame.origin = NSPoint(x: center.x - frame.width / 2, y: center.y - frame.height / 2)
+        if let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
+            frame.size.width = min(frame.width, screen.width)
+            frame.size.height = min(frame.height, screen.height)
+            frame.origin.x = min(max(frame.minX, screen.minX), screen.maxX - frame.width)
+            frame.origin.y = min(max(frame.minY, screen.minY), screen.maxY - frame.height)
+        }
+        placingZoom = true
+        window.contentMinSize = NSSize(width: min(frame.width, 360 * scale), height: min(frame.height, 220 * scale))
+        window.setFrame(frame, display: window.isVisible, animate: false)
+        placingZoom = false
+        windowState.layoutSize = CGSize(width: unscaledContentSize.width, height: unscaledContentSize.height)
+    }
+
+    private func captureUnscaledSize() {
+        guard let window, let content = window.contentView else { return }
+        let scale = max(CGFloat(windowState.zoom), 0.5)
+        unscaledContentSize = NSSize(width: content.frame.width / scale, height: content.frame.height / scale)
+        windowState.layoutSize = CGSize(width: unscaledContentSize.width, height: unscaledContentSize.height)
+    }
+
+    /// `frame` is the window rectangle at 100% zoom.
+    private func placeDesignedFrame(_ frame: NSRect) {
+        guard let window else { return }
+        let content = window.contentRect(forFrameRect: frame)
+        unscaledContentSize = content.size
+        windowState.layoutSize = CGSize(width: content.width, height: content.height)
+        applyWindowZoom(windowState.zoom, around: NSPoint(x: frame.midX, y: frame.midY))
+    }
+
+    private func unscaledWindowFrame() -> NSRect? {
+        guard let window else { return nil }
+        let content = window.contentRect(forFrameRect: window.frame)
+        let scale = max(CGFloat(windowState.zoom), 0.5)
+        let unscaled = NSRect(
+            x: content.midX - content.width / scale / 2,
+            y: content.midY - content.height / scale / 2,
+            width: content.width / scale,
+            height: content.height / scale
+        )
+        return window.frameRect(forContentRect: unscaled)
+    }
+
+    private func installZoomMonitor() {
+        guard zoomMonitor == nil else { return }
+        zoomMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard flags.contains(.command), flags.isDisjoint(with: [.option, .control]) else { return event }
+            let characters = event.charactersIgnoringModifiers ?? ""
+            // Equal is "+" with Shift. Keypad plus and minus use their own key codes.
+            if characters == "=" || characters == "+" || event.keyCode == 69 {
+                self.windowState.changeZoom(by: 1)
+                return nil
+            }
+            if characters == "-" || characters == "_" || event.keyCode == 78 {
+                self.windowState.changeZoom(by: -1)
+                return nil
+            }
+            if (characters == "0" || event.keyCode == 82) && !flags.contains(.shift) {
+                self.windowState.changeZoom(by: 0)
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func setStatusPublishTimer(_ running: Bool) {
+        statusPublish?.invalidate()
+        statusPublish = nil
+        sharingProgress = running
+        guard running else { return }
+        publishProgress()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.publishProgress() }
+        RunLoop.main.add(timer, forMode: .common)
+        statusPublish = timer
+    }
+
+    private func publishProgress() {
+        guard sharingProgress else { return }
+        let session = store.sessions.first { $0.actualEnd == nil }
+        let now = Date()
+        FocusStatusServer.shared.update(
+            FocusProgressBuilder.current(
+                now: now, running: store.running, blockPaused: store.blockPaused,
+                blockPausedRemaining: store.blockPausedRemaining, session: session,
+                cycle: pomodoro.cycle, settings: pomodoro.settings
+            ),
+            history: FocusStatusHistoryBuilder.current(now: now, sessions: store.sessions)
+        )
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1698,6 +1931,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             pomodoro.onAlert = { [weak self] in self?.showWindow() }
             pomodoro.activate()
+            store.onActivity = { [weak self] in self?.publishProgress() }
+            FocusStatusServer.shared.onRunningChange = { [weak self] running in
+                self?.setStatusPublishTimer(running)
+            }
+            let share = UserDefaults.standard.bool(forKey: FocusStatusServer.enabledKey) && FocusStatusServer.shared.hasPassword()
+            FocusStatusServer.shared.setEnabled(share)
             FocusUpdate.scheduleAutomaticCheck { [weak self] in
                 guard let self, !self.store.running, !self.store.startingBlock,
                       !self.pomodoro.cycle.isBreakRunning else { return false }
@@ -1787,16 +2026,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 || targetCentered != currentlyCentered || targetStacked != currentlyStacked
                 || sideLyrics != spotifySideLyrics else { return }
         if large {
-            if !largeWindow && !spotifyWindow { compactFrame = window.frame }
+            if !largeWindow && !spotifyWindow { compactFrame = unscaledWindowFrame() }
             largeWindow = true
             spotifyWindow = false
             spotifySideLyrics = false
             let available = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
             let margin: CGFloat = isDemo ? 44 : 28
-            let frame = available.insetBy(dx: margin, dy: margin)
-            window.setFrame(frame, display: window.isVisible)
+            placeDesignedFrame(available.insetBy(dx: margin, dy: margin))
         } else if showsSpotify {
-            if !largeWindow && !spotifyWindow { compactFrame = window.frame }
+            if !largeWindow && !spotifyWindow { compactFrame = unscaledWindowFrame() }
             largeWindow = false
             spotifyWindow = true
             spotifyWindowPosition = position
@@ -1806,20 +2044,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let size = targetStacked
                 ? NSSize(width: min(stackedWidth, screen.width - 40), height: min(660, screen.height - 40))
                 : NSSize(width: min(1000, screen.width - 40), height: min(480, screen.height - 40))
-            let frame = NSRect(
+            placeDesignedFrame(NSRect(
                 x: screen.midX - size.width / 2,
                 y: screen.midY - size.height / 2,
                 width: size.width,
                 height: size.height
-            )
-            window.setFrame(frame, display: window.isVisible)
+            ))
         } else {
             largeWindow = false
             spotifyWindow = false
             spotifyWindowPosition = "right"
             spotifySideLyrics = false
-            if let compactFrame { window.setFrame(compactFrame, display: window.isVisible) }
+            if let compactFrame { placeDesignedFrame(compactFrame) }
         }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard !placingZoom, let window, notification.object as? NSWindow === window,
+              !window.styleMask.contains(.fullScreen) else { return }
+        captureUnscaledSize()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -1978,9 +2221,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 if CommandLine.arguments.contains("--self-test") {
     precondition(FocusUpdate.isNewer("1.2.0", than: "1.1"))
     precondition(!FocusUpdate.isNewer("1.2.0", than: "1.2.0"))
+    precondition(FocusUpdate.decide(current: .adHoc, update: .adHoc, gatekeeperAccepted: false) == .accept)
+    precondition(FocusUpdate.decide(current: .adHoc, update: .team("ABC"), gatekeeperAccepted: true) == .accept)
+    precondition(FocusUpdate.decide(current: .adHoc, update: .team("ABC"), gatekeeperAccepted: false) == .reject("macOS did not accept this update. A signed update has to be notarized."))
+    precondition(FocusUpdate.decide(current: .team("ABC"), update: .team("OTHER"), gatekeeperAccepted: true) == .reject("The update was signed by a different developer."))
+    precondition(FocusUpdate.decide(current: .team("ABC"), update: .adHoc, gatekeeperAccepted: false) == .reject("This update is not signed by the same developer."))
+    let pausedBlock = BlockState(running: true, end: Date(timeIntervalSince1970: 0), paused: true, remaining: 90)
+    precondition(pausedBlock.isActive(at: Date()))
+    precondition(!BlockState(running: true, end: Date(timeIntervalSince1970: 0)).isActive(at: Date()))
+    FocusStatusServer.selfTest()
     precondition(!FocusInstall.shouldAdopt(running: FocusInstall.installedApp, arguments: ["Focus"], environment: [:]))
     precondition(!FocusInstall.shouldAdopt(running: URL(fileURLWithPath: "/tmp/Focus.app"), arguments: ["Focus", "--self-test"], environment: [:]))
     precondition(FocusInstall.shouldAdopt(running: URL(fileURLWithPath: "/tmp/Focus.app"), arguments: ["Focus"], environment: [:]))
+    precondition(WindowZoom.step(1, by: 1) == 1.1)
+    precondition(WindowZoom.step(1, by: -1) == 0.9)
+    precondition(WindowZoom.step(3, by: 1) == 3)
+    precondition(WindowZoom.step(1.12, by: 0) == 1)
     precondition(countdownText(15) == "00:00:15")
     precondition(countdownText(61) == "00:01:01")
     precondition(countdownText(3601) == "01:00:01")
@@ -2014,6 +2270,8 @@ if CommandLine.arguments.contains("--self-test") {
     let next = SpotifyTrack(title: "Next", artist: "N", album: "", uri: "spotify:track:next", artwork: nil, duration: 90)
     let later = SpotifyTrack(title: "Later", artist: "L", album: "", uri: "spotify:track:later", artwork: nil, duration: 90)
     precondition(SpotifyQueueEdit.moved([played, next, later], from: 2, by: -2)?.map(\.uri) == ["spotify:track:later", "spotify:track:played", "spotify:track:next"])
+    precondition(SpotifyQueueEdit.reordered([played, next, later], from: 0, to: 2)?.map(\.uri) == ["spotify:track:next", "spotify:track:later", "spotify:track:played"])
+    precondition(SpotifyQueueEdit.reordered([played, next], from: 1, to: 1) == nil)
     precondition(SpotifyQueueEdit.moved([played], from: 0, by: 1) == nil)
     precondition(SpotifyQueueEdit.mergeHistory(local: [next], remote: [played, next], excluding: "spotify:track:now").map(\.uri) == ["spotify:track:next", "spotify:track:played"])
     let recentJSON = Data(#"{"items":[{"track":{"type":"track","name":"Old","uri":"spotify:track:old","duration_ms":1000,"artists":[{"name":"Q"}],"album":{"name":"","images":[]}}}]}"#.utf8)
@@ -2259,9 +2517,23 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(nested?.0 == 1)
     let primary = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 900, height: 700))])
     precondition(primary?.0 == 2)
-    precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0).offsetX == 0)
-    precondition(abs(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 1).offsetX) < 0.0001)
-    precondition(BlockedShake(amount: 8, shakesPerUnit: 3, animatableData: 0.5).offsetX == -8)
+    let missionControl: [[String: Any]] = [[kCGWindowOwnerName as String: "Dock", kCGWindowName as String: "Mission Control"]]
+    precondition(OverlayGeometry.overviewActive(missionControl))
+    let overviewBounds: [String: Any] = ["Y": -1, "X": 0, "Width": 100, "Height": 100]
+    let dockOverview: [[String: Any]] = [[kCGWindowOwnerName as String: "Dock", kCGWindowBounds as String: overviewBounds]]
+    precondition(OverlayGeometry.overviewActive(dockOverview))
+    let barBounds: [String: Any] = ["Y": 0, "X": 0, "Width": 1470, "Height": 956]
+    let dockBar: [[String: Any]] = [[kCGWindowOwnerName as String: "Dock", kCGWindowBounds as String: barBounds]]
+    precondition(!OverlayGeometry.overviewActive(dockBar))
+    precondition(!OverlayGeometry.overviewActive([[kCGWindowOwnerName as String: "Messages", kCGWindowName as String: "Mission Control"]]))
+    let placed = NSRect(x: 80, y: 40, width: 900, height: 700)
+    precondition(OverlayGeometry.overviewFrame(NSRect(x: 200, y: 180, width: 280, height: 180), comparedTo: placed))
+    precondition(!OverlayGeometry.overviewFrame(NSRect(x: 80, y: 40, width: 760, height: 620), comparedTo: placed))
+    precondition(OverlayGeometry.frameDrifted(NSRect(x: 200, y: 40, width: 900, height: 700), from: placed))
+    precondition(!OverlayGeometry.frameDrifted(NSRect(x: 82, y: 41, width: 900, height: 700), from: placed))
+    precondition(BlockedAppChrome.shakeOffset(amount: 8, shakes: 3, progress: 0) == 0)
+    precondition(abs(BlockedAppChrome.shakeOffset(amount: 8, shakes: 3, progress: 1)) < 0.0001)
+    precondition(abs(BlockedAppChrome.shakeOffset(amount: 8, shakes: 3, progress: 0.5) + 8) < 0.0001)
     precondition(BlockedAppChrome.showsGroupColor(for: "calc (apsc 171)"))
     precondition(!BlockedAppChrome.showsGroupColor(for: "Focus session"))
     precondition(!BlockedAppChrome.showsGroupColor(for: "  "))

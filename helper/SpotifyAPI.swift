@@ -13,8 +13,12 @@ struct SpotifyQueue: Equatable {
 
 enum SpotifyQueueEdit {
     static func moved(_ tracks: [SpotifyTrack], from index: Int, by delta: Int) -> [SpotifyTrack]? {
-        let destination = index + delta
-        guard tracks.indices.contains(index), tracks.indices.contains(destination), delta != 0 else { return nil }
+        reordered(tracks, from: index, to: index + delta)
+    }
+
+    /// `destination` is the index the track should occupy after the move.
+    static func reordered(_ tracks: [SpotifyTrack], from index: Int, to destination: Int) -> [SpotifyTrack]? {
+        guard tracks.indices.contains(index), tracks.indices.contains(destination), index != destination else { return nil }
         var reordered = tracks
         reordered.insert(reordered.remove(at: index), at: destination)
         return reordered

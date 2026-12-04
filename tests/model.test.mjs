@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readSession, countdown, duration, elapsed, groupTotals, lastSevenDays, uniqueGroups } from '../src/lib/model.ts';
+import { blockHold, readSession, countdown, duration, elapsed, groupTotals, lastSevenDays, uniqueGroups } from '../src/lib/model.ts';
+
+test('reads a paused block without trusting a client duration', () => {
+  assert.equal(blockHold({ running: true, paused: true, remaining: 90 }), 90000);
+  assert.equal(blockHold({ running: true, paused: false, remaining: 90 }), null);
+  assert.equal(blockHold({ running: true, paused: true, remaining: -1 }), null);
+  assert.equal(blockHold(null), null);
+});
 
 test('reads Swift dates and rejects invalid history', () => {
   const session = readSession({ id: 's', name: 'Study', start: 0, plannedEnd: 3600, actualEnd: 1800 });

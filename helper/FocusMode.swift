@@ -168,14 +168,19 @@ struct BlockTimeControls<AdditionalActions: View>: View {
     let extend: (Int) -> Void
     let custom: () -> Void
     var approvalID: String?
+    var paused = false
+    var pause: (() -> Void)?
     let additionalActions: () -> AdditionalActions
 
     init(disabled: Bool = false, extend: @escaping (Int) -> Void, custom: @escaping () -> Void,
-         approvalID: String? = nil, @ViewBuilder additionalActions: @escaping () -> AdditionalActions = { EmptyView() }) {
+         approvalID: String? = nil, paused: Bool = false, pause: (() -> Void)? = nil,
+         @ViewBuilder additionalActions: @escaping () -> AdditionalActions = { EmptyView() }) {
         self.disabled = disabled
         self.extend = extend
         self.custom = custom
         self.approvalID = approvalID
+        self.paused = paused
+        self.pause = pause
         self.additionalActions = additionalActions
     }
 
@@ -201,6 +206,15 @@ struct BlockTimeControls<AdditionalActions: View>: View {
 
     private var extensionButtons: some View {
         HStack(spacing: 8) {
+            if let pause {
+                Button(paused ? "Resume" : "Pause", action: pause)
+                    .controlSize(.small)
+                    .disabled(disabled)
+                    .help(paused
+                          ? "Continue the countdown."
+                          : "Freeze the countdown while you step away. The block stays on.")
+                    .buttonHover()
+            }
             extendButton(15)
             extendButton(30)
             Button("Custom…", action: custom)
@@ -425,7 +439,8 @@ struct FocusMode: View {
                 }
                 SessionGroupButton(store: store, session: session)
                     .frame(maxWidth: 380)
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID)
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID,
+                                  paused: store.blockPaused, pause: isDemo ? nil : { store.toggleBlockPause() })
             } else {
                 let group = store.rememberedGroup()
                 FocusDial(store: store, session: nil, minutes: $minutes, now: .now, diameter: diameter,
@@ -532,7 +547,10 @@ struct FocusDial: View {
     @State private var draft = ""
     @FocusState private var fieldFocused: Bool
 
-    private var remaining: TimeInterval { session.map { max(0, $0.plannedEnd.timeIntervalSince(now)) } ?? minutes * 60 }
+    private var remaining: TimeInterval {
+        if session != nil && store.blockPaused { return store.blockPausedRemaining }
+        return session.map { max(0, $0.plannedEnd.timeIntervalSince(now)) } ?? minutes * 60
+    }
     private var fraction: Double {
         guard let session else { return 1 }
         return min(1, remaining / max(1, session.plannedEnd.timeIntervalSince(session.start)))
@@ -552,6 +570,7 @@ struct FocusDial: View {
             if editing { return "Minutes, 1h30m, or h:mm:ss" }
             return groupLabel ?? "Ready to focus"
         }
+        if store.blockPaused { return "Paused" }
         return groupLabel ?? "No group"
     }
 

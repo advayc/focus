@@ -67,7 +67,10 @@ private final class ApprovalNetwork: NSObject, URLSessionTaskDelegate {
             guard trimmed.count >= 32, trimmed.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else {
                 throw FocusBlockError("Enter the device token from your approval service.")
             }
-            let value = [kSecValueData as String: Data(trimmed.utf8)]
+            let value: [String: Any] = [
+                kSecValueData as String: Data(trimmed.utf8),
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            ]
             let status = SecItemUpdate(keychainQuery as CFDictionary, value as CFDictionary)
             if status == errSecItemNotFound {
                 let query = keychainQuery.merging(value) { original, _ in original }

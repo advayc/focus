@@ -103,12 +103,104 @@ impl Default for Blocklist {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub domains: Vec<String>,
     pub rules: String,
     pub kill_ips: Vec<String>,
     pub apps: Vec<String>,
+}
+
+/// How often the daemon looks blocked hosts up again. Between lookups it reuses the stored plan.
+pub const DNS_REFRESH_SECS: u64 = 600;
+/// A full check of the system files even when no file event arrived.
+pub const BACKSTOP_SECS: u64 = 300;
+/// The wait after a failed daemon pass before it tries again.
+pub const RETRY_SECS: u64 = 20;
+
+/// A stored lookup is stale once the refresh interval has passed. A lookup time in the
+/// future means the clock moved back, so it counts as stale too.
+pub fn dns_due(now: u64, resolved_at: u64) -> bool {
+    resolved_at == 0 || resolved_at > now || now - resolved_at >= DNS_REFRESH_SECS
+}
+
+/// A running block with the countdown held. `end` stays the committed end while paused.
+/// Resume moves `end` later by the time spent paused. Nothing here can move it earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockHold {
+    pub end: u64,
+    pub paused: bool,
+    pub remaining: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldRequest {
+    Pause,
+    Resume,
+}
+
+impl BlockHold {
+    /// Pause and resume are idempotent. Pausing a finished block fails so the daemon can end it.
+    pub fn apply(self, request: HoldRequest, now: u64) -> Result<Self, &'static str> {
+        match request {
+            HoldRequest::Pause => {
+                if self.paused {
+                    return Ok(self);
+                }
+                if self.end <= now {
+                    return Err("This block has ended.");
+                }
+                Ok(Self { end: self.end, paused: true, remaining: self.end - now })
+            }
+            HoldRequest::Resume => {
+                if !self.paused {
+                    return Ok(self);
+                }
+                Ok(Self { end: now.saturating_add(self.remaining), paused: false, remaining: 0 })
+            }
+        }
+    }
+
+    /// Adds time. While paused, the frozen remaining grows and the committed end stays put.
+    pub fn extend(self, seconds: u64) -> Result<Self, &'static str> {
+        if !(60..=14_400).contains(&seconds) {
+            return Err("Enter between 1 and 240 minutes.");
+        }
+        if self.paused {
+            return Ok(Self { remaining: self.remaining.saturating_add(seconds), ..self });
+        }
+        Ok(Self { end: self.end.saturating_add(seconds), ..self })
+    }
+
+    pub fn still_blocking(self, now: u64) -> bool {
+        self.paused || self.end > now
+    }
+}
+
+/// `pause` and `resume` only. Anything else is ignored so a crafted file cannot set the remaining time.
+pub fn parse_hold_request(text: &str) -> Option<HoldRequest> {
+    match text.trim() {
+        "pause" => Some(HoldRequest::Pause),
+        "resume" => Some(HoldRequest::Resume),
+        _ => None,
+    }
+}
+
+/// The next time the daemon has work: the block end, the backstop check, or a DNS refresh.
+/// `resolved_at` is `None` when the block has nothing to look up.
+pub fn next_wake(now: u64, end: u64, resolved_at: Option<u64>, last_verify: u64) -> u64 {
+    let mut wake = end.min(last_verify.saturating_add(BACKSTOP_SECS));
+    if let Some(resolved_at) = resolved_at {
+        let refresh = if dns_due(now, resolved_at) { now } else { resolved_at + DNS_REFRESH_SECS };
+        wake = wake.min(refresh);
+    }
+    wake.max(now)
+}
+
+/// Addresses that appeared in a refresh. Only these need their open connections reset.
+pub fn new_kill_ips(old: &[String], new: &[String]) -> Vec<String> {
+    new.iter().filter(|address| !old.contains(address)).cloned().collect()
 }
 
 pub fn load_blocklist_str(text: &str) -> Result<Blocklist, String> {
@@ -711,5 +803,66 @@ mod tests {
         let first = plan(&list, &|_| vec!["203.0.113.10".into(), "203.0.113.20".into()]).unwrap();
         let second = plan(&list, &|_| vec!["203.0.113.20".into(), "203.0.113.10".into(), "203.0.113.10".into()]).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn dns_refresh_timing() {
+        assert!(dns_due(1_000, 0));
+        assert!(!dns_due(1_000, 1_000 - DNS_REFRESH_SECS + 1));
+        assert!(dns_due(1_000, 1_000 - DNS_REFRESH_SECS));
+        assert!(dns_due(1_000, 2_000), "a lookup in the future means the clock moved back");
+    }
+
+    #[test]
+    fn pause_freezes_the_countdown_and_resume_gives_that_time_back() {
+        let start = BlockHold { end: 1_000, paused: false, remaining: 0 };
+        let paused = start.apply(HoldRequest::Pause, 700).unwrap();
+        assert_eq!(paused, BlockHold { end: 1_000, paused: true, remaining: 300 });
+        assert!(paused.still_blocking(5_000));
+        assert_eq!(paused.apply(HoldRequest::Pause, 800).unwrap(), paused);
+        let resumed = paused.apply(HoldRequest::Resume, 5_000).unwrap();
+        assert_eq!(resumed, BlockHold { end: 5_300, paused: false, remaining: 0 });
+        assert!(resumed.end > start.end);
+        assert_eq!(parse_hold_request(" pause\n"), Some(HoldRequest::Pause));
+        assert_eq!(parse_hold_request("resume"), Some(HoldRequest::Resume));
+        assert_eq!(parse_hold_request("resume 1"), None);
+        assert!(start.apply(HoldRequest::Pause, 1_000).is_err());
+        let longer = paused.extend(15 * 60).unwrap();
+        assert_eq!(longer.remaining, 300 + 15 * 60);
+        assert_eq!(longer.end, paused.end);
+        assert!(paused.extend(30).is_err());
+    }
+
+    #[test]
+    fn next_wake_picks_the_earliest_job() {
+        let now = 10_000;
+        // Backstop first.
+        assert_eq!(next_wake(now, now + 3_600, Some(now), now), now + BACKSTOP_SECS);
+        // DNS refresh first when the backstop just ran.
+        assert_eq!(next_wake(now, now + 3_600, Some(now - DNS_REFRESH_SECS + 30), now), now + 30);
+        // Block end first.
+        assert_eq!(next_wake(now, now + 12, Some(now), now), now + 12);
+        // Nothing to resolve.
+        assert_eq!(next_wake(now, now + 3_600, None, now), now + BACKSTOP_SECS);
+        // Overdue work never schedules into the past.
+        assert_eq!(next_wake(now, now - 5, Some(now), now), now);
+        assert_eq!(next_wake(now, now + 3_600, Some(now + 50), now), now);
+        assert_eq!(next_wake(now, now + 3_600, None, 0), now);
+    }
+
+    #[test]
+    fn only_new_addresses_are_reset() {
+        let old = vec!["203.0.113.1".to_string(), "203.0.113.2".to_string()];
+        let new = vec!["203.0.113.2".to_string(), "203.0.113.3".to_string()];
+        assert_eq!(new_kill_ips(&old, &new), vec!["203.0.113.3".to_string()]);
+        assert!(new_kill_ips(&new, &new).is_empty());
+    }
+
+    #[test]
+    fn plan_round_trips_through_json() {
+        let list = Blocklist { entries: vec!["example.com".into()], ..Blocklist::default() };
+        let built = plan(&list, &|_| vec!["203.0.113.10".into()]).unwrap();
+        let text = serde_json::to_string(&built).unwrap();
+        assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), built);
     }
 }

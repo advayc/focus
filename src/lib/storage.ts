@@ -4,17 +4,25 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { promisify } from "node:util";
-import { normalizeName, readSession, uniqueGroups, type Session } from "./model";
+import { blockHold, normalizeName, readSession, uniqueGroups, type Session } from "./model";
+import { fileSignature, waitForFile } from "./watch";
 
 export const root = path.join(os.homedir(), "Library", "Application Support", "Focus Ledger");
 const archivePath = path.join(root, "sessions.json");
 const groupPath = path.join(root, "groups");
 const commandPath = path.join(root, "commands");
 type Archive = { sessions: Session[]; groupNames: string[]; importedGroupFiles: Set<string>; groupColors: Record<string, number> };
+/** The last parsed archive. A matching signature means the file hasn't changed since. */
+let cached: { signature: string; archive: Archive } | undefined;
 
 async function readArchive(): Promise<Archive> {
   let data: string;
-  try { data = await fs.readFile(archivePath, "utf8"); }
+  let signature: string;
+  try {
+    signature = fileSignature(await fs.stat(archivePath));
+    if (cached?.signature === signature) return cached.archive;
+    data = await fs.readFile(archivePath, "utf8");
+  }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sessions: [], groupNames: [], importedGroupFiles: new Set(), groupColors: {} };
     throw error;
@@ -26,16 +34,24 @@ async function readArchive(): Promise<Archive> {
   if (result.some((session) => session === null)) throw new Error("A session in the history is not in the expected format.");
   if (archive.groupNames !== undefined && (!Array.isArray(archive.groupNames) || archive.groupNames.some((name) => typeof name !== "string"))) throw new Error("The group list is not in the expected format.");
   if (archive.importedGroupFiles !== undefined && (!Array.isArray(archive.importedGroupFiles) || archive.importedGroupFiles.some((name) => typeof name !== "string"))) throw new Error("The group history is not in the expected format.");
-  return {
+  const loaded = {
     sessions: (result as Session[]).sort((a, b) => b.start - a.start),
     groupNames: (archive.groupNames ?? []) as string[],
     importedGroupFiles: new Set((archive.importedGroupFiles ?? []) as string[]),
     groupColors: archive.groupColors ?? {},
   };
+  cached = { signature, archive: loaded };
+  return loaded;
 }
 
 export async function sessions(): Promise<Session[]> {
   return (await readArchive()).sessions;
+}
+
+/** Milliseconds left when the block countdown is frozen, or null when it is running or idle. */
+export async function pausedRemaining(): Promise<number | null> {
+  try { return blockHold(JSON.parse(await fs.readFile(path.join(root, "block-status.json"), "utf8"))); }
+  catch { return null; }
 }
 
 export async function groups(history?: Session[]): Promise<string[]> {
@@ -79,18 +95,14 @@ async function sendCommand(command: Record<string, unknown>): Promise<void> {
     await fs.rm(temporary, { force: true });
     throw error;
   }
-  for (let i = 0; i < 50; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    try {
-      const data: unknown = JSON.parse(await fs.readFile(response, "utf8"));
-      await fs.rm(response, { force: true });
-      if (!data || typeof data !== "object" || typeof (data as { ok?: unknown }).ok !== "boolean") throw new Error("The tracker sent an invalid response.");
-      const result = data as { ok: boolean; error?: string };
-      if (!result.ok) throw new Error(result.error || "The tracker could not save the change.");
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+  const text = await waitForFile(response, 10_000);
+  if (text !== undefined) {
+    await fs.rm(response, { force: true });
+    const data: unknown = JSON.parse(text);
+    if (!data || typeof data !== "object" || typeof (data as { ok?: unknown }).ok !== "boolean") throw new Error("The tracker sent an invalid response.");
+    const result = data as { ok: boolean; error?: string };
+    if (!result.ok) throw new Error(result.error || "The tracker could not save the change.");
+    return;
   }
   throw new Error("The tracker has not responded. The change is queued and will apply when it is running.");
 }

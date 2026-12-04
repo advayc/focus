@@ -138,6 +138,8 @@ final class MusicBridge: FocusPlaybackBridge, @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.focusledger.music")
     private var specs: (state: NSAppleEventDescriptor, position: NSAppleEventDescriptor, name: NSAppleEventDescriptor, artist: NSAppleEventDescriptor, album: NSAppleEventDescriptor, duration: NSAppleEventDescriptor, uri: NSAppleEventDescriptor, track: NSAppleEventDescriptor)?
     private var lastArtwork: (id: String, url: URL?, expires: Date)?
+    /// The last complete track read. Only touched on `queue`.
+    private var lastTrack: SpotifyTrack?
 
     func read(timeout: TimeInterval = 1.2) async throws -> SpotifyPlayback {
         try await enqueue { try self.readSync(timeout: timeout) }
@@ -190,10 +192,17 @@ final class MusicBridge: FocusPlaybackBridge, @unchecked Sendable {
         let state = playerState(try get(specs.state, timeout: timeout))
         if state == "stopped" { return SpotifyPlayback(state: state, track: nil, position: 0, captured: .now) }
         let position = max(0, scalar(try get(specs.position, timeout: timeout)))
-        let title = (try? string(specs.name, timeout: timeout)) ?? ""
-        guard !title.isEmpty else { return SpotifyPlayback(state: state, track: nil, position: position, captured: .now) }
-        let duration = max(0, (try? get(specs.duration, timeout: timeout)).map { scalar($0) } ?? 0)
+        // The persistent ID identifies the song. While it stays the same, reuse the last read.
         let persistent = (try? string(specs.uri, timeout: timeout)) ?? ""
+        if !persistent.isEmpty, let lastTrack, lastTrack.uri == "music://track/\(persistent)", lastArtwork?.expires ?? .distantPast > .now {
+            return SpotifyPlayback(state: state, track: lastTrack, position: position, captured: .now)
+        }
+        let title = (try? string(specs.name, timeout: timeout)) ?? ""
+        guard !title.isEmpty else {
+            lastTrack = nil
+            return SpotifyPlayback(state: state, track: nil, position: position, captured: .now)
+        }
+        let duration = max(0, (try? get(specs.duration, timeout: timeout)).map { scalar($0) } ?? 0)
         let uri = persistent.isEmpty ? "" : "music://track/\(persistent)"
         let artist = (try? string(specs.artist, timeout: timeout)) ?? ""
         let album = (try? string(specs.album, timeout: timeout)) ?? ""
@@ -214,6 +223,7 @@ final class MusicBridge: FocusPlaybackBridge, @unchecked Sendable {
             artwork: artwork,
             duration: duration
         )
+        lastTrack = uri.isEmpty || duration == 0 ? nil : track
         return SpotifyPlayback(state: state, track: track, position: position, captured: .now)
     }
 

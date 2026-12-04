@@ -22,18 +22,19 @@ function RenameSession({ session, onSaved }: { session: Session; onSaved: () => 
 }
 
 export default function Statistics() {
-  const { data, isLoading, error, now, refresh, trackerRunning } = useSessions();
+  const { data, isLoading, error, now, refresh, trackerRunning, heldRemaining } = useSessions();
   const days = lastSevenDays(data, new Date(now));
   const maximum = Math.max(...days.map((day) => day.ms), 1);
   const totals = groupTotals(data, now);
   const active = data.find((session) => session.actualEnd === undefined);
-  const activeRemaining = active ? active.plannedEnd - now : 0;
+  const paused = heldRemaining !== null;
+  const activeRemaining = heldRemaining ?? (active ? active.plannedEnd - now : 0);
   const statusColor = activeRemaining <= 60000 ? Color.Red : activeRemaining <= 300000 ? Color.Orange : Color.Green;
   return <List isLoading={isLoading} searchBarPlaceholder="Search subjects or sessions">
     {error && <List.Item icon={{ source: Icon.ExclamationMark, tintColor: Color.Red }} title="Could not read history" subtitle={error} actions={<ActionPanel><Action title="Retry" onAction={refresh} /></ActionPanel>} />}
     {trackerRunning === false && <List.Item icon={{ source: Icon.ExclamationMark, tintColor: Color.Red }} title="Tracker not running" subtitle="New blocks won't be recorded until it starts." />}
     {active && <List.Section title="Current Block">
-      <List.Item icon={{ source: Icon.Circle, tintColor: activeRemaining > 0 ? statusColor : Color.Orange }} title={trackerRunning === false ? "Last recorded block" : activeRemaining > 0 ? "Block in progress" : "Waiting for the block to finish"} subtitle={active.name} accessories={[{ text: trackerRunning === false ? "Tracker offline" : activeRemaining > 0 ? countdown(activeRemaining) : "Awaiting update" }]} actions={<ActionPanel><Action.Push title="Rename Session" target={<RenameSession session={active} onSaved={refresh} />} /></ActionPanel>} />
+      <List.Item icon={{ source: Icon.Circle, tintColor: activeRemaining > 0 ? statusColor : Color.Orange }} title={trackerRunning === false ? "Last recorded block" : paused ? "Paused" : activeRemaining > 0 ? "Block in progress" : "Waiting for the block to finish"} subtitle={active.name} accessories={[{ text: trackerRunning === false ? "Tracker offline" : paused || activeRemaining > 0 ? countdown(activeRemaining) : "Awaiting update" }]} actions={<ActionPanel><Action.Push title="Rename Session" target={<RenameSession session={active} onSaved={refresh} />} /></ActionPanel>} />
     </List.Section>}
     <List.Section title="Last 7 Days" subtitle={`${duration(days.reduce((sum, day) => sum + day.ms, 0))} total`}>
       {days.map((day) => <List.Item key={day.date.toISOString()} icon={Icon.Calendar} title={day.date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} subtitle={day.ms > 0 ? "▰".repeat(Math.max(1, Math.round(day.ms / maximum * 12))) : "—"} accessories={[{ text: duration(day.ms) }]} />)}

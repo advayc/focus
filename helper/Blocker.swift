@@ -19,9 +19,11 @@ struct FocusStatus: Codable {
     var error: String?
     var approvalID: String?
     var approvedStop: Bool?
+    var paused: Bool?
+    var remaining: Double?
 
     enum CodingKeys: String, CodingKey {
-        case running, end, apps, error, approvedStop
+        case running, end, apps, error, approvedStop, paused, remaining
         case approvalID = "approvalId"
     }
 }
@@ -33,6 +35,7 @@ private struct FocusRequest: Codable {
     var uid: Int
     var gid: Int
     var approval: FocusApprovalTicket?
+    var add: Int?
 }
 
 struct FocusBlockError: LocalizedError {
@@ -108,7 +111,8 @@ enum FocusBlock {
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
         let status = try JSONDecoder().decode(FocusStatus.self, from: data)
         return BlockState(running: status.running, end: status.end.map { Date(timeIntervalSince1970: $0) },
-                          approvalID: status.approvalID, approvedStop: status.approvedStop == true, apps: status.apps)
+                          approvalID: status.approvalID, approvedStop: status.approvedStop == true, apps: status.apps,
+                          paused: status.paused == true, remaining: status.remaining)
     }
 
     static func appIdentifiers(for apps: [String]) -> Set<String> {
@@ -128,8 +132,25 @@ enum FocusBlock {
     }
 
     @MainActor static func extend(by minutes: Int) async throws {
-        guard let state = try readStatus(), state.isActive(at: Date()), let end = state.end else { throw FocusBlockError("Start a block before extending it.") }
+        guard let state = try readStatus(), state.isActive(at: Date()) else { throw FocusBlockError("Start a block before extending it.") }
+        if state.paused {
+            try await run(command: "extend", end: 0, add: minutes * 60)
+            return
+        }
+        guard let end = state.end else { throw FocusBlockError("Start a block before extending it.") }
         try await run(command: "extend", end: Int(end.addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970))
+    }
+
+    /// Asks the block service to freeze or continue the countdown. The file cannot set a duration.
+    static func writeHold(_ action: String) throws {
+        guard action == "pause" || action == "resume" else { throw FocusBlockError("Focus could not change the pause.") }
+        try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
+        let url = supportURL.appendingPathComponent("block-hold")
+        if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]), values.isSymbolicLink == true {
+            try FileManager.default.removeItem(at: url)
+        }
+        try Data(action.utf8).write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private static func bundleIdentifier(for app: String) -> String {
@@ -139,10 +160,10 @@ enum FocusBlock {
         return app
     }
 
-    @MainActor private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil) async throws {
+    @MainActor private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil, add: Int? = nil) async throws {
         guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
-        let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), approval: approval)
+        let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), approval: approval, add: add)
         let url = supportURL.appendingPathComponent("block-request.json")
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
         let arguments = [command, "--request", url.path]
