@@ -13,6 +13,7 @@ struct FocusHistory: View {
     @State private var selectedWeek: Date?
     @State private var calendarError: String?
     @State private var openingEvent = false
+    @Environment(\.dashboardZoom) private var dashboardZoom
 
     private struct Period: Identifiable {
         let bucket: StatisticsBucket
@@ -80,7 +81,7 @@ struct FocusHistory: View {
                 }
             }
             .frame(maxWidth: 960)
-            .padding(.horizontal, 24)
+            .padding(.horizontal, WindowZoom.screenInset(24, zoom: dashboardZoom))
             .padding(.vertical, 22)
             .frame(maxWidth: .infinity)
         }

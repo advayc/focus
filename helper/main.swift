@@ -949,6 +949,7 @@ private let dashboardBackground = NSColor(name: nil) { appearance in
 }
 
 /// Page zoom steps, matching the sizes Chrome offers around 100%.
+/// Zoom scales the content inside the current window. The window frame stays put.
 enum WindowZoom {
     static let steps: [Double] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
 
@@ -962,15 +963,67 @@ enum WindowZoom {
         let index = nearestIndex(value)
         return steps[min(max(0, index + direction), steps.count - 1)]
     }
+
+    /// Size to lay out before `scaleEffect(zoom)`, so the scaled content fills `window`.
+    static func layoutSize(fitting window: CGSize, zoom: Double) -> CGSize {
+        let scale = max(zoom, steps[0])
+        return CGSize(width: max(window.width / scale, 1), height: max(window.height / scale, 1))
+    }
+
+    /// Layout points that become `points` on screen after `scaleEffect(zoom)`.
+    /// The window's side margin stays the same size while the panes reflow.
+    static func screenInset(_ points: CGFloat, zoom: Double) -> CGFloat {
+        let scale = max(zoom, steps[0])
+        return points / scale
+    }
+
+    /// Inner geometry readers can report the scaled window. Cap them to the layout box.
+    static func fitted(_ measured: CGSize, limit: CGSize) -> CGSize {
+        guard limit.width > 1, limit.height > 1 else { return measured }
+        return CGSize(width: min(max(measured.width, 1), limit.width), height: min(max(measured.height, 1), limit.height))
+    }
+}
+
+private struct DashboardZoomKey: EnvironmentKey {
+    static let defaultValue = 1.0
+}
+
+private struct DashboardLayoutSizeKey: EnvironmentKey {
+    static let defaultValue = CGSize.zero
+}
+
+extension EnvironmentValues {
+    var dashboardZoom: Double {
+        get { self[DashboardZoomKey.self] }
+        set { self[DashboardZoomKey.self] = newValue }
+    }
+
+    var dashboardLayoutSize: CGSize {
+        get { self[DashboardLayoutSizeKey.self] }
+        set { self[DashboardLayoutSizeKey.self] = newValue }
+    }
+}
+
+/// Measures the layout box, not the scaled window, and clips to it.
+struct MeasuredPage<Content: View>: View {
+    @Environment(\.dashboardLayoutSize) private var layoutSize
+    @ViewBuilder var content: (CGSize) -> Content
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = WindowZoom.fitted(geometry.size, limit: layoutSize)
+            content(size)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .clipped()
+        }
+    }
 }
 
 final class DashboardWindowState: ObservableObject {
     @Published var visible = false
     @Published var zoom: Double
-    @Published var layoutSize = CGSize(width: 500, height: 330)
     @Published var zoomHUD = false
     var resize: ((Bool, Bool, String, Bool) -> Void)?
-    var applyZoom: ((Double) -> Void)?
     private var hideZoomHUD: DispatchWorkItem?
 
     init() {
@@ -983,7 +1036,6 @@ final class DashboardWindowState: ObservableObject {
         if next != zoom {
             zoom = next
             UserDefaults.standard.set(next, forKey: "windowZoom")
-            applyZoom?(next)
         }
         zoomHUD = true
         hideZoomHUD?.cancel()
@@ -1103,28 +1155,36 @@ struct Dashboard: View {
 
     var body: some View {
         let zoom = windowState.zoom
-        let layout = windowState.layoutSize
-        ZStack(alignment: .topTrailing) {
-            dashboardBody
-                .frame(width: max(layout.width, 1), height: max(layout.height, 1))
-                .scaleEffect(zoom, anchor: .center)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if windowState.zoomHUD {
-                Text("\(Int((zoom * 100).rounded()))%")
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                    )
-                    .padding(12)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
-                    .accessibilityLabel("Zoom \(Int((zoom * 100).rounded())) percent")
+        GeometryReader { proxy in
+            let viewport = proxy.size
+            let layout = WindowZoom.layoutSize(fitting: viewport, zoom: zoom)
+            ZStack(alignment: .topTrailing) {
+                dashboardBody
+                    .environment(\.dashboardZoom, zoom)
+                    .environment(\.dashboardLayoutSize, layout)
+                    .frame(width: layout.width, height: layout.height, alignment: .topLeading)
+                    .clipped()
+                    .scaleEffect(zoom, anchor: .center)
+                    .frame(width: viewport.width, height: viewport.height)
+                if windowState.zoomHUD {
+                    Text("\(Int((zoom * 100).rounded()))%")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                        )
+                        .padding(12)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+                        .accessibilityLabel("Zoom \(Int((zoom * 100).rounded())) percent")
+                }
             }
+            .frame(width: viewport.width, height: viewport.height)
+            .clipped()
         }
         .animation(.easeOut(duration: 0.16), value: windowState.zoomHUD)
         .animation(.easeOut(duration: 0.12), value: zoom)
@@ -1332,7 +1392,7 @@ struct Dashboard: View {
             }
 
         }
-        .padding(.horizontal, useLargeWindow ? 22 : 10)
+        .padding(.horizontal, WindowZoom.screenInset(useLargeWindow ? 22 : 10, zoom: windowState.zoom))
         .padding(.vertical, useLargeWindow ? 12 : 7)
     }
 
@@ -1353,7 +1413,7 @@ struct Dashboard: View {
                     .keyboardShortcut(.cancelAction)
                     .buttonHover()
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, WindowZoom.screenInset(22, zoom: windowState.zoom))
             .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1444,8 +1504,15 @@ struct Dashboard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if !isDemo && FocusBlock.touchIDConfigured {
-                    FocusTouchIDSettings(disabled: store.running || store.startingBlock)
+                if !isDemo {
+                    if FocusBlock.touchIDConfigured {
+                        FocusTouchIDSettings(disabled: store.running || store.startingBlock)
+                    } else {
+                        Text("Touch ID for sudo is not configured on this Mac, so Focus will ask for your administrator password. To enable it, add `auth sufficient pam_tid.so` to `/etc/pam.d/sudo_local`.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Button {
                     showSettings = false
@@ -1561,57 +1628,57 @@ struct Dashboard: View {
 
     @ViewBuilder private var compactTimer: some View {
         if showSpotify && !isDemo {
-            GeometryReader { geometry in
+            MeasuredPage { size in
+                let inset = WindowZoom.screenInset(22, zoom: windowState.zoom)
+                let contentWidth = max(0, size.width - inset * 2)
                 ScrollView(.vertical) {
-                    if spotifyPosition == "bottom" {
-                        VStack(spacing: 16) {
-                            compactTimerContent
-                                .frame(maxWidth: .infinity)
-                            SpotifyPanel(active: windowState.visible, isDemo: false)
-                                .frame(maxWidth: 760)
-                                .frame(height: 180)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 22)
-                    } else if spotifyPosition == "center" {
-                        VStack(spacing: 12) {
-                            Spacer(minLength: 4)
-                            compactTimerContent
-                                .frame(maxWidth: .infinity)
-                            Spacer(minLength: 8)
-                            SpotifyPanel(
-                                active: windowState.visible,
-                                isDemo: false,
-                                lyricsPlacement: spotifyCenterLyrics ? .trailing : .below
-                            )
-                            .frame(maxWidth: spotifyCenterLyrics ? 920 : 660)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: geometry.size.height)
-                        .padding(.horizontal, 22)
-                    } else {
-                        let sideWidth = max(0, geometry.size.width - 44)
-                        let widths = FocusMode.sidePaneWidths(total: sideWidth, split: spotifySplit)
-                        HStack(spacing: 0) {
-                            if spotifyPosition == "left" {
+                    Group {
+                        if spotifyPosition == "bottom" {
+                            VStack(spacing: 16) {
+                                compactTimerContent
+                                    .frame(maxWidth: .infinity)
                                 SpotifyPanel(active: windowState.visible, isDemo: false)
-                                    .frame(width: widths.spotify, alignment: .topLeading)
-                                    .clipped()
-                                FocusSplitDivider(width: sideWidth, timerIsLeft: false, split: $spotifySplit)
-                                compactTimerContent.frame(width: widths.timer)
-                            } else {
-                                compactTimerContent.frame(width: widths.timer)
-                                FocusSplitDivider(width: sideWidth, timerIsLeft: true, split: $spotifySplit)
-                                SpotifyPanel(active: windowState.visible, isDemo: false)
-                                    .frame(width: widths.spotify, alignment: .topLeading)
-                                    .clipped()
+                                    .frame(maxWidth: min(760, contentWidth))
+                                    .frame(height: 180)
                             }
+                        } else if spotifyPosition == "center" {
+                            VStack(spacing: 12) {
+                                Spacer(minLength: 4)
+                                compactTimerContent
+                                    .frame(maxWidth: .infinity)
+                                Spacer(minLength: 8)
+                                SpotifyPanel(
+                                    active: windowState.visible,
+                                    isDemo: false,
+                                    lyricsPlacement: spotifyCenterLyrics ? .trailing : .below
+                                )
+                                .frame(maxWidth: min(spotifyCenterLyrics ? 920 : 660, contentWidth))
+                            }
+                            .frame(minHeight: size.height)
+                        } else {
+                            let widths = FocusMode.sidePaneWidths(total: contentWidth, split: spotifySplit)
+                            HStack(spacing: 0) {
+                                if spotifyPosition == "left" {
+                                    SpotifyPanel(active: windowState.visible, isDemo: false)
+                                        .frame(width: widths.spotify, alignment: .topLeading)
+                                        .clipped()
+                                    FocusSplitDivider(width: contentWidth, timerIsLeft: false, split: $spotifySplit)
+                                    compactTimerContent.frame(width: widths.timer).clipped()
+                                } else {
+                                    compactTimerContent.frame(width: widths.timer).clipped()
+                                    FocusSplitDivider(width: contentWidth, timerIsLeft: true, split: $spotifySplit)
+                                    SpotifyPanel(active: windowState.visible, isDemo: false)
+                                        .frame(width: widths.spotify, alignment: .topLeading)
+                                        .clipped()
+                                }
+                            }
+                            .frame(minHeight: size.height)
                         }
-                        .frame(width: sideWidth, alignment: .center)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: geometry.size.height)
-                        .padding(.horizontal, 22)
                     }
+                    .frame(width: contentWidth, alignment: .center)
+                    .clipped()
+                    .padding(.horizontal, inset)
+                    .frame(width: size.width, alignment: .top)
                 }
             }
         } else if showsPomodoro {
@@ -1734,8 +1801,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var compactFrame: NSRect?
     private var closedFrame: NSRect?
     private var zoomMonitor: Any?
-    private var placingZoom = false
-    private var unscaledContentSize = NSSize(width: 500, height: 330)
     var statusItem: NSStatusItem?
     private var statusPublish: Timer?
     private var sharingProgress = false
@@ -1810,71 +1875,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowState.resize = { [weak self] large, showsSpotify, position, centerLyrics in
             self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position, centerLyrics: centerLyrics)
         }
-        windowState.applyZoom = { [weak self] zoom in
-            self?.applyWindowZoom(zoom)
-        }
         window.contentView = hostingView
-        if closedFrame == nil {
-            unscaledContentSize = hostingView.frame.size
-            windowState.layoutSize = CGSize(width: unscaledContentSize.width, height: unscaledContentSize.height)
-            applyWindowZoom(windowState.zoom)
-        } else {
-            captureUnscaledSize()
-        }
         installZoomMonitor()
     }
 
-    /// Grows or shrinks the window around its center so the scaled interface stays in the middle of the screen.
-    private func applyWindowZoom(_ zoom: Double, around anchor: NSPoint? = nil) {
-        guard let window, zoom > 0, !window.styleMask.contains(.fullScreen) else { return }
-        let scale = CGFloat(zoom)
-        let contentSize = NSSize(
-            width: max(1, unscaledContentSize.width * scale),
-            height: max(1, unscaledContentSize.height * scale)
-        )
-        let center = anchor ?? NSPoint(x: window.frame.midX, y: window.frame.midY)
-        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
-        frame.origin = NSPoint(x: center.x - frame.width / 2, y: center.y - frame.height / 2)
-        if let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
-            frame.size.width = min(frame.width, screen.width)
-            frame.size.height = min(frame.height, screen.height)
-            frame.origin.x = min(max(frame.minX, screen.minX), screen.maxX - frame.width)
-            frame.origin.y = min(max(frame.minY, screen.minY), screen.maxY - frame.height)
-        }
-        placingZoom = true
-        window.contentMinSize = NSSize(width: min(frame.width, 360 * scale), height: min(frame.height, 220 * scale))
-        window.setFrame(frame, display: window.isVisible, animate: false)
-        placingZoom = false
-        windowState.layoutSize = CGSize(width: unscaledContentSize.width, height: unscaledContentSize.height)
-    }
-
-    private func captureUnscaledSize() {
-        guard let window, let content = window.contentView else { return }
-        let scale = max(CGFloat(windowState.zoom), 0.5)
-        unscaledContentSize = NSSize(width: content.frame.width / scale, height: content.frame.height / scale)
-        windowState.layoutSize = CGSize(width: unscaledContentSize.width, height: unscaledContentSize.height)
-    }
-
-    /// `frame` is the window rectangle at 100% zoom.
+    /// Puts the window on screen at `frame`. Zoom does not change this rectangle.
     private func placeDesignedFrame(_ frame: NSRect) {
-        guard let window else { return }
-        let content = window.contentRect(forFrameRect: frame)
-        unscaledContentSize = content.size
-        windowState.layoutSize = CGSize(width: content.width, height: content.height)
-        applyWindowZoom(windowState.zoom, around: NSPoint(x: frame.midX, y: frame.midY))
-    }
-
-    private func unscaledWindowFrame() -> NSRect? {
-        guard let window else { return nil }
-        let content = window.contentRect(forFrameRect: window.frame)
-        let scale = max(CGFloat(windowState.zoom), 0.5)
-        let unscaled = NSRect(
-            x: content.midX - content.width / scale / 2,
-            y: content.midY - content.height / scale / 2,
-            width: content.width / scale,
-            height: content.height / scale
-        )
-        return window.frameRect(forContentRect: unscaled)
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        var placed = frame
+        if let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
+            placed.size.width = min(placed.width, screen.width)
+            placed.size.height = min(placed.height, screen.height)
+            placed.origin.x = min(max(placed.minX, screen.minX), screen.maxX - placed.width)
+            placed.origin.y = min(max(placed.minY, screen.minY), screen.maxY - placed.height)
+        }
+        window.setFrame(placed, display: window.isVisible, animate: false)
     }
 
     private func installZoomMonitor() {
@@ -2059,7 +2074,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 || targetCentered != currentlyCentered || targetStacked != currentlyStacked
                 || sideLyrics != spotifySideLyrics else { return }
         if large {
-            if !largeWindow && !spotifyWindow { compactFrame = unscaledWindowFrame() }
+            if !largeWindow && !spotifyWindow { compactFrame = window.frame }
             largeWindow = true
             spotifyWindow = false
             spotifySideLyrics = false
@@ -2067,7 +2082,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let margin: CGFloat = isDemo ? 44 : 28
             placeDesignedFrame(available.insetBy(dx: margin, dy: margin))
         } else if showsSpotify {
-            if !largeWindow && !spotifyWindow { compactFrame = unscaledWindowFrame() }
+            if !largeWindow && !spotifyWindow { compactFrame = window.frame }
             largeWindow = false
             spotifyWindow = true
             spotifyWindowPosition = position
@@ -2090,12 +2105,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             spotifySideLyrics = false
             if let compactFrame { placeDesignedFrame(compactFrame) }
         }
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        guard !placingZoom, let window, notification.object as? NSWindow === window,
-              !window.styleMask.contains(.fullScreen) else { return }
-        captureUnscaledSize()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -2270,6 +2279,27 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(WindowZoom.step(1, by: -1) == 0.9)
     precondition(WindowZoom.step(3, by: 1) == 3)
     precondition(WindowZoom.step(1.12, by: 0) == 1)
+    let zoomedOut = WindowZoom.layoutSize(fitting: CGSize(width: 1000, height: 600), zoom: 0.5)
+    precondition(zoomedOut.width == 2000 && zoomedOut.height == 1200)
+    let zoomedIn = WindowZoom.layoutSize(fitting: CGSize(width: 1000, height: 600), zoom: 2)
+    precondition(zoomedIn.width == 500 && zoomedIn.height == 300)
+    let actual = WindowZoom.layoutSize(fitting: CGSize(width: 800, height: 500), zoom: 1)
+    precondition(actual.width == 800 && actual.height == 500)
+    precondition(WindowZoom.screenInset(22, zoom: 1) == 22)
+    precondition(WindowZoom.screenInset(22, zoom: 2) == 11)
+    precondition(WindowZoom.screenInset(22, zoom: 0.5) == 44)
+    let capped = WindowZoom.fitted(CGSize(width: 1400, height: 800), limit: CGSize(width: 700, height: 400))
+    precondition(capped.width == 700 && capped.height == 400)
+    let within = WindowZoom.fitted(CGSize(width: 500, height: 300), limit: CGSize(width: 700, height: 400))
+    precondition(within.width == 500 && within.height == 300)
+    let unset = WindowZoom.fitted(CGSize(width: 500, height: 300), limit: .zero)
+    precondition(unset.width == 500 && unset.height == 300)
+    let widePanes = FocusMode.sidePaneWidths(total: 900, split: 40)
+    precondition(widePanes.timer >= 260 && widePanes.spotify >= 260)
+    precondition(widePanes.timer + widePanes.spotify + 12 <= 900)
+    let squeezedPanes = FocusMode.sidePaneWidths(total: 280, split: 65)
+    precondition(squeezedPanes.timer > 0 && squeezedPanes.spotify > 0)
+    precondition(squeezedPanes.timer + squeezedPanes.spotify + 12 <= 280)
     precondition(countdownText(15) == "00:00:15")
     precondition(countdownText(61) == "00:01:01")
     precondition(countdownText(3601) == "01:00:01")

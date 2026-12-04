@@ -916,7 +916,7 @@ struct SpotifyPanel: View {
                         seek: { controller.perform(.seek($0)) }
                     )
                     .padding(18)
-                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
+                    .frame(minWidth: 160, idealWidth: 320, maxWidth: 380)
                     .frame(maxHeight: .infinity, alignment: .top)
                     .background {
                         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -998,47 +998,70 @@ struct SpotifyPanel: View {
             }
     }
 
+    private func panelHeader(showsTitles: Bool) -> some View {
+        HStack(spacing: 8) {
+            Label(connected || playback != nil ? sourceName : "Music", systemImage: "music.note")
+                .font(.headline)
+                .labelStyle(.titleAndIcon)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: showsTitles ? 8 : 4)
+            if showsQueue {
+                Button {
+                    if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
+                } label: {
+                    if showsTitles {
+                        Label("Queue", systemImage: "list.bullet")
+                    } else {
+                        Image(systemName: "list.bullet").frame(width: 20)
+                    }
+                }
+                .tint(focusControlTint)
+                .help(SpotifyAPI.isSignedIn ? "Show the Spotify queue" : "Sign in with Spotify to see the queue")
+                .accessibilityLabel("Queue")
+                .buttonHover()
+            }
+            if showLyrics || playback?.track != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.22)) { showLyrics.toggle() }
+                } label: {
+                    if showsTitles {
+                        Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
+                    } else {
+                        Image(systemName: "text.quote").frame(width: 20)
+                    }
+                }
+                .tint(focusControlTint)
+                .help(showLyrics
+                      ? (lyricsPlacement == .trailing ? "Hide side lyrics" : "Hide lyrics")
+                      : (lyricsPlacement == .trailing ? "Show lyrics on the right" : "Show synced lyrics for this track"))
+                .accessibilityLabel(showLyrics ? "Hide Lyrics" : "Lyrics")
+                .buttonHover()
+            } else if !isDemo {
+                Button {
+                    openPlayer()
+                } label: {
+                    if showsTitles {
+                        Label("Open \(openName)", systemImage: "arrow.up.right.square")
+                    } else {
+                        Image(systemName: "arrow.up.right.square").frame(width: 20)
+                    }
+                }
+                .disabled(openingPlayer)
+                .accessibilityLabel("Open \(openName)")
+                .buttonHover()
+            }
+        }
+    }
+
     private var panelContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Label(connected || playback != nil ? sourceName : "Music", systemImage: "music.note")
-                    .font(.headline)
-                    .labelStyle(.titleAndIcon)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                Spacer(minLength: 8)
-                if showsQueue {
-                    Button {
-                        if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
-                    } label: { Label("Queue", systemImage: "list.bullet") }
-                    .tint(focusControlTint)
-                    .help(SpotifyAPI.isSignedIn ? "Show the Spotify queue" : "Sign in with Spotify to see the queue")
-                    .layoutPriority(1)
-                    .buttonHover()
-                }
-                if showLyrics || playback?.track != nil {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) { showLyrics.toggle() }
-                    } label: {
-                        Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
-                    }
-                    .tint(focusControlTint)
-                    .help(showLyrics
-                          ? (lyricsPlacement == .trailing ? "Hide side lyrics" : "Hide lyrics")
-                          : (lyricsPlacement == .trailing ? "Show lyrics on the right" : "Show synced lyrics for this track"))
-                    .layoutPriority(1)
-                    .buttonHover()
-                } else if !isDemo {
-                    Button {
-                        openPlayer()
-                    } label: { Label("Open \(openName)", systemImage: "arrow.up.right.square") }
-                    .disabled(openingPlayer)
-                    .layoutPriority(1)
-                    .buttonHover()
-                }
+            ViewThatFits(in: .horizontal) {
+                panelHeader(showsTitles: true)
+                    .fixedSize(horizontal: true, vertical: false)
+                panelHeader(showsTitles: false)
             }
-            .frame(maxWidth: .infinity)
-            .layoutPriority(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let playback {
                 trackRow(playback)
                     .layoutPriority(1)
@@ -1082,7 +1105,7 @@ struct SpotifyPanel: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(18)
         .background {
             let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -1158,7 +1181,7 @@ struct SpotifyPanel: View {
     private func largeTrackRow(_ playback: SpotifyPlayback) -> some View {
         VStack(alignment: .leading, spacing: 14) {
                 GeometryReader { geometry in
-                    let side = min(176, max(96, geometry.size.width))
+                    let side = min(176, max(0, geometry.size.width))
                     trackArtwork(playback, size: side)
                         .frame(width: side, height: side)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -1225,26 +1248,47 @@ struct SpotifyPanel: View {
     }
 
     private func transport(_ playback: SpotifyPlayback) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 3) {
+                transportButtons(playback)
+                Spacer(minLength: 8)
+                volumeControl(minWidth: 64)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                transportButtons(playback)
+                volumeControl(minWidth: 48)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .onChange(of: volume) { value in
+            volumeTask?.cancel()
+            volumeTask = Task { try? await Task.sleep(nanoseconds: 100_000_000); if !Task.isCancelled { try? await controller.setVolume(value) } }
+        }
+        .task(id: controller.source) { if !isDemo, let current = try? await controller.volume() { volume = current } }
+        .disabled(isDemo)
+    }
+
+    private func transportButtons(_ playback: SpotifyPlayback) -> some View {
         HStack(spacing: 3) {
             transportButton("backward.end.fill", label: "Previous track", command: .previous)
             transportButton(playback.playing ? "pause.fill" : "play.fill", label: playback.playing ? "Pause" : "Play", command: .toggle)
             transportButton("forward.end.fill", label: "Next track", command: .next)
             if playback.track != nil { transportButton("stop.fill", label: "Stop and rewind", command: .stop) }
-            Spacer(minLength: 8)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func volumeControl(minWidth: CGFloat) -> some View {
+        HStack(spacing: 6) {
             Image(systemName: "speaker.fill").foregroundStyle(.secondary)
             Slider(value: $volume, in: 0...100, onEditingChanged: { editing in
                 if !editing { volumeTask?.cancel(); volumeTask = Task { try? await controller.setVolume(volume) } }
             })
             .tint(focusActionTint)
-            .frame(minWidth: 120, idealWidth: 200, maxWidth: 220)
+            .frame(minWidth: minWidth, idealWidth: 200, maxWidth: 220)
+            .layoutPriority(-1)
             .accessibilityLabel("Volume")
-            .onChange(of: volume) { value in
-                volumeTask?.cancel()
-                volumeTask = Task { try? await Task.sleep(nanoseconds: 100_000_000); if !Task.isCancelled { try? await controller.setVolume(value) } }
-            }
         }
-        .task(id: controller.source) { if !isDemo, let current = try? await controller.volume() { volume = current } }
-        .disabled(isDemo)
     }
 
     private func transportButton(_ icon: String, label: String, command: SpotifyDesktop.Command) -> some View {
@@ -1282,6 +1326,8 @@ struct SpotifyPanel: View {
                 }
             )
             .tint(canvas.tinted && albumTintEnabled ? canvas.accent : focusActionTint)
+            .frame(minWidth: 24)
+            .layoutPriority(-1)
             .accessibilityLabel("Track position")
             .accessibilityValue("\(trackTime(shown)) of \(trackTime(duration))")
             Text(trackTime(duration))

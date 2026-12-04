@@ -22,9 +22,7 @@ Focus 1.3.0 cuts idle CPU by replacing display-link timers with one-second clock
 
 In Focus 1.4.0, turn off **Settings → Block → Show Block timer** to keep Pomodoro as the only timer mode. Pomodoro focus rounds still use your blocklist. You can also edit Pomodoro durations directly from the timer.
 
-If Touch ID is already enabled for sudo on your Mac, Focus can use it to start or extend a block. Test it under **Settings → Block**. Turn off **Use Touch ID for blocks** there to use the macOS administrator password prompt.
-
-macOS will ask for an administrator password the first time you start a block.
+If Touch ID is enabled for sudo on your Mac, Focus can use it to start or extend a block. Test it under **Settings → Block**. If the setting is missing, add `auth sufficient pam_tid.so` to `/etc/pam.d/sudo_local` to enable Touch ID for sudo. Otherwise, Focus asks for your administrator password. Turn off **Use Touch ID for blocks** in Settings to use the password prompt instead.
 
 ### Updates
 

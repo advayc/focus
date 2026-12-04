@@ -191,7 +191,6 @@ struct BlockTimeControls<AdditionalActions: View>: View {
                     extensionButtons
                     additionalActions()
                 }
-                .fixedSize(horizontal: true, vertical: false)
                 VStack(spacing: 8) {
                     extensionButtons
                     additionalActions()
@@ -205,24 +204,44 @@ struct BlockTimeControls<AdditionalActions: View>: View {
     }
 
     private var extensionButtons: some View {
-        HStack(spacing: 8) {
-            if let pause {
-                Button(paused ? "Resume" : "Pause", action: pause)
-                    .controlSize(.small)
-                    .disabled(disabled)
-                    .help(paused
-                          ? "Continue the countdown."
-                          : "Freeze the countdown while you step away. The block stays on.")
-                    .buttonHover()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                pauseButton
+                extendButton(15)
+                extendButton(30)
+                customButton
             }
-            extendButton(15)
-            extendButton(30)
-            Button("Custom…", action: custom)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    pauseButton
+                    extendButton(15)
+                }
+                HStack(spacing: 8) {
+                    extendButton(30)
+                    customButton
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var pauseButton: some View {
+        if let pause {
+            Button(paused ? "Resume" : "Pause", action: pause)
                 .controlSize(.small)
                 .disabled(disabled)
-                .help("Add a different number of minutes to this block.")
+                .help(paused
+                      ? "Continue the countdown."
+                      : "Freeze the countdown while you step away. The block stays on.")
                 .buttonHover()
         }
+    }
+
+    private var customButton: some View {
+        Button("Custom…", action: custom)
+            .controlSize(.small)
+            .disabled(disabled)
+            .help("Add a different number of minutes to this block.")
+            .buttonHover()
     }
 
     private func extendButton(_ minutes: Int) -> some View {
@@ -311,6 +330,7 @@ struct FocusMode: View {
     @AppStorage("focusBottomSpotifyGap") private var bottomSpotifyGap = 16.0
     @AppStorage("focusDialScale") private var dialScale = 100.0
     @AppStorage("focusSpotifyWidth") private var spotifyWidth = 100.0
+    @Environment(\.dashboardZoom) private var dashboardZoom
 
     private var activeSession: Session? {
         guard store.running else { return nil }
@@ -318,23 +338,27 @@ struct FocusMode: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
+        MeasuredPage { size in
+            let inset = WindowZoom.screenInset(22, zoom: dashboardZoom)
+            let contentWidth = max(0, size.width - inset * 2)
             Group {
                 if musicEnabled {
-                    splitLayout(width: geometry.size.width, height: geometry.size.height)
+                    splitLayout(width: contentWidth, height: size.height)
                 } else {
-                    timerSection(diameter: scaledDial(min(324, max(208, geometry.size.height * 0.46)), width: geometry.size.width - 44))
+                    timerSection(diameter: scaledDial(min(324, max(208, size.height * 0.46)), width: contentWidth))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .padding(.horizontal, 22)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: contentWidth, height: size.height, alignment: .topLeading)
+            .clipped()
+            .padding(.horizontal, inset)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
         }
     }
 
     @ViewBuilder private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
-        // Horizontal padding is applied by the parent, so pane math must use the inset width.
-        let available = max(0, width - 44)
+        // `width` is already inside the side margin. Panes have to stay inside it.
+        let available = max(0, width)
         if spotifyPosition == "bottom" {
             verticalTimerAndSpotify(
                 height: height,
@@ -366,15 +390,18 @@ struct FocusMode: View {
                     timerSection(diameter: diameter)
                         .frame(width: widths.timer)
                         .frame(maxHeight: .infinity)
+                        .clipped()
                 } else {
                     timerSection(diameter: diameter)
                         .frame(width: widths.timer)
                         .frame(maxHeight: .infinity)
+                        .clipped()
                     splitDivider(width: available, timerIsLeft: true)
                     spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .frame(width: available, height: height, alignment: .center)
+            .clipped()
         }
     }
 

@@ -202,13 +202,13 @@ enum FocusBlock {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-                // Ignore cached authorization and let PAM display its native prompt.
-                process.arguments = ["-k", "-S", "--", executable] + arguments
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+                // sudo's Touch ID PAM module needs a terminal; script provides a PTY for this GUI-launched command.
+                process.arguments = ["-q", "/dev/null", "/usr/bin/sudo", "-k", "--", executable] + arguments
                 process.standardInput = FileHandle.nullDevice
-                process.standardOutput = FileHandle.nullDevice
                 process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
                 let errors = Pipe()
+                process.standardOutput = errors
                 process.standardError = errors
                 do {
                     try process.run()
