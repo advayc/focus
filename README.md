@@ -30,7 +30,7 @@ macOS will ask for an administrator password the first time you start a block.
 
 Focus checks GitHub Releases daily. A notarized update has to be signed by the same developer. An ad-hoc build can install a newer ad-hoc release from this repository after the download matches its checksum, and it can also move up to a notarized build. It waits for an active focus block or Pomodoro break to finish before restarting. Turn automatic installation off in Settings. **Settings → Check for updates** installs a release manually.
 
-**Pause** freezes the block timer or either Pomodoro phase while you step away. A paused block stays on and still cannot be ended early. Resume continues with the same time left. A break pauses on this Mac only.
+**Pause** freezes the block timer or either Pomodoro phase while you step away. A paused block stays on and still cannot be ended early. Resume continues with the same time left. Pausing a break freezes that break's block too.
 
 **Settings → On another device** saves a password and serves a small page on your Wi-Fi, normally `http://<this-mac>:4774`. Your phone or another computer can sign in and see the active session, the last week, and recent blocks. `GET /api/status` shows the phase, the name, and the time left. `GET /api/sessions` shows the recent blocks. Neither includes the blocklist. The password is sent on the local network, so use one you don't use anywhere else. Focus stores only a salted hash. Sharing stays off until a password is saved.
 
@@ -86,9 +86,9 @@ curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.s
 2. Choose a duration, start the block, and name your session. macOS will ask for an administrator password to install the blocking rules.
 3. Use **Statistics** and **Groups** to review your focus time. Focus Mode also offers optional Spotify and Apple Music controls. Lyrics work with either player. The Spotify queue can add the current song or a song you already played, and you can reorder Up Next with ⌘↑ and ⌘↓ or a right-click. Reauthorize Spotify once if you signed in before queue editing.
 
-Choose **Pomodoro** in the timer toolbar for a dedicated countdown. **Pause** holds a focus round or a break. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound (quiet, bright, and classic macOS system sounds). Focus rounds use regular blocking. Breaks are unblocked.
+Choose **Pomodoro** in the timer toolbar for a dedicated countdown. **Pause** holds a focus round or a break. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound (quiet, bright, and classic macOS system sounds). Focus rounds and breaks use the same blocklist. A break stays blocked until it ends. Ending a break early asks for an administrator password to lift the block. A focus round keeps blocking until its own timer ends.
 
-Focus blocks websites using macOS hosts and packet-filter rules and closes blocked apps during the session. The block survives a restart and ends when the timer expires; it cannot be stopped early from the app. You can extend it if you need more time.
+Focus blocks websites using macOS hosts and packet-filter rules and closes blocked apps during the session. The block survives a restart and ends when the timer expires. Ending a Pomodoro break early is the one place Focus asks to lift a block before that time. A focus round keeps blocking until its timer ends. You can extend a focus round if you need more time.
 
 ## Optional: Raycast
 

@@ -93,10 +93,24 @@ struct PomodoroCycle: Codable, Equatable {
     var breakEnd: Date?
     /// Seconds left on a break that was paused. The break clock does not move until resume.
     var pausedRemaining: TimeInterval? = nil
+    /// Set after this break's block has started. Absent on older saved cycles.
+    var breakBlocks: Bool? = nil
 
     var isActive: Bool { phase != .idle }
     var isBreakRunning: Bool { phase.isBreak && breakStart != nil && breakEnd != nil }
     var isBreakPaused: Bool { phase.isBreak && pausedRemaining != nil }
+    /// A break owns the running block only after that block has started. A focus round is separate.
+    var ownsBlock: Bool { phase.isBreak && breakBlocks == true }
+
+    /// When a break should start blocking, or nil when the break is already over.
+    func blockEnd(now: Date) -> Date? {
+        guard isBreakRunning else { return nil }
+        if isBreakPaused, let remaining = pausedRemaining, remaining > 1 {
+            return now.addingTimeInterval(remaining)
+        }
+        guard let end = breakEnd, end.timeIntervalSince(now) > 1 else { return nil }
+        return end
+    }
 
     /// Within the current set: the round that is running, the one a break follows, or the next one to start.
     func round(of rounds: Int) -> Int {
@@ -121,6 +135,8 @@ struct PomodoroCycle: Codable, Equatable {
         phase = .focus
         breakStart = nil
         breakEnd = nil
+        pausedRemaining = nil
+        breakBlocks = nil
         return true
     }
 
@@ -171,6 +187,7 @@ struct PomodoroCycle: Codable, Equatable {
     mutating func skipBreak(now: Date) {
         guard phase.isBreak else { return }
         pausedRemaining = nil
+        breakBlocks = nil
         if standaloneBreak == true { stop(); return }
         phase = .ready
         breakStart = nil
@@ -191,6 +208,8 @@ final class PomodoroController: ObservableObject {
     private var runningObserver: AnyCancellable?
     private var ticker: Timer?
     private var startingRound = false
+    /// The break finished on time while its block was still shutting down. Start the next round after that block ends.
+    private var pendingFocusAfterBreak = false
     private let alarm = PomodoroAlarm()
     /// Ready states older than this are dropped when the app starts again.
     static let staleAfter: TimeInterval = 60 * 60
@@ -238,14 +257,25 @@ final class PomodoroController: ObservableObject {
     }
 
     func startBreak(_ kind: PomodoroPhase) {
-        guard !store.running, !store.startingBlock else { return }
+        guard !store.running, !store.startingBlock, !store.clearingBlock else { return }
+        let wasRunning = cycle.isBreakRunning
         update { $0.startBreak(kind, now: Date(), settings: settings) }
+        guard cycle.isBreakRunning, !wasRunning else { return }
+        attachBreakBlock(cancelStandaloneOnFailure: cycle.standaloneBreak == true && cycle.completed == 0)
     }
 
     func skipBreak() {
-        guard cycle.phase.isBreak else { return }
+        guard cycle.phase.isBreak, !store.startingBlock, !store.clearingBlock else { return }
+        let owned = cycle.ownsBlock && store.running
         update { $0.skipBreak(now: Date()) }
-        if settings.autoStartFocus { startRound() }
+        if owned {
+            store.clearOwnedBlock { [weak self] cleared in
+                guard let self, cleared, self.settings.autoStartFocus, self.cycle.phase == .ready else { return }
+                self.startRound()
+            }
+        } else if settings.autoStartFocus {
+            startRound()
+        }
     }
 
     var isPaused: Bool {
@@ -260,16 +290,46 @@ final class PomodoroController: ObservableObject {
             return
         }
         guard cycle.phase.isBreak else { return }
+        let pause = !cycle.isBreakPaused
+        let wasPaused = cycle.isBreakPaused
         update {
-            if $0.isBreakPaused { $0.resumeBreak(now: Date()) }
-            else { $0.pauseBreak(now: Date()) }
+            if pause { $0.pauseBreak(now: Date()) }
+            else { $0.resumeBreak(now: Date()) }
         }
+        guard cycle.isBreakPaused != wasPaused, cycle.ownsBlock, store.running, store.blockPaused != pause else { return }
+        store.toggleBlockPause()
     }
 
-    func stop() {
-        guard !store.startingBlock else { return }
+    /// Ends the cycle. A break that owns the block asks to lift it. A focus round's block keeps running.
+    func stop(releaseBlock: Bool = true) {
+        guard !store.startingBlock, !store.clearingBlock else { return }
+        let owned = releaseBlock && cycle.ownsBlock && store.running
         alarm.stop()
         update { $0.stop() }
+        if owned { store.clearOwnedBlock() }
+    }
+
+    /// Starts the break's block until `breakEnd`. A cancelled prompt on a new standalone break removes that break.
+    private func attachBreakBlock(cancelStandaloneOnFailure: Bool) {
+        guard let end = cycle.blockEnd(now: Date()), !store.running, !store.startingBlock, !store.clearingBlock else { return }
+        let pauseAfter = cycle.isBreakPaused
+        store.startBlock(until: end) { [weak self] started in
+            guard let self else { return }
+            if started {
+                if !self.cycle.isBreakRunning {
+                    self.store.clearOwnedBlock()
+                    return
+                }
+                self.update { $0.breakBlocks = true }
+                if (pauseAfter || self.cycle.isBreakPaused) && self.store.running && !self.store.blockPaused {
+                    self.store.toggleBlockPause()
+                }
+                return
+            }
+            guard cancelStandaloneOnFailure, !self.store.running,
+                  self.cycle.standaloneBreak == true, self.cycle.completed == 0, self.cycle.phase.isBreak else { return }
+            self.update { $0.stop() }
+        }
     }
 
     private func restore(now: Date) {
@@ -288,14 +348,24 @@ final class PomodoroController: ObservableObject {
             return
         }
         // @Published fires before the store closes the session, so use its planned end.
+        if pendingFocusAfterBreak {
+            pendingFocusAfterBreak = false
+            if cycle.phase == .ready { startRound() }
+            return
+        }
         let end = store.sessions.first.map { $0.actualEnd ?? min(now, $0.plannedEnd) } ?? now
         let current = settings
         var began = false
         update { began = $0.blockEnded(at: min(now, end), settings: current) }
-        guard began else { return }
-        if alert { announce() }
-        // Restore the cycle immediately if the break already ended while Focus was closed.
-        if !alert { update { $0.tick(now: now) } }
+        if began {
+            if alert { announce() }
+            // Restore the cycle immediately if the break already ended while Focus was closed.
+            if !alert { update { $0.tick(now: now) } }
+        }
+        // A break that is still going, including one restored at launch, uses the same blocklist.
+        if cycle.isBreakRunning && !store.running && !store.startingBlock {
+            attachBreakBlock(cancelStandaloneOnFailure: false)
+        }
     }
 
     private func scheduleBreakEnd() {
@@ -317,11 +387,17 @@ final class PomodoroController: ObservableObject {
     deinit { ticker?.invalidate() }
 
     private func tick(now: Date) {
+        let owned = cycle.ownsBlock && store.running
         var finished = false
         update { finished = $0.tick(now: now) }
         guard finished else { return }
         announce()
-        if settings.autoStartFocus { startRound() }
+        guard settings.autoStartFocus else { return }
+        if owned {
+            pendingFocusAfterBreak = true
+        } else {
+            startRound()
+        }
     }
 
     private func announce() {
@@ -407,7 +483,17 @@ final class PomodoroController: ObservableObject {
         precondition(cycle.tick(now: start.addingTimeInterval(14 * 60)) && cycle.phase == .idle)
         let legacy = Data(#"{"phase":"shortBreak","completed":1,"breakStart":0,"breakEnd":300}"#.utf8)
         let restored = try! JSONDecoder().decode(PomodoroCycle.self, from: legacy)
-        precondition(restored.isBreakRunning && restored.standaloneBreak == nil)
+        precondition(restored.isBreakRunning && restored.standaloneBreak == nil && restored.breakBlocks == nil && !restored.ownsBlock)
+        var blocking = PomodoroCycle()
+        blocking.startBreak(.longBreak, now: start, settings: settings)
+        precondition(!blocking.ownsBlock && blocking.blockEnd(now: start) == start.addingTimeInterval(15 * 60))
+        precondition(blocking.blockEnd(now: start.addingTimeInterval(15 * 60 - 0.5)) == nil)
+        blocking.pauseBreak(now: start.addingTimeInterval(60))
+        precondition(blocking.blockEnd(now: start.addingTimeInterval(120)) == start.addingTimeInterval(120 + 14 * 60))
+        blocking.breakBlocks = true
+        precondition(blocking.ownsBlock)
+        precondition(blocking.blockStarted() && blocking.phase == .focus && blocking.breakBlocks == nil && !blocking.ownsBlock)
+        precondition(!PomodoroCycle(phase: .focus, breakBlocks: true).ownsBlock)
         let wild = PomodoroSettings(focusMinutes: 1, shortBreakMinutes: 0, longBreakMinutes: 500, roundsBeforeLongBreak: 1).clamped
         precondition(wild.focusMinutes == minBlockMinutes && wild.shortBreakMinutes == 1 && wild.longBreakMinutes == 60 && wild.roundsBeforeLongBreak == 2)
         let suite = "local.focus.pomodoro.selftest.\(UUID().uuidString)"
@@ -784,7 +870,7 @@ struct PomodoroPanel: View {
                                 .frame(width: 16)
                         }
                         .accessibilityLabel(pomodoro.isPaused ? "Resume" : "Pause")
-                        .help(pomodoro.isPaused ? "Continue this break." : "Freeze this break while you step away. The countdown waits until you resume.")
+                        .help(pomodoro.isPaused ? "Continue this break. The block stays on until the break ends." : "Freeze this break while you step away. The block stays on and the countdown waits until you resume.")
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .buttonHover()
@@ -798,8 +884,8 @@ struct PomodoroPanel: View {
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .foregroundStyle(.secondary)
-                    .disabled(store.startingBlock)
-                    .help(focusSession == nil ? "End the Pomodoro cycle." : "End the cycle. The current focus block runs until its timer ends.")
+                    .disabled(store.startingBlock || store.clearingBlock)
+                    .help(cycle.ownsBlock ? "End the cycle. Focus asks to lift this break's block." : (focusSession == nil ? "End the Pomodoro cycle." : "End the cycle. The current focus block runs until its timer ends."))
                     .padding(.top, 2)
             }
         }
@@ -894,6 +980,8 @@ struct PomodoroPanel: View {
             Button(cycle.standaloneBreak == true ? "End Break" : "Skip Break") { pomodoro.skipBreak() }
                 .buttonStyle(.borderless)
                 .padding(.vertical, 6)
+                .disabled(store.startingBlock || store.clearingBlock)
+                .help(cycle.ownsBlock ? "End this break. Focus asks to lift the block." : "End this break.")
         } else {
             Button {
                 if phase.isBreak { pomodoro.startBreak(phase) }

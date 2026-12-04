@@ -180,6 +180,8 @@ final class Store: ObservableObject {
     @Published private(set) var blockPausedRemaining: TimeInterval = 0
     @Published var readError: String? = nil
     @Published var startingBlock = false
+    /// True while a break is asking to lift the block it owns.
+    @Published var clearingBlock = false
     private var extendingBlock = false
     @Published private(set) var activeApprovalID: String?
     private var statusTimer: Timer?
@@ -327,19 +329,49 @@ final class Store: ObservableObject {
     }
     /// `completion` receives whether the block started.
     func startBlock(minutes: Int, completion: ((Bool) -> Void)? = nil) {
-        guard !startingBlock && !extendingBlock && !running else { completion?(false); return }
+        startBlock(until: Date().addingTimeInterval(Double(minutes * 60)), completion: completion)
+    }
+
+    /// `completion` receives whether the block started. `end` is the absolute end, so a break can match its clock.
+    func startBlock(until end: Date, completion: ((Bool) -> Void)? = nil) {
+        guard !startingBlock && !extendingBlock && !clearingBlock && !running else { completion?(false); return }
+        guard end > Date() else {
+            readError = "Choose a block that ends in the future."
+            completion?(false)
+            return
+        }
         startingBlock = true
         readError = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let approval = try await FocusApproval.prepare()
-                try await FocusBlock.start(minutes: minutes, approval: approval)
+                try await FocusBlock.start(until: end, approval: approval)
                 self.startingBlock = false
                 self.poll()
                 completion?(true)
             } catch {
                 self.startingBlock = false
+                self.readError = error.localizedDescription
+                completion?(false)
+            }
+        }
+    }
+
+    /// Lifts a block that a Pomodoro break owns. A focus round never calls this.
+    func clearOwnedBlock(completion: ((Bool) -> Void)? = nil) {
+        guard !clearingBlock && !startingBlock else { completion?(false); return }
+        clearingBlock = true
+        readError = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await FocusBlock.clearEarly()
+                self.clearingBlock = false
+                self.poll()
+                completion?(true)
+            } catch {
+                self.clearingBlock = false
                 self.readError = error.localizedDescription
                 completion?(false)
             }
@@ -1523,7 +1555,8 @@ struct Dashboard: View {
     }
 
     private var showsPomodoro: Bool {
-        pomodoro.cycle.phase == .focus || (!store.running && (selectedTimerMode == "pomodoro" || pomodoro.cycle.isActive))
+        if pomodoro.cycle.phase == .focus || pomodoro.cycle.phase.isBreak { return true }
+        return !store.running && (selectedTimerMode == "pomodoro" || pomodoro.cycle.isActive)
     }
 
     @ViewBuilder private var compactTimer: some View {
@@ -1918,7 +1951,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ) { [weak self] _ in
                 self?.showWindow()
             }
-            store.onApprovedStop = { [weak self] in self?.pomodoro.stop() }
+            store.onApprovedStop = { [weak self] in self?.pomodoro.stop(releaseBlock: false) }
             store.startMonitoring()
             // A block restored at login should keep Focus in the menu bar.
             store.onSessionStarted = { [weak self] _ in

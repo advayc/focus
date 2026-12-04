@@ -429,7 +429,7 @@ struct FocusMode: View {
 
     private func timerSection(diameter: CGFloat) -> some View {
         VStack(spacing: 16) {
-            if pomodoro.cycle.phase == .focus || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
+            if pomodoro.cycle.phase == .focus || pomodoro.cycle.phase.isBreak || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
                 PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo,
                               large: true, diameter: diameter, windowActive: windowActive)
             } else if let session = activeSession {

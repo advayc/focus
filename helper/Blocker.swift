@@ -123,12 +123,23 @@ enum FocusBlock {
     }
 
     @MainActor static func start(minutes: Int, approval: FocusApprovalTicket? = nil) async throws {
+        try await start(until: Date().addingTimeInterval(Double(minutes * 60)), approval: approval)
+    }
+
+    /// Starts a block that ends at `end`. Breaks use this so the block matches the break clock.
+    @MainActor static func start(until end: Date, approval: FocusApprovalTicket? = nil) async throws {
         let list = load()
         if list.entries.isEmpty && list.apps.isEmpty { throw FocusBlockError("Add at least one website or app in Settings.") }
         if list.allowlist && list.entries.isEmpty { throw FocusBlockError("An allowlist needs at least one website. An empty allowlist would block the whole network.") }
         try save(list)
-        let end = Int(Date().addingTimeInterval(Double(minutes * 60)).timeIntervalSince1970)
-        try await run(command: "start", end: end, approval: approval)
+        let unix = Int(end.timeIntervalSince1970)
+        if unix <= Int(Date().timeIntervalSince1970) { throw FocusBlockError("Choose a block that ends in the future.") }
+        try await run(command: "start", end: unix, approval: approval)
+    }
+
+    /// Lifts a block before its end. Only a break that owns the block may call this.
+    @MainActor static func clearEarly() async throws {
+        try await runPrivileged(["clear", "--emergency"])
     }
 
     @MainActor static func extend(by minutes: Int) async throws {
@@ -161,12 +172,16 @@ enum FocusBlock {
     }
 
     @MainActor private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil, add: Int? = nil) async throws {
-        guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
+        guard executable() != nil else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
         let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), approval: approval, add: add)
         let url = supportURL.appendingPathComponent("block-request.json")
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
-        let arguments = [command, "--request", url.path]
+        try await runPrivileged([command, "--request", url.path])
+    }
+
+    @MainActor private static func runPrivileged(_ arguments: [String]) async throws {
+        guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         let wantsTouchID = UserDefaults.standard.object(forKey: touchIDKey) as? Bool ?? true
         if wantsTouchID, touchIDConfigured,
            LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) {
