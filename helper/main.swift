@@ -533,11 +533,16 @@ final class Store: ObservableObject {
             if let ended { onSessionEnded?(ended) }
         }
     }
-    func setSessionGroup(_ id: UUID, to input: String) throws {
+    func setSessionGroup(_ id: UUID, to input: String, now: Date = Date()) throws {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { throw groupError("That session no longer exists.") }
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = sameGroup(trimmed, "Focus session") ? "Focus session" : try validatedGroupName(trimmed)
         let canonical = groups().first { sameGroup($0, name) } ?? name
+        // An open block that has already started keeps the elapsed time on its current group.
+        if sessions[index].actualEnd == nil, !sameGroup(sessions[index].name, canonical), now > sessions[index].start {
+            try splitActiveSession(at: index, to: canonical, now: now)
+            return
+        }
         let previousSessions = sessions
         let previousGroups = storedGroups
         let previousNextName = nextName
@@ -550,6 +555,36 @@ final class Store: ObservableObject {
         if sessions[index].actualEnd == nil {
             nextName = sameGroup(canonical, "Focus session") ? "Focus session" : canonical
         }
+        if !save() {
+            sessions = previousSessions
+            storedGroups = previousGroups
+            nextName = previousNextName
+            throw groupError("Could not save the session. Try again.")
+        }
+    }
+
+    /// Ends the open session at `now` and continues the same block under `name`.
+    /// Time already spent stays with the original group. The time left belongs to `name`.
+    private func splitActiveSession(at index: Int, to name: String, now: Date) throws {
+        let current = sessions[index]
+        let newEnd: Date
+        if blockPaused {
+            newEnd = now.addingTimeInterval(max(0, blockPausedRemaining))
+        } else {
+            newEnd = max(current.plannedEnd, now)
+        }
+        let previousSessions = sessions
+        let previousGroups = storedGroups
+        let previousNextName = nextName
+        storedGroups = groups()
+        if !sameGroup(name, "Focus session"), !storedGroups.contains(where: { sameGroup($0, name) }) {
+            storedGroups.append(name)
+        }
+        var closed = current
+        closed.actualEnd = now
+        sessions[index] = closed
+        sessions.insert(Session(name: name, start: now, plannedEnd: newEnd), at: 0)
+        nextName = sameGroup(name, "Focus session") ? "Focus session" : name
         if !save() {
             sessions = previousSessions
             storedGroups = previousGroups
@@ -892,10 +927,22 @@ struct SessionGroupEditor: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private var switchesLiveBlock: Bool { session.actualEnd == nil }
+    private var currentGroupLabel: String {
+        sameGroup(session.name, "Focus session") ? "No group" : session.name
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Edit Session").font(.headline)
-            Text(sessionTimeText(session)).font(.caption).foregroundColor(.secondary)
+            Text(switchesLiveBlock ? "Switch group" : "Edit Session").font(.headline)
+            if switchesLiveBlock {
+                Text("Time already spent stays with \(currentGroupLabel). The time left counts toward the group you choose.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(sessionTimeText(session)).font(.caption).foregroundColor(.secondary)
+            }
             Picker("Group", selection: $selectedGroup) {
                 Text("No group").tag("Focus session")
                 ForEach(store.groups(), id: \.self) { name in Text(name).tag(name) }
@@ -915,7 +962,7 @@ struct SessionGroupEditor: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save", action: save)
+                Button(switchesLiveBlock ? "Switch" : "Save", action: save)
                     .keyboardShortcut(.defaultAction)
                     .disabled(selectedGroup.isEmpty && newGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -927,9 +974,16 @@ struct SessionGroupButton: View {
     let session: Session
     @State private var isEditing = false
 
+    private var switchesLiveBlock: Bool { session.actualEnd == nil }
+
     var body: some View {
-        GroupIconButton(symbol: "pencil", label: "Change this session’s group") { isEditing = true }
-        .accessibilityLabel("Edit group for \(session.name), \(sessionTimeText(session))")
+        GroupIconButton(
+            symbol: switchesLiveBlock ? "arrow.left.arrow.right" : "pencil",
+            label: switchesLiveBlock ? "Switch the rest of this block to another group" : "Change this session’s group"
+        ) { isEditing = true }
+        .accessibilityLabel(switchesLiveBlock
+            ? "Switch group for \(session.name)"
+            : "Edit group for \(session.name), \(sessionTimeText(session))")
         .accessibilityIdentifier("edit-session-\(session.id.uuidString)")
         .popover(isPresented: $isEditing) { SessionGroupEditor(store: store, session: session) }
     }
@@ -2571,8 +2625,36 @@ if CommandLine.arguments.contains("--self-test") {
     let active = Session(name: "Study A", start: splitStart, plannedEnd: splitStart.addingTimeInterval(3600), estimatedStart: true)
     splitStore.sessions.append(active)
     splitStore.running = true
-    try! splitStore.setSessionGroup(active.id, to: "Study B")
+    try! splitStore.setSessionGroup(active.id, to: "Study B", now: active.start)
     precondition(splitStore.sessions.last?.id == active.id && splitStore.sessions.last?.name == "Study B" && splitStore.sessions.last?.actualEnd == nil && splitStore.sessions.last?.plannedEnd == active.plannedEnd && splitStore.sessions.last?.estimatedStart == true && splitStore.running && splitStore.nextName == "Study B")
+    let switchStart = splitStart.addingTimeInterval(7200)
+    let switchMid = switchStart.addingTimeInterval(600)
+    let liveMath = Session(name: "Math", start: switchStart, plannedEnd: switchStart.addingTimeInterval(3600))
+    splitStore.sessions = [liveMath]
+    splitStore.running = true
+    try! splitStore.setSessionGroup(liveMath.id, to: "Physics", now: switchMid)
+    precondition(splitStore.sessions.count == 2)
+    let switched = splitStore.sessions[0]
+    let kept = splitStore.sessions[1]
+    precondition(switched.name == "Physics" && switched.actualEnd == nil && switched.start == switchMid && switched.plannedEnd == liveMath.plannedEnd)
+    precondition(kept.id == liveMath.id && kept.name == "Math" && kept.start == switchStart && kept.actualEnd == switchMid)
+    precondition(splitStore.nextName == "Physics" && splitStore.running)
+    precondition(splitStore.focus(group: "Math", from: switchStart, to: switchStart.addingTimeInterval(4000), now: switchMid.addingTimeInterval(3000)) == 600)
+    precondition(splitStore.focus(group: "Physics", from: switchStart, to: switchStart.addingTimeInterval(4000), now: switchMid.addingTimeInterval(3000)) == 3000)
+    precondition(splitStore.focus(from: switchStart, to: switchStart.addingTimeInterval(4000), now: switchMid.addingTimeInterval(3000)) == 3600)
+    try! splitStore.setSessionGroup(switched.id, to: "physics", now: switchMid.addingTimeInterval(60))
+    precondition(splitStore.sessions.count == 2 && splitStore.sessions[0].id == switched.id && splitStore.sessions[0].actualEnd == nil)
+    let pauseStart = switchStart.addingTimeInterval(8000)
+    let pauseAt = pauseStart.addingTimeInterval(900)
+    let pausedSession = Session(name: "History", start: pauseStart, plannedEnd: pauseStart.addingTimeInterval(3600))
+    splitStore.sessions = [pausedSession]
+    splitStore.apply(BlockState(running: true, end: pausedSession.plannedEnd, paused: true, remaining: 1800), now: pauseAt)
+    try! splitStore.setSessionGroup(pausedSession.id, to: "English", now: pauseAt)
+    precondition(splitStore.sessions.contains { $0.id == pausedSession.id && $0.name == "History" && $0.actualEnd == pauseAt })
+    let english = splitStore.sessions.first { $0.actualEnd == nil }
+    precondition(english?.name == "English" && english?.start == pauseAt && english?.plannedEnd == pauseAt.addingTimeInterval(1800))
+    precondition(splitStore.focus(group: "History", from: pauseStart, to: pauseStart.addingTimeInterval(5000), now: pauseAt.addingTimeInterval(1800)) == 900)
+    precondition(splitStore.focus(group: "English", from: pauseStart, to: pauseStart.addingTimeInterval(5000), now: pauseAt.addingTimeInterval(1800)) == 1800)
     let blockerURL = path.deletingLastPathComponent().appendingPathComponent("write-failure")
     let blockerData = Data("existing file".utf8)
     try! blockerData.write(to: blockerURL)
@@ -2609,7 +2691,7 @@ if CommandLine.arguments.contains("--self-test") {
     explicitNone.apply(BlockState(running: true, end: noneEnd), now: noneEnd)
     explicitNone.apply(BlockState(running: true, end: noneEnd.addingTimeInterval(600)), now: noneEnd.addingTimeInterval(10))
     precondition(explicitNone.sessions[0].name == "Math" && explicitNone.nextName == "Math")
-    try! explicitNone.setSessionGroup(explicitNone.sessions[0].id, to: "Physics")
+    try! explicitNone.setSessionGroup(explicitNone.sessions[0].id, to: "Physics", now: explicitNone.sessions[0].start)
     precondition(explicitNone.sessions[0].name == "Physics" && explicitNone.nextName == "Physics" && explicitNone.rememberedGroup() == "Physics")
     precondition(BlockedAppChrome.showsGroupColor(for: "calc (apsc 171)"))
     precondition(!BlockedAppChrome.showsGroupColor(for: "Focus session"))
