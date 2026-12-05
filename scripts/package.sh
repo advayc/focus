@@ -166,10 +166,22 @@ if [ "$want_zip" -eq 1 ]; then
   mkdir -p "$bundle"
   /usr/bin/ditto "$app" "$bundle/Focus.app"
   /bin/cp "$project_dir/scripts/install-app.sh" "$bundle/install-app.sh"
-  cat > "$bundle/How to open.txt" <<'EOF'
-Open Focus.app. Focus appears in the menu bar and starts at login.
+  if [ "$notarize" -eq 1 ]; then
+    cat > "$bundle/How to open.txt" <<'EOF'
+Drag Focus.app to Applications or move it out of this download folder, then open it.
+Focus appears in the menu bar and starts at login.
 macOS will ask for administrator permission the first time you start a block.
 EOF
+  else
+    cat > "$bundle/How to open.txt" <<'EOF'
+This build is ad-hoc signed. Apple has not notarized it.
+macOS may prevent a downloaded copy from opening.
+For standard Gatekeeper approval, use a Developer ID signed, notarized release.
+
+If Focus opens, it runs from the menu bar and starts at login.
+macOS will ask for administrator permission the first time you start a block.
+EOF
+  fi
   /usr/bin/ditto -c -k "$bundle" "$stage/Focus.zip"
   (
     cd "$stage"

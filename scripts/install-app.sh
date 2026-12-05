@@ -86,7 +86,13 @@ staged_app="$stage_dir/Focus.app"
 
 # Preserve the original signature and notarization ticket.
 /usr/bin/ditto "$source_app" "$staged_app"
-codesign --verify --deep --strict "$staged_app"
+if ! codesign --verify --deep --strict "$staged_app" 2>/dev/null; then
+  # Finder and some sync providers attach these attributes to otherwise valid bundles.
+  # Preserve the download's quarantine and all signing metadata.
+  /usr/bin/xattr -rd com.apple.FinderInfo "$staged_app" 2>/dev/null || true
+  /usr/bin/xattr -rd com.apple.ResourceFork "$staged_app" 2>/dev/null || true
+  codesign --verify --deep --strict "$staged_app"
+fi
 
 "$staged_app/Contents/MacOS/focus-block" self-test
 "$staged_app/Contents/MacOS/Focus" --self-test >/dev/null
