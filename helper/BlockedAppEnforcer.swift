@@ -166,6 +166,8 @@ enum BlockedAppFeedback {
         let byPID = Dictionary(uniqueKeysWithValues: apps.map { (Int($0.processIdentifier), $0) })
         let orderedIDs = windows.compactMap { $0[kCGWindowNumber as String] as? Int }
         let indices = Dictionary(orderedIDs.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var keyboardCover: ShieldPanel?
         var present = Set<CGWindowID>()
         for window in windows {
             guard let pid = window[kCGWindowOwnerPID as String] as? Int, let app = byPID[pid],
@@ -199,6 +201,7 @@ enum BlockedAppFeedback {
                 panels[id] = panel
                 panel.show(app: app, frame: frame, radius: radius)
             }
+            if keyboardCover == nil && app.processIdentifier == frontPID { keyboardCover = panel }
             if let windowIndex = indices[Int(id)], indices[panel.windowNumber] != windowIndex - 1 {
                 panel.order(.above, relativeTo: Int(id))
             }
@@ -207,6 +210,13 @@ enum BlockedAppFeedback {
             panels.removeValue(forKey: id)?.orderOut(nil)
             placedFrames.removeValue(forKey: id)
         }
+        // A nonactivating panel can own keyboard focus without changing the frontmost app.
+        if let keyboardCover {
+            if !keyboardCover.isKeyWindow { keyboardCover.makeKey() }
+        } else if let cover = NSApp.keyWindow as? ShieldPanel {
+            cover.resignKey()
+        }
+
     }
 
     private func scheduleRefresh() {
@@ -291,7 +301,7 @@ private final class ShieldPanel: NSPanel {
         panel.isMovableByWindowBackground = false
         panel.ignoresMouseEvents = false
         panel.animationBehavior = .none
-        panel.becomesKeyOnlyIfNeeded = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.level = .normal
         panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle, .stationary]
@@ -354,7 +364,24 @@ private final class ShieldPanel: NSPanel {
         super.orderOut(sender)
     }
 
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if !event.isARepeat { deny() }
+        return true
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown:
+            if !event.isARepeat { deny() }
+        case .keyUp, .flagsChanged:
+            break
+        default:
+            super.sendEvent(event)
+        }
+    }
+
     override var canBecomeMain: Bool { false }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -616,7 +643,7 @@ private final class ShieldBackdrop: NSView {
         super.init(frame: frame)
         wantsLayer = true
         // A static backing avoids continuously sampling and blurring the covered app.
-        layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.94).cgColor
+        layer?.backgroundColor = NSColor(white: 0.12, alpha: 1).cgColor
         applyChrome()
     }
 
