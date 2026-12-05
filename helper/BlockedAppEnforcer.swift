@@ -616,7 +616,7 @@ private final class ShieldBackdrop: NSView {
         super.init(frame: frame)
         wantsLayer = true
         // A static backing avoids continuously sampling and blurring the covered app.
-        layer?.backgroundColor = NSColor(white: 0.075, alpha: 1).cgColor
+        layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.94).cgColor
         applyChrome()
     }
 
