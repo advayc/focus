@@ -4,7 +4,7 @@ Focus is a macOS menu-bar app that blocks distracting websites and apps while yo
 
 <p align="center">
   <a href="media/focus-demo.mp4">
-    <img src="media/focus-demo.gif" alt="Focus walkthrough showing session start and completion, Lavender Buds in Spotify, website blocking, and Pomodoro" width="900">
+    <img src="media/focus-demo-poster.png" alt="Focus demo featuring Pomodoro, Settings, Spotify, app and website blocking, and weekly statistics" width="680">
   </a>
 </p>
 
@@ -17,6 +17,12 @@ Focus is a macOS menu-bar app that blocks distracting websites and apps while yo
 Focus requires macOS 13 or later. With a notarized release, open the DMG, drag Focus.app to Applications, and open it. Focus appears in the menu bar, starts at login, and includes its blocker.
 
 Check the [release notes](https://github.com/advayc/focus/releases/latest) for signing status before downloading. Ad-hoc builds can be rejected by Gatekeeper. Standard first launch requires a notarized build. macOS asks for administrator access when Focus starts applying system-wide website blocks. If Spotify requests Automation access, allow Focus to control Spotify in **System Settings → Privacy & Security → Automation**.
+
+To install from Terminal, copy and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
+```
 
 Focus 1.3.0 cuts idle CPU by replacing display-link timers with one-second clocks, skipping unchanged block-status reads, scanning blocked windows less often, and dropping the Focus window’s SwiftUI tree when you close it. End-of-session sounds now include the rest of the macOS system catalog, and Settings includes a larger set of built-in dial themes.
 
