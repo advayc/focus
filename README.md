@@ -4,7 +4,7 @@ Focus is a macOS menu-bar app that blocks distracting websites and apps while yo
 
 <p align="center">
   <a href="media/focus-demo.mp4">
-    <img src="media/focus-demo-poster.png" alt="Focus demo featuring Pomodoro, Settings, Spotify, app and website blocking, and weekly statistics" width="680">
+    <img src="media/focus-demo-poster.png" alt="Focus demo featuring Pomodoro, Settings, Spotify, app and website blocking, and weekly statistics" width="900">
   </a>
 </p>
 
