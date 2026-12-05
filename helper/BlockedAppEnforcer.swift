@@ -108,6 +108,10 @@ enum BlockedAppFeedback {
     private let overview = OverviewWatch()
     private var overviewUntil: TimeInterval = 0
     private var placedFrames: [CGWindowID: NSRect] = [:]
+    private var dockRegions: [NSRect] = []
+    private var dockMonitor: Any?
+    private var dockClickUntil: TimeInterval = 0
+    private var dockCoversRaised = false
 
     func configure(identifiers: Set<String>, end: Date?) {
         let changed = self.identifiers != identifiers || self.end != end
@@ -162,6 +166,9 @@ enum BlockedAppFeedback {
         }
         let screenScales = NSScreen.screens.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
         let screens = screenScales.map(\.frame)
+        updateDockRegions()
+        let protectDockClick = shouldRaiseForDock(at: NSEvent.mouseLocation)
+        dockCoversRaised = protectDockClick
         let height = OverlayGeometry.primaryHeight(from: screens)
         let byPID = Dictionary(uniqueKeysWithValues: apps.map { (Int($0.processIdentifier), $0) })
         let orderedIDs = windows.compactMap { $0[kCGWindowNumber as String] as? Int }
@@ -202,7 +209,9 @@ enum BlockedAppFeedback {
                 panel.show(app: app, frame: frame, radius: radius)
             }
             if keyboardCover == nil && app.processIdentifier == frontPID { keyboardCover = panel }
-            if let windowIndex = indices[Int(id)], indices[panel.windowNumber] != windowIndex - 1 {
+            let levelChanged = panel.setDockProtection(protectDockClick, over: id)
+            if !protectDockClick && !levelChanged,
+               let windowIndex = indices[Int(id)], indices[panel.windowNumber] != windowIndex - 1 {
                 panel.order(.above, relativeTo: Int(id))
             }
         }
@@ -210,6 +219,7 @@ enum BlockedAppFeedback {
             panels.removeValue(forKey: id)?.orderOut(nil)
             placedFrames.removeValue(forKey: id)
         }
+        updateDockMonitor()
         // A nonactivating panel can own keyboard focus without changing the frontmost app.
         if let keyboardCover {
             if !keyboardCover.isKeyWindow { keyboardCover.makeKey() }
@@ -217,6 +227,63 @@ enum BlockedAppFeedback {
             cover.resignKey()
         }
 
+    }
+
+    private func updateDockRegions() {
+        let preferences = UserDefaults.standard.persistentDomain(forName: "com.apple.dock") ?? [:]
+        let position = preferences["orientation"] as? String ?? "bottom"
+        let autoHide = preferences["autohide"] as? Bool ?? false
+        let tileSize = preferences["tilesize"] as? Double ?? 64
+        dockRegions = NSScreen.screens.compactMap { screen in
+            let frame = screen.frame
+            let visible = screen.visibleFrame
+            let reserved: CGFloat
+            switch position {
+            case "left": reserved = visible.minX - frame.minX
+            case "right": reserved = frame.maxX - visible.maxX
+            default: reserved = visible.minY - frame.minY
+            }
+            guard reserved > 0 || autoHide else { return nil }
+            let depth = reserved > 0 ? reserved : max(tileSize, 24) + 12
+            switch position {
+            case "left": return NSRect(x: frame.minX, y: frame.minY, width: depth, height: frame.height)
+            case "right": return NSRect(x: frame.maxX - depth, y: frame.minY, width: depth, height: frame.height)
+            default: return NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: depth)
+            }
+        }
+    }
+
+    private func shouldRaiseForDock(at location: NSPoint) -> Bool {
+        ProcessInfo.processInfo.systemUptime < dockClickUntil || dockRegions.contains { $0.contains(location) }
+    }
+
+    private func updateDockMonitor() {
+        guard !panels.isEmpty else {
+            if let dockMonitor { NSEvent.removeMonitor(dockMonitor) }
+            dockMonitor = nil
+            dockClickUntil = 0
+            dockCoversRaised = false
+            return
+        }
+        guard dockMonitor == nil else { return }
+        dockMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .leftMouseUp]
+        ) { [weak self] event in
+            let type = event.type
+            MainActor.assumeIsolated { self?.handleDockPointer(type) }
+        }
+    }
+
+    private func handleDockPointer(_ type: NSEvent.EventType) {
+        let location = NSEvent.mouseLocation
+        if (type == .leftMouseDown || type == .leftMouseUp),
+           dockRegions.contains(where: { $0.contains(location) }) {
+            dockClickUntil = ProcessInfo.processInfo.systemUptime + 0.35
+        }
+        let raised = shouldRaiseForDock(at: location)
+        guard raised != dockCoversRaised else { return }
+        dockCoversRaised = raised
+        for (id, panel) in panels { panel.setDockProtection(raised, over: id) }
     }
 
     private func scheduleRefresh() {
@@ -241,6 +308,7 @@ enum BlockedAppFeedback {
         panels.removeAll()
         placedFrames.removeAll()
         for panel in oldPanels.values { panel.orderOut(nil) }
+        updateDockMonitor()
     }
 
     private func stop() {
@@ -341,6 +409,21 @@ private final class ShieldPanel: NSPanel {
         setFrame(frame, display: true, animate: false)
         // didMove can be delivered on the next turn. Hold the flag until that has run.
         DispatchQueue.main.async { [weak self] in self?.applyingFrame = false }
+    }
+
+    /// Dock activation can raise its target before the workspace notification arrives.
+    /// An already covered window stays behind this layer throughout that reorder.
+    @discardableResult
+    func setDockProtection(_ raised: Bool, over windowID: CGWindowID) -> Bool {
+        let desired = raised ? NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1) : .normal
+        guard level != desired else { return false }
+        level = desired
+        if raised {
+            orderFrontRegardless()
+        } else {
+            order(.above, relativeTo: Int(windowID))
+        }
+        return true
     }
 
     func watchExternalFrames() {
