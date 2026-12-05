@@ -13,6 +13,10 @@ struct FocusHistory: View {
     @State private var selectedWeek: Date?
     @State private var calendarError: String?
     @State private var openingEvent = false
+    @State private var showWeeklySidebar = true
+    @State private var weeklySidebar = WeeklySidebar.sessions
+
+    private enum WeeklySidebar: String, CaseIterable { case sessions = "Sessions", groups = "Groups" }
     @Environment(\.dashboardZoom) private var dashboardZoom
 
     private struct Period: Identifiable {
@@ -64,6 +68,23 @@ struct FocusHistory: View {
         let totals = periods.reduce(into: [String: Double]()) { sums, period in
             for (group, seconds) in period.totals { sums[group, default: 0] += seconds }
         }
+        Group {
+            if range == .week {
+                weeklyView(summary: summary, first: first, last: last, periods: periods,
+                           inspected: inspected, groups: groups, totals: totals)
+            } else {
+                chartHistory(summary: summary, first: first, last: last, periods: periods,
+                             inspected: inspected, groups: groups, totals: totals)
+            }
+        }
+        .onChange(of: range) { _ in selected = nil; selectedWeek = nil; groupFilter = nil; showAllSessions = false }
+        .alert("Calendar", isPresented: Binding(get: { calendarError != nil }, set: { if !$0 { calendarError = nil } })) {
+            Button("OK") { calendarError = nil }
+        } message: { Text(calendarError ?? "") }
+    }
+
+    private func chartHistory(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket,
+                              periods: [Period], inspected: Period?, groups: [String], totals: [String: Double]) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 overviewCard(summary: summary, first: first, last: last, periods: periods, groups: groups, totals: totals)
@@ -85,10 +106,131 @@ struct FocusHistory: View {
             .padding(.vertical, 22)
             .frame(maxWidth: .infinity)
         }
-        .onChange(of: range) { _ in selected = nil; selectedWeek = nil; groupFilter = nil; showAllSessions = false }
-        .alert("Calendar", isPresented: Binding(get: { calendarError != nil }, set: { if !$0 { calendarError = nil } })) {
-            Button("OK") { calendarError = nil }
-        } message: { Text(calendarError ?? "") }
+    }
+
+    private func weeklyView(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket,
+                            periods: [Period], inspected: Period?, groups: [String], totals: [String: Double]) -> some View {
+        let timeline = VStack(alignment: .leading, spacing: 14) {
+            heading(summary: summary, first: first, last: last)
+            if !totals.isEmpty { legend(totals, groups: groups) }
+            weekCalendar(periods)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        return GeometryReader { geometry in
+            if showWeeklySidebar && geometry.size.width >= 880 {
+                HStack(spacing: 0) {
+                    ScrollView { timeline }
+                    Divider()
+                    ScrollView { weeklyDetails(inspected, first: first, last: last, groups: groups) }
+                        .frame(width: 310)
+                        .background(.regularMaterial)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        timeline
+                        if showWeeklySidebar {
+                            Divider()
+                            weeklyDetails(inspected, first: first, last: last, groups: groups)
+                                .background(.regularMaterial)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func weeklyDetails(_ inspected: Period?, first: StatisticsBucket, last: StatisticsBucket, groups: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Picker("Sidebar content", selection: $weeklySidebar) {
+                ForEach(WeeklySidebar.allCases, id: \.self) { section in
+                    Text(section.rawValue).tag(section)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if weeklySidebar == .sessions {
+                sessionList(inspected, first: first, last: last)
+            } else {
+                groupTotals(groups: groups)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func weekCalendar(_ periods: [Period]) -> some View {
+        let sessions = store.sessions.filter { session in
+            groupFilter.map { sameGroup(name(session), $0) } ?? true
+        }.sorted { $0.start < $1.start }
+
+        return ViewThatFits(in: .horizontal) {
+            calendarColumns(periods, sessions: sessions)
+            ScrollView(.horizontal) { calendarColumns(periods, sessions: sessions) }
+        }
+    }
+
+    private func calendarColumns(_ periods: [Period], sessions: [Session]) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(periods) { period in
+                let entries = sessions.filter { $0.start < period.bucket.end && end($0) > period.bucket.start }
+                let isToday = Calendar.current.isDate(period.id, inSameDayAs: now)
+                let isSelected = selected == period.id
+                VStack(alignment: .leading, spacing: 5) {
+                    Button {
+                        select(period)
+                        weeklySidebar = .sessions
+                        showWeeklySidebar = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(period.bucket.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            Text(period.id.formatted(.dateTime.day()))
+                                .font(.title2.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(isToday || isSelected ? Color.accentColor : Color.primary)
+                            Text(durationText(displayedTotal(period)))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .buttonHover()
+                    .accessibilityLabel(period.bucket.detail + ", " + durationText(displayedTotal(period)))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+                    Divider().padding(.vertical, 4)
+                    ForEach(entries) { session in
+                        let start = max(session.start, period.bucket.start)
+                        let stop = min(end(session), period.bucket.end)
+                        let tint = color(for: name(session))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(name(session)).font(.caption.weight(.semibold)).lineLimit(2)
+                            Text(start.formatted(.dateTime.hour().minute()))
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(tint.opacity(0.17), in: RoundedRectangle(cornerRadius: 7))
+                        .help(name(session) + " · " + durationText(stop.timeIntervalSince(start)))
+                    }
+                }
+                .padding(8)
+                .frame(minWidth: 80, maxWidth: .infinity, minHeight: 250, alignment: .topLeading)
+                .background(isSelected ? Color.accentColor.opacity(0.09) : Color.clear)
+                .overlay(alignment: .trailing) {
+                    if period.id != periods.last?.id {
+                        Rectangle().fill(.primary.opacity(0.11)).frame(width: 1)
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 560)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)) }
     }
 
     private func overviewCard(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket, periods: [Period], groups: [String], totals: [String: Double]) -> some View {
@@ -136,6 +278,13 @@ struct FocusHistory: View {
                     ForEach(StatisticsRange.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .labelsHidden().frame(width: 150).accessibilityLabel("Time range")
+                if range == .week {
+                    Button { showWeeklySidebar.toggle() } label: {
+                        Image(systemName: "sidebar.right")
+                    }
+                    .accessibilityLabel(showWeeklySidebar ? "Hide sidebar" : "Show sidebar")
+                    .help(showWeeklySidebar ? "Hide sidebar" : "Show sidebar")
+                }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {

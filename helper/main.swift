@@ -948,6 +948,18 @@ private let dashboardBackground = NSColor(name: nil) { appearance in
     return NSColor(calibratedWhite: 0.96, alpha: 1)
 }
 
+private struct WeeklyWindowMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let material = NSVisualEffectView()
+        material.material = .underWindowBackground
+        material.blendingMode = .behindWindow
+        material.state = .followsWindowActiveState
+        return material
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
 /// Page zoom steps, matching the sizes Chrome offers around 100%.
 /// Zoom scales the content inside the current window. The window frame stays put.
 enum WindowZoom {
@@ -1024,6 +1036,7 @@ final class DashboardWindowState: ObservableObject {
     @Published var zoom: Double
     @Published var zoomHUD = false
     var resize: ((Bool, Bool, String, Bool) -> Void)?
+    var updateChrome: ((Bool, Bool) -> Void)?
     private var hideZoomHUD: DispatchWorkItem?
 
     init() {
@@ -1137,6 +1150,8 @@ struct Dashboard: View {
     private var useLargeWindow: Bool {
         page == .history || page == .blocklist || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer)
     }
+    private var showsWeeklyCalendar: Bool { page == .history && range == .week }
+
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
     init(store: Store, pomodoro: PomodoroController, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
@@ -1226,8 +1241,24 @@ struct Dashboard: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: dashboardBackground))
-        .onAppear { if !snapshot { updateWindowSize() } }
+        .background {
+            if showsWeeklyCalendar {
+                WeeklyWindowMaterial()
+                    .overlay(Color(nsColor: dashboardBackground).opacity(0.35))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            } else {
+                Color(nsColor: dashboardBackground)
+            }
+        }
+        .onAppear {
+            if !snapshot {
+                updateWindowSize()
+                updateWindowChrome()
+            }
+        }
+        .onChange(of: page) { _ in if !snapshot { updateWindowChrome() } }
+        .onChange(of: range) { _ in if !snapshot { updateWindowChrome() } }
         .onChange(of: useLargeWindow) { _ in updateWindowSize() }
         .onChange(of: useRegularSpotifyWindow) { _ in updateWindowSize() }
         .onChange(of: spotifyPosition) { _ in updateWindowSize() }
@@ -1731,6 +1762,10 @@ struct Dashboard: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func updateWindowChrome() {
+        windowState.updateChrome?(page == .settings, showsWeeklyCalendar)
+    }
+
     private func updateWindowSize() {
         windowState.requestSize(
             large: useLargeWindow,
@@ -1874,6 +1909,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hostingView.sizingOptions = []
         windowState.resize = { [weak self] large, showsSpotify, position, centerLyrics in
             self?.resizeWindow(large: large, showsSpotify: showsSpotify, position: position, centerLyrics: centerLyrics)
+        }
+        windowState.updateChrome = { [weak window] settings, weekly in
+            guard let window else { return }
+            window.title = settings ? "Focus Settings" : "Focus"
+            window.titlebarAppearsTransparent = !(settings || weekly)
+            window.isOpaque = !weekly
+            window.backgroundColor = weekly ? .clear : dashboardBackground
         }
         window.contentView = hostingView
         installZoomMonitor()
