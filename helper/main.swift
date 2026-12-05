@@ -1944,9 +1944,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         if !isDemo {
-            BlockedAppOverlay.shared.store = store
+            BlockedAppEnforcer.shared.store = store
             store.onBlockedAppsChanged = { identifiers, end in
-                MainActor.assumeIsolated { BlockedAppOverlay.shared.configure(identifiers: identifiers, end: end) }
+                MainActor.assumeIsolated { BlockedAppEnforcer.shared.configure(identifiers: identifiers, end: end) }
             }
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             item.autosaveName = NSStatusItem.AutosaveName("SelfControlTracker")
@@ -2569,34 +2569,6 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(explicitNone.sessions[0].name == "Math" && explicitNone.nextName == "Math")
     try! explicitNone.setSessionGroup(explicitNone.sessions[0].id, to: "Physics")
     precondition(explicitNone.sessions[0].name == "Physics" && explicitNone.nextName == "Physics" && explicitNone.rememberedGroup() == "Physics")
-    let cocoaFrame = OverlayGeometry.cocoaFrame(fromQuartz: CGRect(x: 100, y: 50, width: 200, height: 300), primaryHeight: 1000)
-    precondition(cocoaFrame.origin.x == 100 && cocoaFrame.origin.y == 650 && cocoaFrame.width == 200 && cocoaFrame.height == 300)
-    precondition(OverlayGeometry.primaryHeight(from: [NSRect(x: 1440, y: 0, width: 800, height: 600), NSRect(x: 0, y: 0, width: 1440, height: 900)]) == 900)
-    let aligned = OverlayGeometry.aligned(NSRect(x: 10.4, y: 20.6, width: 100.2, height: 50.8), scale: 2)
-    precondition(abs(aligned.origin.x - 10.5) < 0.001 && abs(aligned.origin.y - 20.5) < 0.001)
-    precondition(OverlayGeometry.cornerRadius(for: NSRect(x: 0, y: 0, width: 1440, height: 900), screens: [NSRect(x: 0, y: 0, width: 1440, height: 900)]) == 0)
-    precondition(OverlayGeometry.cornerRadius(for: NSRect(x: 80, y: 80, width: 800, height: 500), screens: [NSRect(x: 0, y: 0, width: 1440, height: 900)]) > 0)
-    let nested = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 800, height: 600)), (2, NSRect(x: 0, y: 40, width: 800, height: 560))])
-    precondition(nested?.0 == 1)
-    let primary = OverlayGeometry.primary([(1, NSRect(x: 0, y: 0, width: 400, height: 400)), (2, NSRect(x: 500, y: 0, width: 900, height: 700))])
-    precondition(primary?.0 == 2)
-    let missionControl: [[String: Any]] = [[kCGWindowOwnerName as String: "Dock", kCGWindowName as String: "Mission Control"]]
-    precondition(OverlayGeometry.overviewActive(missionControl))
-    let overviewBounds: [String: Any] = ["Y": -1, "X": 0, "Width": 100, "Height": 100]
-    let dockOverview: [[String: Any]] = [[kCGWindowOwnerName as String: "Dock", kCGWindowBounds as String: overviewBounds]]
-    precondition(OverlayGeometry.overviewActive(dockOverview))
-    let barBounds: [String: Any] = ["Y": 0, "X": 0, "Width": 1470, "Height": 956]
-    let dockBar: [[String: Any]] = [[kCGWindowOwnerName as String: "Dock", kCGWindowBounds as String: barBounds]]
-    precondition(!OverlayGeometry.overviewActive(dockBar))
-    precondition(!OverlayGeometry.overviewActive([[kCGWindowOwnerName as String: "Messages", kCGWindowName as String: "Mission Control"]]))
-    let placed = NSRect(x: 80, y: 40, width: 900, height: 700)
-    precondition(OverlayGeometry.overviewFrame(NSRect(x: 200, y: 180, width: 280, height: 180), comparedTo: placed))
-    precondition(!OverlayGeometry.overviewFrame(NSRect(x: 80, y: 40, width: 760, height: 620), comparedTo: placed))
-    precondition(OverlayGeometry.frameDrifted(NSRect(x: 200, y: 40, width: 900, height: 700), from: placed))
-    precondition(!OverlayGeometry.frameDrifted(NSRect(x: 82, y: 41, width: 900, height: 700), from: placed))
-    precondition(BlockedAppChrome.shakeOffset(amount: 8, shakes: 3, progress: 0) == 0)
-    precondition(abs(BlockedAppChrome.shakeOffset(amount: 8, shakes: 3, progress: 1)) < 0.0001)
-    precondition(abs(BlockedAppChrome.shakeOffset(amount: 8, shakes: 3, progress: 0.5) + 8) < 0.0001)
     precondition(BlockedAppChrome.showsGroupColor(for: "calc (apsc 171)"))
     precondition(!BlockedAppChrome.showsGroupColor(for: "Focus session"))
     precondition(!BlockedAppChrome.showsGroupColor(for: "  "))

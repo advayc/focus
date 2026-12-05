@@ -86,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.s
 
 Choose **Pomodoro** in the timer toolbar for a dedicated countdown. **Pause** holds a focus round or a break. Start a focus round or choose **Short Break** or **Long Break** to take a standalone break. The default cycle is 25 minutes of focus, a 5-minute short break, and a 15-minute long break after every 4 rounds. Use the display button to switch between digits and a dial. In **Pomodoro settings**, adjust durations and auto-start, or choose and preview the end sound (quiet, bright, and classic macOS system sounds). Focus rounds and breaks use the same blocklist. A break stays blocked until it ends. Ending a break early asks for an administrator password to lift the block. A focus round keeps blocking until its own timer ends.
 
-Focus blocks websites using macOS hosts and packet-filter rules and closes blocked apps during the session. The block survives a restart and ends when the timer expires. Ending a Pomodoro break early is the one place Focus asks to lift a block before that time. A focus round keeps blocking until its timer ends. You can extend a focus round if you need more time.
+Focus blocks websites using macOS hosts and packet-filter rules and hides blocked apps across displays and Spaces during the session. The block survives a restart and ends when the timer expires. Ending a Pomodoro break early is the one place Focus asks to lift a block before that time. A focus round keeps blocking until its timer ends. You can extend a focus round if you need more time.
 
 ## Optional: Raycast
 

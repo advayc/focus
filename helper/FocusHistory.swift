@@ -127,7 +127,7 @@ struct FocusHistory: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Focus over time").font(.title.weight(.semibold))
+                    Text(range == .week ? "Weekly focus" : "Focus over time").font(.title.weight(.semibold))
                     Text(isDemo ? "Example data" : dateSpan(first.start, min(now, last.end)))
                         .foregroundStyle(.secondary)
                 }
@@ -161,14 +161,9 @@ struct FocusHistory: View {
             Text(value).font(.title3.weight(.semibold)).monospacedDigit()
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
-        }
         .accessibilityElement(children: .combine)
     }
 
@@ -178,9 +173,10 @@ struct FocusHistory: View {
 
     private func barChart(_ periods: [Period], groups: [String]) -> some View {
         let largest = periods.map(\.total).max() ?? 0
-        let step = max(1800, ceil(largest / 10800) * 3600)
+        let tickUnit: Double = largest > 10800 ? 3600 : 900
+        let step = max(tickUnit, ceil(largest / (3 * tickUnit)) * tickUnit)
         let scale = step * 3
-        let chartHeight: CGFloat = 146
+        let chartHeight: CGFloat = range == .week ? 164 : 146
         return HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .trailing, spacing: 0) {
                 ForEach((0...3).reversed(), id: \.self) { tick in
@@ -210,8 +206,14 @@ struct FocusHistory: View {
                 .frame(height: chartHeight + 6)
                 HStack(spacing: 4) {
                     ForEach(periods) { period in
-                        Text(period.bucket.label).font(.caption2).lineLimit(1)
-                            .foregroundStyle(selected == period.id ? Color.primary : Color.secondary)
+                        VStack(spacing: 4) {
+                            Text(period.bucket.label).font(.caption.weight(.medium)).lineLimit(1)
+                            if range == .week {
+                                Text(period.id.formatted(.dateTime.day()))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                        }
+                            .foregroundStyle(selected == period.id ? Color.accentColor : Color.secondary)
                             .frame(maxWidth: .infinity)
                     }
                 }
@@ -233,7 +235,7 @@ struct FocusHistory: View {
                 Spacer(minLength: 0)
                 barSegments(period, groups: groups, scale: scale, height: height)
             }
-            .frame(maxWidth: 43)
+            .frame(maxWidth: range == .week ? 54 : 43)
             .padding(.horizontal, 4)
             .padding(.bottom, 1)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -255,22 +257,16 @@ struct FocusHistory: View {
                 guard let seconds = period.totals[group], seconds > 0 else { return nil }
                 return (group, seconds)
             }
-            VStack(spacing: 2) {
+            VStack(spacing: 0) {
                 ForEach(active, id: \.group) { item in
                     let dimmed = groupFilter != nil && groupFilter != item.group
                     let tint = color(for: item.group)
-                    let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    shape
-                        .fill(tint.opacity(dimmed ? 0.10 : 0.26))
-                        .frame(height: max(10, CGFloat(item.seconds / scale) * height))
-                        .overlay(alignment: .leading) {
-                            Rectangle()
-                                .fill(tint.opacity(dimmed ? 0.35 : 1))
-                                .frame(width: 4)
-                        }
-                        .clipShape(shape)
+                    Rectangle()
+                        .fill(tint.opacity(dimmed ? 0.18 : 0.82))
+                        .frame(height: CGFloat(item.seconds / scale) * height)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
     }
 
