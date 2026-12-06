@@ -154,7 +154,7 @@ struct PomodoroCycle: Codable, Equatable {
 
     mutating func startBreak(_ kind: PomodoroPhase, now: Date, settings: PomodoroSettings) {
         guard kind.isBreak, !isBreakRunning,
-              phase == .idle || phase == kind else { return }
+              phase == .idle || phase == .ready || phase == kind else { return }
         if phase == .idle { standaloneBreak = true }
         phase = kind
         breakStart = now
@@ -773,13 +773,13 @@ struct PomodoroPanel: View {
     private var cycle: PomodoroCycle { pomodoro.cycle }
     private var phase: PomodoroPhase {
         if cycle.phase.isBreak { return cycle.phase }
-        return cycle.isActive || store.startingBlock ? .focus : selection
+        return (cycle.phase == .focus || store.startingBlock) ? .focus : selection
     }
     private var focusSession: Session? {
         guard cycle.phase == .focus, store.running else { return nil }
         return store.sessions.first { $0.actualEnd == nil }
     }
-    private var canChoosePhase: Bool { !cycle.isActive && !store.running && !store.startingBlock }
+    private var canChoosePhase: Bool { (cycle.phase == .idle || cycle.phase == .ready) && !store.running && !store.startingBlock && !store.clearingBlock }
     private var phaseSelection: Binding<PomodoroPhase> {
         Binding(get: { phase }, set: { next in
             if editingDuration { commitDuration() }
@@ -988,7 +988,10 @@ struct PomodoroPanel: View {
                 .help(cycle.ownsBlock ? "End this break. Focus asks to lift the block." : "End this break.")
         } else {
             Button {
-                if phase.isBreak { pomodoro.startBreak(phase) }
+                if phase.isBreak {
+                    pomodoro.startBreak(phase)
+                    selection = .focus
+                }
                 else if cycle.phase == .ready { pomodoro.startRound() }
                 else { pomodoro.start() }
             } label: {
