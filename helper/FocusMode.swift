@@ -583,10 +583,7 @@ struct FocusDial: View {
         return min(1, remaining / max(1, session.plannedEnd.timeIntervalSince(session.start)))
     }
     private var accent: Color { FocusThemeColor.color(dialColor) }
-    private var time: String {
-        let text = countdownText(remaining)
-        return text.hasPrefix("00:") ? String(text.dropFirst(3)) : text
-    }
+    private var time: String { clockFace(remaining) }
     private var groupLabel: String? {
         let name = groupName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if name.isEmpty || sameGroup(name, "Focus session") { return nil }

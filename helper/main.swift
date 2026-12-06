@@ -84,6 +84,12 @@ func countdownText(_ seconds: TimeInterval) -> String {
     let hours = total / 3600, minutes = (total % 3600) / 60, remainder = total % 60
     return String(format: "%02d:%02d:%02d", hours, minutes, remainder)
 }
+
+/// Dial readout. Durations under an hour stay `mm:ss`; an hour or more is `hh:mm:ss`.
+func clockFace(_ seconds: TimeInterval) -> String {
+    let text = countdownText(seconds)
+    return text.hasPrefix("00:") ? String(text.dropFirst(3)) : text
+}
 enum StatisticsRange: String, CaseIterable, Identifiable {
     case week = "Last 7 days", month = "Last 4 weeks", year = "Last 12 months"
     var id: String { rawValue }
@@ -2399,6 +2405,10 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(countdownText(15) == "00:00:15")
     precondition(countdownText(61) == "00:01:01")
     precondition(countdownText(3601) == "01:00:01")
+    precondition(clockFace(15) == "00:15")
+    precondition(clockFace(25 * 60) == "25:00")
+    precondition(clockFace(69 * 60 + 28) == "01:09:28")
+    precondition(clockFace(90 * 60) == "01:30:00")
     let sample = SpotifyDesktop.parseSnapshot(#"{"playing", "Track, with \"quotes\"", "Artist", "Album", "spotify:track:1xt1TX045OgURfw0MAcVNF", "", 241000, 10.5}"#)
     precondition(sample?.track?.title == #"Track, with "quotes""# && sample?.track?.duration == 241 && sample?.playing == true)
     precondition(SpotifyDesktop.parseSnapshot(#"{"stopped", "", "", "", "", "", 0, 0}"#)?.state == "stopped")

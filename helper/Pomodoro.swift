@@ -509,6 +509,10 @@ final class PomodoroController: ObservableObject {
         precondition(PomodoroSettings.minutes(from: "3", phase: .shortBreak) == 3)
         precondition(PomodoroSettings.minutes(from: "1", phase: .focus) == minBlockMinutes)
         precondition(PomodoroSettings.minutes(from: "40:00", phase: .focus) == 40)
+        precondition(PomodoroSettings.minutes(from: "90", phase: .focus) == 90)
+        precondition(PomodoroSettings.minutes(from: "1:30:00", phase: .focus) == 90)
+        precondition(PomodoroSettings.minutes(from: "90:00", phase: .focus) == 90)
+        precondition(FocusDial.editText(for: 90) == "1:30:00")
         precondition(PomodoroSettings.minutes(from: "", phase: .shortBreak) == nil)
         precondition(FocusDial.parseMinutes("15:00") == 15)
     }
@@ -908,7 +912,7 @@ struct PomodoroPanel: View {
 
     private func beginDurationEdit() {
         let minutes = Int(length / 60)
-        durationDraft = String(format: "%02d:00", minutes)
+        durationDraft = FocusDial.editText(for: Double(minutes))
         editedPhase = phase
         editingDuration = true
         DispatchQueue.main.async { durationFocused = true }
@@ -1011,7 +1015,12 @@ struct PomodoroPanel: View {
 
     @ViewBuilder private func clock(remaining: TimeInterval, progress: Double, editable: Bool) -> some View {
         let seconds = max(0, Int(ceil(remaining)))
-        let time = String(format: "%02d:%02d", seconds / 60, seconds % 60)
+        let time = clockFace(TimeInterval(seconds))
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        let spoken = hours > 0
+            ? "\(hours) \(hours == 1 ? "hour" : "hours"), \(minutes) minutes, \(seconds % 60) seconds"
+            : "\(minutes) minutes, \(seconds % 60) seconds"
         let scale = min(140, max(60, timerScale)) / 100
         let size: CGFloat = large ? min(diameter * 0.82, 340) : 92 * scale
         let ring = large ? 7.0 : 5.0
@@ -1054,7 +1063,7 @@ struct PomodoroPanel: View {
         }
         .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 118 : 66) * scale)
         .accessibilityLabel(editingThis ? "Duration" : "Time remaining")
-        .accessibilityValue(editingThis ? durationDraft : "\(seconds / 60) minutes, \(seconds % 60) seconds")
+        .accessibilityValue(editingThis ? durationDraft : spoken)
 
         if editable && !editingDuration {
             face
