@@ -1022,11 +1022,10 @@ struct PomodoroPanel: View {
             ? "\(hours) \(hours == 1 ? "hour" : "hours"), \(minutes) minutes, \(seconds % 60) seconds"
             : "\(minutes) minutes, \(seconds % 60) seconds"
         let scale = min(140, max(60, timerScale)) / 100
-        let size: CGFloat = large ? min(diameter * 0.82, 340) : 92 * scale
-        let ring = large ? 7.0 : 5.0
-        // Match the block dial: the face is sized for mm:ss, and hh:mm:ss scales down to that same inner width.
+        let size: CGFloat = large ? diameter : 92 * scale
+        let ring = large ? 8.0 : 5.0
         let fontSize = display == .dial ? size * 0.245 : (large ? 84 : 54) * scale
-        let dialTextWidth = size * 0.62
+        let dialTextWidth = size - 56
         let editingThis = editable && editingDuration
         let face = ZStack {
             if display == .dial {
@@ -1044,7 +1043,7 @@ struct PomodoroPanel: View {
                     .multilineTextAlignment(.center)
                     .textFieldStyle(.plain)
                     .focused($durationFocused)
-                    .minimumScaleFactor(0.6)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: display == .dial ? dialTextWidth : 240)
                     .onSubmit { commitDuration() }
                     .onExitCommand { cancelDurationEdit() }
@@ -1061,7 +1060,7 @@ struct PomodoroPanel: View {
                     .font(.system(size: fontSize, weight: display == .dial ? .medium : .semibold, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
-                    .minimumScaleFactor(0.5)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: display == .dial ? dialTextWidth : nil)
             }
         }
