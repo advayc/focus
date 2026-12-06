@@ -1024,7 +1024,9 @@ struct PomodoroPanel: View {
         let scale = min(140, max(60, timerScale)) / 100
         let size: CGFloat = large ? min(diameter * 0.82, 340) : 92 * scale
         let ring = large ? 7.0 : 5.0
-        let fontSize = display == .dial ? size * 0.22 : (large ? 84 : 54) * scale
+        // Match the block dial: the face is sized for mm:ss, and hh:mm:ss scales down to that same inner width.
+        let fontSize = display == .dial ? size * 0.245 : (large ? 84 : 54) * scale
+        let dialTextWidth = size * 0.62
         let editingThis = editable && editingDuration
         let face = ZStack {
             if display == .dial {
@@ -1037,12 +1039,13 @@ struct PomodoroPanel: View {
             }
             if editingThis {
                 TextField("15:00", text: $durationDraft)
-                    .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+                    .font(.system(size: fontSize, weight: display == .dial ? .medium : .semibold, design: .rounded))
                     .monospacedDigit()
                     .multilineTextAlignment(.center)
                     .textFieldStyle(.plain)
                     .focused($durationFocused)
-                    .frame(maxWidth: display == .dial ? size * 0.7 : 240)
+                    .minimumScaleFactor(0.6)
+                    .frame(maxWidth: display == .dial ? dialTextWidth : 240)
                     .onSubmit { commitDuration() }
                     .onExitCommand { cancelDurationEdit() }
                     .onAppear {
@@ -1055,10 +1058,11 @@ struct PomodoroPanel: View {
                     }
             } else {
                 Text(time)
-                    .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+                    .font(.system(size: fontSize, weight: display == .dial ? .medium : .semibold, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
-                    .minimumScaleFactor(0.65)
+                    .minimumScaleFactor(0.5)
+                    .frame(maxWidth: display == .dial ? dialTextWidth : nil)
             }
         }
         .frame(width: display == .dial ? size : nil, height: display == .dial ? size : (large ? 118 : 66) * scale)
