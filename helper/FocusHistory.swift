@@ -68,44 +68,12 @@ struct FocusHistory: View {
         let totals = periods.reduce(into: [String: Double]()) { sums, period in
             for (group, seconds) in period.totals { sums[group, default: 0] += seconds }
         }
-        Group {
-            if range == .week {
-                weeklyView(summary: summary, first: first, last: last, periods: periods,
-                           inspected: inspected, groups: groups, totals: totals)
-            } else {
-                chartHistory(summary: summary, first: first, last: last, periods: periods,
-                             inspected: inspected, groups: groups, totals: totals)
-            }
-        }
+        weeklyView(summary: summary, first: first, last: last, periods: periods,
+                   inspected: inspected, groups: groups, totals: totals)
         .onChange(of: range) { _ in selected = nil; selectedWeek = nil; groupFilter = nil; showAllSessions = false }
         .alert("Calendar", isPresented: Binding(get: { calendarError != nil }, set: { if !$0 { calendarError = nil } })) {
             Button("OK") { calendarError = nil }
         } message: { Text(calendarError ?? "") }
-    }
-
-    private func chartHistory(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket,
-                              periods: [Period], inspected: Period?, groups: [String], totals: [String: Double]) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                overviewCard(summary: summary, first: first, last: last, periods: periods, groups: groups, totals: totals)
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 16) {
-                        panel { sessionList(inspected, first: first, last: last) }
-                            .frame(minWidth: 390, maxWidth: .infinity)
-                        panel { groupTotals(groups: groups) }
-                            .frame(minWidth: 210, idealWidth: 260, maxWidth: 285)
-                    }
-                    VStack(alignment: .leading, spacing: 16) {
-                        panel { sessionList(inspected, first: first, last: last) }
-                        panel { groupTotals(groups: groups) }
-                    }
-                }
-            }
-            .frame(maxWidth: 960)
-            .padding(.horizontal, WindowZoom.screenInset(24, zoom: dashboardZoom))
-            .padding(.vertical, 22)
-            .frame(maxWidth: .infinity)
-        }
     }
 
     private func weeklyView(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket,
@@ -113,7 +81,13 @@ struct FocusHistory: View {
         let timeline = VStack(alignment: .leading, spacing: 14) {
             heading(summary: summary, first: first, last: last)
             if !totals.isEmpty { legend(totals, groups: groups) }
-            weekCalendar(periods)
+            if range == .week {
+                weekCalendar(periods)
+            } else if range == .month {
+                activityGrid(periods, groups: groups)
+            } else {
+                barChart(periods, groups: groups)
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -125,7 +99,7 @@ struct FocusHistory: View {
                     Divider()
                     ScrollView { weeklyDetails(inspected, first: first, last: last, groups: groups) }
                         .frame(width: 310)
-                        .background(.regularMaterial)
+                        .background(Color(nsColor: .controlBackgroundColor))
                 }
             } else {
                 ScrollView {
@@ -134,7 +108,7 @@ struct FocusHistory: View {
                         if showWeeklySidebar {
                             Divider()
                             weeklyDetails(inspected, first: first, last: last, groups: groups)
-                                .background(.regularMaterial)
+                                .background(Color(nsColor: .controlBackgroundColor))
                         }
                     }
                 }
@@ -189,7 +163,11 @@ struct FocusHistory: View {
                             Text(period.bucket.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                             Text(period.id.formatted(.dateTime.day()))
                                 .font(.title2.weight(.semibold)).monospacedDigit()
-                                .foregroundStyle(isToday || isSelected ? Color.accentColor : Color.primary)
+                                .foregroundStyle(isToday ? Color.white : (isSelected ? Color.accentColor : Color.primary))
+                                .frame(width: 32, height: 32)
+                                .background {
+                                    if isToday { Circle().fill(Color.accentColor) }
+                                }
                             Text(durationText(displayedTotal(period)))
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -198,7 +176,7 @@ struct FocusHistory: View {
                     }
                     .buttonStyle(.plain)
                     .buttonHover()
-                    .accessibilityLabel(period.bucket.detail + ", " + durationText(displayedTotal(period)))
+                    .accessibilityLabel((isToday ? "Today, " : "") + period.bucket.detail + ", " + durationText(displayedTotal(period)))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
 
                     Divider().padding(.vertical, 4)
@@ -208,11 +186,13 @@ struct FocusHistory: View {
                         let tint = color(for: name(session))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(name(session)).font(.caption.weight(.semibold)).lineLimit(2)
-                            Text(start.formatted(.dateTime.hour().minute()))
+                            Text("\(session.start.formatted(.dateTime.hour().minute())) – \(end(session).formatted(.dateTime.hour().minute()))")
+                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(durationText(max(0, end(session).timeIntervalSince(session.start))))
                                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         .padding(7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: max(44, CGFloat(stop.timeIntervalSince(start) / 60) * 0.65), alignment: .topLeading)
                         .background(tint.opacity(0.17), in: RoundedRectangle(cornerRadius: 7))
                         .help(name(session) + " · " + durationText(stop.timeIntervalSince(start)))
                     }
@@ -228,7 +208,7 @@ struct FocusHistory: View {
             }
         }
         .frame(minWidth: 560)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)) }
     }
@@ -253,11 +233,7 @@ struct FocusHistory: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .background {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.primary.opacity(0.035))
-                    }
+                    .fill(Color(nsColor: .controlBackgroundColor))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -278,13 +254,11 @@ struct FocusHistory: View {
                     ForEach(StatisticsRange.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .labelsHidden().frame(width: 150).accessibilityLabel("Time range")
-                if range == .week {
-                    Button { showWeeklySidebar.toggle() } label: {
+                Button { showWeeklySidebar.toggle() } label: {
                         Image(systemName: "sidebar.right")
                     }
                     .accessibilityLabel(showWeeklySidebar ? "Hide sidebar" : "Show sidebar")
                     .help(showWeeklySidebar ? "Hide sidebar" : "Show sidebar")
-                }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
@@ -462,6 +436,8 @@ struct FocusHistory: View {
                             if let first = week.first, let last = week.last {
                                 Button {
                                     selectedWeek = first.id
+                                    weeklySidebar = .sessions
+                                    showWeeklySidebar = true
                                     selected = nil
                                     showAllSessions = false
                                 } label: {
@@ -547,6 +523,8 @@ struct FocusHistory: View {
 
     private func select(_ period: Period) {
         selected = selected == period.id ? nil : period.id
+        weeklySidebar = .sessions
+        showWeeklySidebar = true
         showAllSessions = false
     }
 

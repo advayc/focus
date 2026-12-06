@@ -1210,7 +1210,7 @@ struct Dashboard: View {
     private var useLargeWindow: Bool {
         page == .history || page == .blocklist || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer)
     }
-    private var showsWeeklyCalendar: Bool { page == .history && range == .week }
+    private var showsWeeklyCalendar: Bool { page == .history }
 
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
@@ -1974,8 +1974,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let window else { return }
             window.title = settings ? "Focus Settings" : "Focus"
             window.titlebarAppearsTransparent = !(settings || weekly)
-            window.isOpaque = !weekly
-            window.backgroundColor = weekly ? .clear : dashboardBackground
+            window.isOpaque = true
+            window.backgroundColor = dashboardBackground
         }
         window.contentView = hostingView
         installZoomMonitor()

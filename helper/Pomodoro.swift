@@ -261,7 +261,6 @@ final class PomodoroController: ObservableObject {
         let wasRunning = cycle.isBreakRunning
         update { $0.startBreak(kind, now: Date(), settings: settings) }
         guard cycle.isBreakRunning, !wasRunning else { return }
-        attachBreakBlock(cancelStandaloneOnFailure: cycle.standaloneBreak == true && cycle.completed == 0)
     }
 
     func skipBreak() {
@@ -309,30 +308,11 @@ final class PomodoroController: ObservableObject {
         if owned { store.clearOwnedBlock() }
     }
 
-    /// Starts the break's block until `breakEnd`. A cancelled prompt on a new standalone break removes that break.
-    private func attachBreakBlock(cancelStandaloneOnFailure: Bool) {
-        guard let end = cycle.blockEnd(now: Date()), !store.running, !store.startingBlock, !store.clearingBlock else { return }
-        let pauseAfter = cycle.isBreakPaused
-        store.startBlock(until: end) { [weak self] started in
-            guard let self else { return }
-            if started {
-                if !self.cycle.isBreakRunning {
-                    self.store.clearOwnedBlock()
-                    return
-                }
-                self.update { $0.breakBlocks = true }
-                if (pauseAfter || self.cycle.isBreakPaused) && self.store.running && !self.store.blockPaused {
-                    self.store.toggleBlockPause()
-                }
-                return
-            }
-            guard cancelStandaloneOnFailure, !self.store.running,
-                  self.cycle.standaloneBreak == true, self.cycle.completed == 0, self.cycle.phase.isBreak else { return }
-            self.update { $0.stop() }
-        }
-    }
-
     private func restore(now: Date) {
+        // Older versions created a block for the break itself. Release that block on upgrade.
+        if cycle.ownsBlock && store.running {
+            store.clearOwnedBlock()
+        }
         if !store.running {
             runningChanged(false, now: now, alert: false)
         }
@@ -361,10 +341,6 @@ final class PomodoroController: ObservableObject {
             if alert { announce() }
             // Restore the cycle immediately if the break already ended while Focus was closed.
             if !alert { update { $0.tick(now: now) } }
-        }
-        // A break that is still going, including one restored at launch, uses the same blocklist.
-        if cycle.isBreakRunning && !store.running && !store.startingBlock {
-            attachBreakBlock(cancelStandaloneOnFailure: false)
         }
     }
 
