@@ -59,13 +59,15 @@ struct PomodoroSettings: Equatable {
     /// Minutes typed into a phase clock. Empty or invalid text keeps the saved duration.
     static func minutes(from text: String, phase: PomodoroPhase) -> Int? {
         guard let value = FocusDial.rawMinutes(text) else { return nil }
-        let range: ClosedRange<Int>
+        return clamp(Int(value.rounded()), durationRange(for: phase))
+    }
+
+    static func durationRange(for phase: PomodoroPhase) -> ClosedRange<Int> {
         switch phase {
-        case .shortBreak: range = shortBreakRange
-        case .longBreak: range = longBreakRange
-        case .focus, .idle, .ready: range = focusRange
+        case .shortBreak: return shortBreakRange
+        case .longBreak: return longBreakRange
+        case .focus, .idle, .ready: return focusRange
         }
-        return clamp(Int(value.rounded()), range)
     }
 }
 
@@ -770,12 +772,14 @@ struct PomodoroPanel: View {
         }
     }
     private var length: TimeInterval {
-        let minutes: Int
+        let value: Int
         switch phase {
-        case .shortBreak: minutes = min(max(shortBreak, 1), 30)
-        case .longBreak: minutes = min(max(longBreak, 5), 60)
-        default: minutes = min(max(focusMinutes, minBlockMinutes), 120)
+        case .shortBreak: value = shortBreak
+        case .longBreak: value = longBreak
+        default: value = focusMinutes
         }
+        let range = PomodoroSettings.durationRange(for: phase)
+        let minutes = min(range.upperBound, max(range.lowerBound, value))
         return TimeInterval(minutes * 60)
     }
     private var end: Date? { focusSession?.plannedEnd ?? (cycle.isBreakRunning ? cycle.breakEnd : nil) }
@@ -879,6 +883,7 @@ struct PomodoroPanel: View {
         .onChange(of: durationFocused) { focused in
             if editingDuration && !focused { commitDuration() }
         }
+        .onFocusTimerShortcut(performShortcut)
         .disabled(disabled)
     }
 
@@ -911,10 +916,54 @@ struct PomodoroPanel: View {
         durationDraft = ""
         durationFocused = false
         guard let minutes = PomodoroSettings.minutes(from: draft, phase: target) else { return }
+        setDuration(minutes, for: target)
+    }
+
+    private func setDuration(_ minutes: Int, for target: PomodoroPhase) {
         switch target {
         case .shortBreak: shortBreak = minutes
         case .longBreak: longBreak = minutes
         default: focusMinutes = minutes
+        }
+    }
+
+    private func performShortcut(_ action: FocusShortcutAction) -> Bool {
+        guard !disabled, !editing, !editingDuration else { return false }
+        switch action {
+        case .startTimer where canChoosePhase:
+            startPhase()
+        case .editDuration where canEditDuration:
+            beginDurationEdit()
+        case .durationUp where canEditDuration, .durationDown where canEditDuration:
+            let range = PomodoroSettings.durationRange(for: phase)
+            let minutes = Int(length / 60) + (action == .durationUp ? 1 : -1)
+            setDuration(min(range.upperBound, max(range.lowerBound, minutes)), for: phase)
+        case .pomodoroPhase where canChoosePhase:
+            switch phase {
+            case .shortBreak: phaseSelection.wrappedValue = .longBreak
+            case .longBreak: phaseSelection.wrappedValue = .focus
+            default: phaseSelection.wrappedValue = .shortBreak
+            }
+        case .timerDisplay:
+            toggleDisplay()
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func toggleDisplay() {
+        display = display == .digits ? .dial : .digits
+    }
+
+    private func startPhase() {
+        if phase.isBreak {
+            pomodoro.startBreak(phase)
+            selection = .focus
+        } else if cycle.phase == .ready {
+            pomodoro.startRound()
+        } else {
+            pomodoro.start()
         }
     }
 
@@ -933,9 +982,7 @@ struct PomodoroPanel: View {
 
     private var timerTools: some View {
         HStack(spacing: 8) {
-            Button {
-                display = display == .digits ? .dial : .digits
-            } label: {
+            Button(action: toggleDisplay) {
                 Image(systemName: display == .digits ? "timer" : "number")
                     .frame(width: 16)
             }
@@ -963,14 +1010,7 @@ struct PomodoroPanel: View {
                 .disabled(store.startingBlock || store.clearingBlock)
                 .help(cycle.ownsBlock ? "End this break. Focus asks to lift the block." : "End this break.")
         } else {
-            Button {
-                if phase.isBreak {
-                    pomodoro.startBreak(phase)
-                    selection = .focus
-                }
-                else if cycle.phase == .ready { pomodoro.startRound() }
-                else { pomodoro.start() }
-            } label: {
+            Button(action: startPhase) {
                 Text(startTitle)
                     .font(.callout.weight(.semibold))
                     .frame(minWidth: large ? 168 : 132)

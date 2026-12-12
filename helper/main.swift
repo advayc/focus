@@ -1092,6 +1092,7 @@ struct MeasuredPage<Content: View>: View {
 }
 
 final class DashboardWindowState: ObservableObject {
+    let shortcuts = FocusShortcuts()
     @Published var visible = false
     @Published var zoom: Double
     @Published var zoomHUD = false
@@ -1184,6 +1185,7 @@ struct Dashboard: View {
     @State private var exportSessions = false
     @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @AppStorage("timerMode") private var timerMode = "block"
+    @AppStorage(PomodoroSettings.Key.display) private var pomodoroDisplay = PomodoroDisplay.digits
     @AppStorage("showBlockTimer") private var showBlockTimer = true
     @AppStorage("settingsStyle") private var settingsStyle = "popup"
     @State private var showSettings = false
@@ -1263,6 +1265,9 @@ struct Dashboard: View {
         }
         .animation(.easeOut(duration: 0.16), value: windowState.zoomHUD)
         .animation(.easeOut(duration: 0.12), value: zoom)
+        .onReceive(windowState.shortcuts.dashboardCommands) { invocation in
+            invocation.handled = performShortcut(invocation)
+        }
         .sheet(item: $groupEditor) { GroupEditor(store: store, original: $0.original) }
         .sheet(isPresented: $scheduleBlock) {
             CalendarPlanSheet(start: Calendar.current.date(byAdding: .hour, value: 1, to: .now) ?? .now,
@@ -1274,6 +1279,7 @@ struct Dashboard: View {
         .sheet(isPresented: $showBlocklist) {
             BlocklistEditor(isDemo: isDemo)
         }
+        .environmentObject(windowState.shortcuts)
     }
 
     private var dashboardBody: some View {
@@ -1451,19 +1457,10 @@ struct Dashboard: View {
                 .tint(focusControlTint)
                 .accessibilityLabel(largeTimer ? "Compact" : "Focus Mode")
                 .help(largeTimer ? "Compact" : "Focus Mode")
-                .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(isDemo)
                 .buttonHover()
             }
-            Button {
-                if settingsAsOverlay {
-                    showSettings = false
-                    page = page == .settings ? .timer : .settings
-                } else {
-                    if page == .settings { page = .timer }
-                    showSettings.toggle()
-                }
-            } label: {
+            Button(action: toggleSettings) {
                 Image(systemName: page == .settings || showSettings ? "gearshape.fill" : "gearshape").frame(width: 20)
             }
             .buttonStyle(.borderless)
@@ -1678,6 +1675,9 @@ struct Dashboard: View {
                 FocusStatusSettings(disabled: isDemo)
             }
 
+            FocusShortcutSettings()
+            Divider()
+
             settingsSection("About", showsDivider: false) {
                 FocusAboutSettings(isDemo: isDemo)
             }
@@ -1730,7 +1730,7 @@ struct Dashboard: View {
                                     .frame(maxWidth: .infinity)
                                 SpotifyPanel(active: windowState.visible, isDemo: false)
                                     .frame(maxWidth: min(760, contentWidth))
-                                    .frame(height: 180)
+                                    .frame(minHeight: 180)
                             }
                         } else if spotifyPosition == "center" {
                             VStack(spacing: 12) {
@@ -1826,6 +1826,67 @@ struct Dashboard: View {
         windowState.updateChrome?(page == .settings, showsWeeklyCalendar)
     }
 
+    private func toggleSettings() {
+        if settingsAsOverlay {
+            showSettings = false
+            page = page == .settings ? .timer : .settings
+        } else {
+            if page == .settings { page = .timer }
+            showSettings.toggle()
+        }
+    }
+
+    private func performShortcut(_ invocation: FocusShortcutInvocation) -> Bool {
+        let action = invocation.action
+        switch action {
+        case .settings:
+            toggleSettings()
+            return true
+        case .zoomIn, .zoomOut, .actualSize:
+            let step = action == .zoomIn ? 1 : action == .zoomOut ? -1 : 0
+            windowState.changeZoom(by: step)
+            return true
+        default: break
+        }
+        guard !showSettings, !showLayoutControls, page != .settings else { return false }
+        switch action {
+        case .timerPage:
+            page = .timer
+            return true
+        case .statistics:
+            page = .history
+            return true
+        default: break
+        }
+        guard page == .timer, !isDemo else { return false }
+        switch action {
+        case .blocklist:
+            showBlocklist = true
+        case .focusMode:
+            expanded.toggle()
+        case .timerMode:
+            guard showBlockTimer, !store.running, !store.startingBlock, !pomodoro.cycle.isActive else { return false }
+            timerMode = selectedTimerMode == "pomodoro" ? "block" : "pomodoro"
+        case .pauseTimer:
+            if pomodoro.cycle.isBreakRunning { pomodoro.togglePause() }
+            else if store.running { store.toggleBlockPause() }
+            else { return false }
+        case .extend15, .extend30, .extendCustom:
+            guard store.running, !store.startingBlock, !pomodoro.cycle.phase.isBreak else { return false }
+            if action == .extendCustom { promptExtendBlock(store) }
+            else { store.extendBlock(by: action == .extend15 ? 15 : 30) }
+        case .dialLarger, .dialSmaller:
+            let hasDial = showsPomodoro ? pomodoroDisplay == .dial : largeTimer
+            guard hasDial else { return false }
+            let range = TimerSizeSlider.range
+            focusDialScale = min(range.upperBound, max(range.lowerBound, focusDialScale + (action == .dialLarger ? 5 : -5)))
+        default:
+            windowState.shortcuts.timerCommands.send(invocation)
+            return invocation.handled
+        }
+        return true
+    }
+
     private func updateWindowSize() {
         windowState.requestSize(
             large: useLargeWindow,
@@ -1895,7 +1956,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var spotifySideLyrics = false
     private var compactFrame: NSRect?
     private var closedFrame: NSRect?
-    private var zoomMonitor: Any?
+    private var shortcutMonitor: Any?
     var statusItem: NSStatusItem?
     private var statusPublish: Timer?
     private var sharingProgress = false
@@ -1978,7 +2039,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.backgroundColor = dashboardBackground
         }
         window.contentView = hostingView
-        installZoomMonitor()
+        installShortcutMonitor()
     }
 
     /// Puts the window on screen at `frame`. Zoom does not change this rectangle.
@@ -1994,27 +2055,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.setFrame(placed, display: window.isVisible, animate: false)
     }
 
-    private func installZoomMonitor() {
-        guard zoomMonitor == nil else { return }
-        zoomMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let window = self.window, event.window === window else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard flags.contains(.command), flags.isDisjoint(with: [.option, .control]) else { return event }
-            let characters = event.charactersIgnoringModifiers ?? ""
-            // Equal is "+" with Shift. Keypad plus and minus use their own key codes.
-            if characters == "=" || characters == "+" || event.keyCode == 69 {
-                self.windowState.changeZoom(by: 1)
-                return nil
-            }
-            if characters == "-" || characters == "_" || event.keyCode == 78 {
-                self.windowState.changeZoom(by: -1)
-                return nil
-            }
-            if (characters == "0" || event.keyCode == 82) && !flags.contains(.shift) {
-                self.windowState.changeZoom(by: 0)
-                return nil
-            }
-            return event
+    private func installShortcutMonitor() {
+        guard shortcutMonitor == nil else { return }
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window else { return event }
+            return self.windowState.shortcuts.handle(event, dashboardWindow: window) ? nil : event
         }
     }
 
@@ -2345,6 +2390,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let window, notification.object as? NSWindow === window else { return }
+        windowState.shortcuts.cancelRecording()
         setWindowVisible(false)
         if !isDemo {
             if window.styleMask.contains(.fullScreen) {
@@ -2363,6 +2409,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 if CommandLine.arguments.contains("--self-test") {
+    FocusShortcuts.selfTest()
     precondition(FocusUpdate.isNewer("1.2.0", than: "1.1"))
     precondition(!FocusUpdate.isNewer("1.2.0", than: "1.2.0"))
     precondition(FocusUpdate.decide(current: .adHoc, update: .adHoc, gatekeeperAccepted: false) == .accept)

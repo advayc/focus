@@ -6,6 +6,9 @@ struct BlockStartControls: View {
     @Binding var minutes: Double
     var disabled = false
     var dialEditingAvailable = false
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var durationFocused: Bool
 
     private struct ScalePoint {
         let position: Double
@@ -38,7 +41,18 @@ struct BlockStartControls: View {
                 HStack {
                     Text("Block length").foregroundStyle(.secondary)
                     Spacer()
-                    Text(durationText(minutes * 60)).monospacedDigit()
+                    if editing {
+                        TextField("Minutes or h:mm:ss", text: $draft)
+                            .labelsHidden()
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 100)
+                            .focused($durationFocused)
+                            .onSubmit { finishEdit(save: true) }
+                            .onExitCommand { finishEdit(save: false) }
+                            .monospacedDigit()
+                    } else {
+                        Text(durationText(minutes * 60)).monospacedDigit()
+                    }
                 }
             }
             .font(.callout)
@@ -48,16 +62,46 @@ struct BlockStartControls: View {
                 .tint(focusActionTint)
                 .accessibilityLabel("Block length")
                 .accessibilityValue("\(Int(minutes)) minutes")
-            Button(store.startingBlock ? "Starting…" : "Start Block") {
-                store.startBlock(minutes: Int(minutes.rounded()))
-            }
+            Button(store.startingBlock ? "Starting…" : "Start Block", action: startBlock)
             .buttonStyle(.borderedProminent)
             .tint(focusActionTint)
             .controlSize(.large)
-            .keyboardShortcut(dialEditingAvailable ? nil : .defaultAction)
+            .keyboardShortcut(dialEditingAvailable || editing ? nil : .defaultAction)
         }
         .frame(maxWidth: dialEditingAvailable ? 560 : 340)
+        .onFocusTimerShortcut(performShortcut)
+        .onChange(of: durationFocused) { focused in
+            if editing && !focused { finishEdit(save: true) }
+        }
         .disabled(store.startingBlock || disabled)
+    }
+
+    private func startBlock() {
+        if editing { finishEdit(save: true) }
+        store.startBlock(minutes: Int(minutes.rounded()))
+    }
+
+    private func finishEdit(save: Bool) {
+        if save, let value = FocusDial.parseMinutes(draft) { minutes = value }
+        editing = false
+        durationFocused = false
+    }
+
+    private func performShortcut(_ action: FocusShortcutAction) -> Bool {
+        guard !disabled, !store.startingBlock, !store.clearingBlock, !editing else { return false }
+        switch action {
+        case .startTimer:
+            startBlock()
+        case .durationUp, .durationDown:
+            minutes = Self.clamp(minutes + (action == .durationUp ? 1 : -1))
+        case .editDuration where !dialEditingAvailable:
+            draft = FocusDial.editText(for: minutes)
+            editing = true
+            DispatchQueue.main.async { durationFocused = true }
+        default:
+            return false
+        }
+        return true
     }
 
     private static func interpolate(
@@ -538,12 +582,13 @@ private struct CenteredFocusLayout: Layout {
 }
 
 struct TimerSizeSlider: View {
+    static let range = 60.0...140.0
     @AppStorage("focusDialScale") private var scale = 100.0
 
     var body: some View {
         HStack(spacing: 10) {
             Text("Timer size").accessibilityHidden(true)
-            Slider(value: $scale, in: 60...140, step: 5) {
+            Slider(value: $scale, in: Self.range, step: 5) {
                 Text("Timer size")
             }
             .tint(focusActionTint)
@@ -677,6 +722,11 @@ struct FocusDial: View {
         }
         .onChange(of: fieldFocused) { focused in
             if editing && !focused { commitEdit() }
+        }
+        .onFocusTimerShortcut { action in
+            guard action == .editDuration, session == nil, !editing, !store.startingBlock, !store.clearingBlock else { return false }
+            beginEdit()
+            return true
         }
     }
 

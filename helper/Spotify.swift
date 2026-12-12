@@ -978,6 +978,31 @@ struct SpotifyPanel: View {
             guard !isDemo else { return }
             showSpotifyAccount = true
         }
+        .onFocusTimerShortcut(performShortcut)
+    }
+
+    private func openQueue() {
+        if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
+    }
+
+    private func toggleLyrics() {
+        withAnimation(.easeInOut(duration: 0.22)) { showLyrics.toggle() }
+    }
+
+    private func performShortcut(_ action: FocusShortcutAction) -> Bool {
+        guard active, !isDemo, !showQueue, !showSpotifyAccount else { return false }
+        switch action {
+        case .queue where showsQueue: openQueue()
+        case .lyrics where showLyrics || playback?.track != nil: toggleLyrics()
+        case .playPause where playback != nil: controller.perform(.toggle)
+        case .previousTrack where playback != nil: controller.perform(.previous)
+        case .nextTrack where playback != nil: controller.perform(.next)
+        case .stopMusic where playback?.track != nil: controller.perform(.stop)
+        case .volumeUp where playback != nil: volume = min(100, volume + 5)
+        case .volumeDown where playback != nil: volume = max(0, volume - 5)
+        default: return false
+        }
+        return true
     }
 
     private var playbackEvents: some View {
@@ -1007,9 +1032,7 @@ struct SpotifyPanel: View {
                 .truncationMode(.tail)
             Spacer(minLength: showsTitles ? 8 : 4)
             if showsQueue {
-                Button {
-                    if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
-                } label: {
+                Button(action: openQueue) {
                     if showsTitles {
                         Label("Queue", systemImage: "list.bullet")
                     } else {
@@ -1022,9 +1045,7 @@ struct SpotifyPanel: View {
                 .buttonHover()
             }
             if showLyrics || playback?.track != nil {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.22)) { showLyrics.toggle() }
-                } label: {
+                Button(action: toggleLyrics) {
                     if showsTitles {
                         Label(showLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "text.quote")
                     } else {
