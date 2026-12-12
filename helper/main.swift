@@ -1629,6 +1629,9 @@ struct Dashboard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            FocusShortcutSettings()
+            Divider()
+
             settingsSection("End sound") {
                 SessionEndSoundControls(showsHeading: false)
                 Text("Plays with the green finish HUD when a block or Pomodoro phase ends.")
@@ -1674,9 +1677,6 @@ struct Dashboard: View {
             settingsSection("On another device") {
                 FocusStatusSettings(disabled: isDemo)
             }
-
-            FocusShortcutSettings()
-            Divider()
 
             settingsSection("About", showsDivider: false) {
                 FocusAboutSettings(isDemo: isDemo)
