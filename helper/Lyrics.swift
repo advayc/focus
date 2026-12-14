@@ -24,14 +24,11 @@ struct LyricDocument: Equatable, Sendable {
 }
 
 enum LyricsHold {
-    /// Keep already-shown lyrics when the next track is missing lyrics or instrumental.
+    /// A completed lookup belongs to the track that started it and always replaces the panel state.
     static func shouldReplace(existingHasLyrics: Bool, with document: LyricDocument?) -> Bool {
-        switch document?.body {
-        case .synced(_)?, .plain(_)?:
-            return true
-        case .instrumental?, nil:
-            return !existingHasLyrics
-        }
+        _ = existingHasLyrics
+        _ = document
+        return true
     }
 }
 

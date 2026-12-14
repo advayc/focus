@@ -932,6 +932,12 @@ struct PomodoroPanel: View {
         switch action {
         case .startTimer where canChoosePhase:
             startPhase()
+        case .extend15 where store.running && !store.startingBlock && !pomodoro.cycle.phase.isBreak:
+            store.extendBlock(by: 15)
+        case .extend30 where store.running && !store.startingBlock && !pomodoro.cycle.phase.isBreak:
+            store.extendBlock(by: 30)
+        case .extendCustom where store.running && !store.startingBlock && !pomodoro.cycle.phase.isBreak:
+            promptExtendBlock(store)
         case .editDuration where canEditDuration:
             beginDurationEdit()
         case .durationUp where canEditDuration, .durationDown where canEditDuration:

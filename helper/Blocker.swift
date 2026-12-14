@@ -185,8 +185,13 @@ enum FocusBlock {
         let wantsTouchID = UserDefaults.standard.object(forKey: touchIDKey) as? Bool ?? true
         if wantsTouchID, touchIDConfigured,
            LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) {
-            try await runWithTouchID(executable: binary.path, arguments: arguments)
-            return
+            do {
+                try await runWithTouchID(executable: binary.path, arguments: arguments)
+                return
+            } catch {
+                // Touch ID can be dismissed or leave sudo waiting. Fall back to the
+                // administrator prompt so the next attempt is never blocked by stale state.
+            }
         }
         let shell = ([binary.path] + arguments).map(shellQuote).joined(separator: " ")
         var error: NSDictionary?
@@ -210,20 +215,40 @@ enum FocusBlock {
                 let errors = Pipe()
                 process.standardOutput = errors
                 process.standardError = errors
+
+                let lock = NSLock()
+                var resumed = false
+                func resumeOnce(_ error: Error? = nil) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                }
+
                 do {
                     try process.run()
-                    let output = errors.fileHandleForReading.readDataToEndOfFile()
+                    let watchdog = DispatchWorkItem {
+                        if process.isRunning {
+                            process.terminate()
+                            resumeOnce(FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password."))
+                        }
+                    }
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 45, execute: watchdog)
                     process.waitUntilExit()
+                    watchdog.cancel()
+                    let output = errors.fileHandleForReading.readDataToEndOfFile()
                     guard process.terminationStatus == 0 else {
                         let message = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                         if message.contains("sudo: a password is required") || message.contains("sudo: no password was provided") {
-                            throw FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password.")
+                            resumeOnce(FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password."))
+                            return
                         }
-                        throw FocusBlockError(message.isEmpty ? "The administrator command did not complete." : message)
+                        resumeOnce(FocusBlockError(message.isEmpty ? "The administrator command did not complete." : message)); return
                     }
-                    continuation.resume()
+                    resumeOnce()
                 } catch {
-                    continuation.resume(throwing: error)
+                    resumeOnce(error)
                 }
             }
         }

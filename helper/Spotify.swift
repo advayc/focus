@@ -828,6 +828,7 @@ struct SpotifyPanel: View {
     @AppStorage("musicSource") private var musicSource = "auto"
     @StateObject private var controller = SpotifyController()
     @State private var volume = 50.0
+    @State private var lastAudibleVolume = 50.0
     @State private var volumeTask: Task<Void, Never>?
     @State private var showLyrics = false
     @State private var showQueue = false
@@ -1282,10 +1283,16 @@ struct SpotifyPanel: View {
             }
         }
         .onChange(of: volume) { value in
+            if value > 0 { lastAudibleVolume = value }
             volumeTask?.cancel()
             volumeTask = Task { try? await Task.sleep(nanoseconds: 100_000_000); if !Task.isCancelled { try? await controller.setVolume(value) } }
         }
-        .task(id: controller.source) { if !isDemo, let current = try? await controller.volume() { volume = current } }
+        .task(id: controller.source) {
+            if !isDemo, let current = try? await controller.volume() {
+                volume = current
+                if current > 0 { lastAudibleVolume = current }
+            }
+        }
         .disabled(isDemo)
     }
 
@@ -1301,7 +1308,21 @@ struct SpotifyPanel: View {
 
     private func volumeControl(minWidth: CGFloat) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "speaker.fill").foregroundStyle(.secondary)
+            Button {
+                let nextVolume = volume > 0 ? 0 : lastAudibleVolume
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    volume = nextVolume
+                }
+            } label: {
+                Image(systemName: volume > 0 ? (volume < 50 ? "speaker.wave.1.fill" : "speaker.wave.2.fill") : "speaker.slash.fill")
+                    .contentTransition(.opacity)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(volume > 0 ? "Mute" : "Unmute")
+            .accessibilityLabel(volume > 0 ? "Mute" : "Unmute")
+            .buttonHover()
             Slider(value: $volume, in: 0...100, onEditingChanged: { editing in
                 if !editing { volumeTask?.cancel(); volumeTask = Task { try? await controller.setVolume(volume) } }
             })
@@ -2039,15 +2060,23 @@ struct SpotifyLyricsPanel: View {
             ])
             return
         }
-        guard let track else { return }
-        let keeping = payload.hasLyrics
-        if !keeping {
-            payload = .loading
+        guard let track else {
+            displayedTrackKey = ""
+            activeLine = nil
+            hoveredLine = nil
             sourceName = ""
+            payload = .message("No track is playing.")
+            return
         }
+        displayedTrackKey = ""
+        activeLine = nil
+        hoveredLine = nil
+        payload = .loading
+        sourceName = ""
+        let loadingTrackKey = trackKey
         let document = await LyricsCatalog.lookup(title: track.title, artist: track.artist, album: track.album, duration: track.duration)
-        guard !Task.isCancelled else { return }
-        guard LyricsHold.shouldReplace(existingHasLyrics: keeping, with: document) else { return }
+        guard !Task.isCancelled, trackKey == loadingTrackKey else { return }
+        guard LyricsHold.shouldReplace(existingHasLyrics: payload.hasLyrics, with: document) else { return }
         displayedTrackKey = trackKey
         switch document?.body {
         case .synced(let lines):

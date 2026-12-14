@@ -74,8 +74,14 @@ func promptExtendBlock(_ store: Store) {
     field.stringValue = "15"
     alert.accessoryView = field
     NSApp.activate(ignoringOtherApps: true)
+    alert.window.makeFirstResponder(field)
     guard alert.runModal() == .alertFirstButtonReturn else { return }
-    let minutes = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let minutes = Int(text) ?? 0
+    guard (1...240).contains(minutes) else {
+        store.readError = "Enter between 1 and 240 minutes."
+        return
+    }
     store.extendBlock(by: minutes)
 }
 
@@ -184,11 +190,14 @@ final class Store: ObservableObject {
     /// The block is still on, and the countdown is frozen until resume.
     @Published private(set) var blockPaused = false
     @Published private(set) var blockPausedRemaining: TimeInterval = 0
+    private var requestedPause: Bool?
+    private var pauseRequestID = UUID()
     @Published var readError: String? = nil
     @Published var startingBlock = false
     /// True while a break is asking to lift the block it owns.
     @Published var clearingBlock = false
-    private var extendingBlock = false
+    @Published private(set) var extendingBlock = false
+    private var pendingExtensions: [Int] = []
     @Published private(set) var activeApprovalID: String?
     private var statusTimer: Timer?
     private var directoryWatchers: [DispatchSourceFileSystemObject] = []
@@ -397,10 +406,20 @@ final class Store: ObservableObject {
             readError = "Enter between 1 and 240 minutes."
             return
         }
-        guard !extendingBlock && !startingBlock else { return }
+        guard !startingBlock else { return }
+        pendingExtensions.append(minutes)
+        processPendingExtensions()
+    }
+
+    private func processPendingExtensions() {
+        guard !extendingBlock, !pendingExtensions.isEmpty else { return }
         extendingBlock = true
+        let minutes = pendingExtensions.removeFirst()
         Task { @MainActor in
-            defer { extendingBlock = false }
+            defer {
+                extendingBlock = false
+                processPendingExtensions()
+            }
             do {
                 try await FocusBlock.extend(by: minutes)
                 readError = nil
@@ -490,10 +509,36 @@ final class Store: ObservableObject {
     }
 
     func toggleBlockPause() {
-        guard running, !startingBlock, !extendingBlock else { return }
+        guard running, !startingBlock, requestedPause == nil else { return }
         do {
-            try FocusBlock.writeHold(blockPaused ? "resume" : "pause")
+            let pause = !blockPaused
+            try FocusBlock.writeHold(pause ? "pause" : "resume")
+            if pause {
+                let remaining = (try? FocusBlock.readStatus())?.end?.timeIntervalSinceNow
+                    ?? sessions.first(where: { $0.actualEnd == nil })?.plannedEnd.timeIntervalSinceNow
+                    ?? blockPausedRemaining
+                blockPausedRemaining = max(0, remaining)
+            } else {
+                blockPausedRemaining = 0
+            }
+            blockPaused = pause
+            requestedPause = pause
+            let requestID = UUID()
+            pauseRequestID = requestID
             readError = nil
+            for delay in [0.15, 0.5, 1.5, 3.0, 6.0] {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard let self else { return }
+                    self.poll()
+                    if delay == 6.0, self.pauseRequestID == requestID, self.requestedPause != nil {
+                        self.requestedPause = nil
+                        self.lastStatus = nil
+                        self.poll()
+                        self.readError = "The block service did not confirm the pause change. Please try again."
+                    }
+                }
+            }
         } catch {
             readError = error.localizedDescription
         }
@@ -503,6 +548,11 @@ final class Store: ObservableObject {
         guard archiveHealthy else { return }
         if readError != nil { readError = nil }
         let paused = block.running && block.paused
+        if let requestedPause {
+            if paused == requestedPause { self.requestedPause = nil }
+            else if block.running { return }
+            else { self.requestedPause = nil }
+        }
         if blockPaused != paused { blockPaused = paused }
         if paused {
             let remaining = max(0, block.remaining ?? 0)
@@ -2773,8 +2823,8 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(!BlockedAppFeedback.shouldPlay(now: 10.4, last: 10, cooldown: 0.85))
     precondition(BlockedAppFeedback.shouldPlay(now: 11, last: 10, cooldown: 0.85))
     let instrumentalDoc = LyricDocument(source: .lrclib, body: .instrumental)
-    precondition(!LyricsHold.shouldReplace(existingHasLyrics: true, with: instrumentalDoc))
-    precondition(!LyricsHold.shouldReplace(existingHasLyrics: true, with: nil))
+    precondition(LyricsHold.shouldReplace(existingHasLyrics: true, with: instrumentalDoc))
+    precondition(LyricsHold.shouldReplace(existingHasLyrics: true, with: nil))
     precondition(LyricsHold.shouldReplace(existingHasLyrics: false, with: instrumentalDoc))
     precondition(LyricsHold.shouldReplace(existingHasLyrics: false, with: nil))
     precondition(LyricsHold.shouldReplace(existingHasLyrics: true, with: LyricDocument(source: .lrclib, body: .plain(["Hello"]))))
