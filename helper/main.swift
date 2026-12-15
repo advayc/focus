@@ -2807,6 +2807,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(FocusBlocklistInput.sites(from: "reddit.com, x.com; dmoj.ca") == ["reddit.com", "x.com", "dmoj.ca"])
     precondition(FocusBlocklistInput.sites(from: "Reddit.com\nreddit.com") == ["Reddit.com"])
     precondition(FocusBlocklistInput.appName(for: "/tmp/Notes.app") == "Notes")
+    SiteIconStore.selfTest()
     PomodoroController.selfTest()
     FocusThemeCatalog.selfTest()
     FocusIdle.selfTest()

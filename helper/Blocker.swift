@@ -468,11 +468,7 @@ struct BlocklistEditor: View {
 
     private func siteRow(_ site: String) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "globe")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(Color.primary.opacity(0.08)))
+            SiteIconView(site: site)
             Text(site)
                 .font(.callout)
                 .lineLimit(1)
