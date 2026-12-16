@@ -1,0 +1,34 @@
+{
+  "id": "FEAT-002",
+  "type": "feat",
+  "description": "Show each website's real favicon/logo in the blocklist editor's Websites list (helper/Blocker.swift BlocklistEditor.siteRow) instead of the generic globe, then rebuild and install the app locally and commit.",
+  "status": "completed",
+  "steps": [
+    "Add a small favicon loader (new file helper/SiteIcon.swift, or inside Blocker.swift) that maps a blocklist entry to a host: strip scheme/path/port, lowercase, and if the entry has no dot (e.g. 'instagram', 'facebook') append '.com'. Keep www. handling sensible (icon lookup should work for 'www.linkedin.com').",
+    "Fetch the icon asynchronously with URLSession (async/await, short timeout). Sites in the blocklist are blocked during a session (hosts/pf), so do not rely only on fetching from the site itself: use a favicon service such as https://www.google.com/s2/favicons?domain=<host>&sz=64 (or https://icons.duckduckgo.com/ip3/<host>.ico) as the source, optionally trying https://<host>/apple-touch-icon.png or /favicon.ico as a fallback. Percent-encode the host. Validate the response is HTTP 200 and decodes to an NSImage.",
+    "Cache decoded icons in memory (keyed by host) and on disk under the user Caches directory, following the pattern in helper/MusicDesktop.swift (~line 113, Caches/Focus Ledger/MusicArtwork) e.g. Caches/Focus Ledger/SiteIcons/<safe-host>.png, so icons show offline and while a block is active. Sanitize the filename. Avoid duplicate concurrent fetches for the same host.",
+    "Create a SwiftUI view (e.g. SiteIconView(site:)) that shows the cached/fetched image at 22x22 with high interpolation and a rounded clip matching appRow (RoundedRectangle cornerRadius 5) or circular, and falls back to the existing globe-in-circle look while loading or on failure. Use .task(id: site) so rows reload when entries change.",
+    "Replace the Image(systemName: \"globe\") block in BlocklistEditor.siteRow (helper/Blocker.swift ~line 469-475) with the new view. Leave the section header globe symbol as is. Search the helper for any other place that lists blocklist websites with a globe icon and use the same view there if so.",
+    "Add self-test coverage for the pure host-normalization function (e.g. 'instagram' -> 'instagram.com', 'https://www.reddit.com/r/x' -> 'www.reddit.com' or the chosen normalization, 'x.com' -> 'x.com', invalid/empty input -> nil) as precondition lines in helper/main.swift's --self-test branch or via a static selfTest() called from there. Do not make network calls in the self-test.",
+    "Build: ./scripts/package.sh --app-dir .build/favicons (must pass including self-tests). Fix any compile errors (package.sh compiles with -whole-module-optimization targeting macOS 13; avoid APIs newer than macOS 13).",
+    "Install locally so the user's running app has the change: ./scripts/install-helper.sh (packages and installs to ~/Library/Application Support/Focus Ledger/Focus.app, restarting LaunchAgent local.focusledger.tracker). Confirm the installed binary is newer and the process is running (launchctl print gui/$(id -u)/local.focusledger.tracker).",
+    "If a preview/export flag exists in main.swift for the blocklist editor (search for --preview- / --export- / --demo), use it to render a screenshot to .build/favicons/ and check that icons appear instead of globes; note the result in findings.",
+    "Commit locally: stage only the changed/added helper/*.swift files by name (never .agents/, dist/, .build/). Message like 'Show website favicons in the blocklist'. Do not push. git can be slow here; use long timeouts."
+  ],
+  "acceptance_criteria": [
+    "Each website row in the blocklist editor shows that site's favicon/logo when available, falling back to the globe icon otherwise",
+    "Icons are cached on disk under Caches/Focus Ledger/SiteIcons and load from cache without network",
+    "Entries without a TLD like 'instagram' and 'facebook' resolve to a real icon",
+    "./scripts/package.sh --app-dir .build/favicons succeeds with the new self-test checks",
+    "The rebuilt app is installed at ~/Library/Application Support/Focus Ledger/Focus.app and running",
+    "A local git commit contains only the source changes"
+  ],
+  "verification": [
+    "./scripts/package.sh --app-dir .build/favicons",
+    "./scripts/install-helper.sh",
+    "launchctl print gui/$(id -u)/local.focusledger.tracker",
+    "git log -1 --stat"
+  ],
+  "blocked_reason": null,
+  "findings": "Resumed prior work; it matched the steps. Fixed macOS 13 warnings (NSImage not Sendable before macOS 14) by having the shared download Task return PNG Data and decoding on the main actor. Host normalization strips www., so 'www.linkedin.com' -> 'linkedin.com'. Google s2 returns 404 for unknown domains, so those fall back to the globe. package.sh --app-dir .build/favicons builds clean with no warnings, self-tests pass. install-helper.sh installed it and the LaunchAgent is running (pid 62455). --export-blocklist does not write a screenshot (it is not in the export handler list in main.swift ~2206), so no screenshot was taken. Instead a standalone harness (.build/favicons/harness) fetched instagram/facebook/discord/linkedin icons at 64x64 into ~/Library/Caches/Focus Ledger/SiteIcons, and the nonexistent domain returned nil. Commit a5c929a."
+}

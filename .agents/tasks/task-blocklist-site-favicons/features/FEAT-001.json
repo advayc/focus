@@ -1,0 +1,19 @@
+{
+  "id": "FEAT-001",
+  "type": "chore",
+  "description": "Confirm the baseline builds and self-tests pass before changing anything.",
+  "status": "completed",
+  "steps": [
+    "Run ./scripts/package.sh --app-dir .build/favicons (timeout up to 15 minutes) and confirm it prints 'Wrote .../Focus.app'.",
+    "Run cargo test --locked --manifest-path blocker/Cargo.toml.",
+    "Record any baseline failures in findings."
+  ],
+  "acceptance_criteria": [
+    "package.sh succeeds, including focus-block self-test and Focus --self-test"
+  ],
+  "verification": [
+    "./scripts/package.sh --app-dir .build/favicons"
+  ],
+  "blocked_reason": null,
+  "findings": "Baseline package.sh and cargo test (15 tests) pass."
+}

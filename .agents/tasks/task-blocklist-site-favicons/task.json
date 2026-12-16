@@ -1,0 +1,16 @@
+{
+  "task_id": "task-blocklist-site-favicons",
+  "task_description": "Show each blocklisted website's real favicon in the Focus blocklist editor instead of a globe, rebuild and install the app locally, and commit.",
+  "status": "completed",
+  "feature_order": [
+    "FEAT-001",
+    "FEAT-002"
+  ],
+  "blocked_reason": null,
+  "verification": {
+    "build": "pass",
+    "tests": "pass",
+    "test_quality": "pass",
+    "summary": "package.sh builds and runs Focus --self-test including SiteIconStore.selfTest (host normalization cases). App installed via install-helper.sh, commit a5c929a."
+  }
+}
