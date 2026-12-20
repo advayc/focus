@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { blockHold, readSession, countdown, duration, elapsed, groupTotals, lastSevenDays, uniqueGroups } from '../src/lib/model.ts';
+import { blockHold, readSession, countdown, duration, elapsed, groupTotals, lastSevenDays, prepareStatistics, uniqueGroups } from '../src/lib/model.ts';
 
 test('reads a paused block without trusting a client duration', () => {
   assert.equal(blockHold({ running: true, paused: true, remaining: 90 }), 90000);
@@ -44,4 +44,45 @@ test('normalizes groups and combines existing subject totals', () => {
     { id: 'b', name: 'math', start: 100000, plannedEnd: 130000, actualEnd: 130000 },
   ];
   assert.deepEqual(groupTotals(sessions), [{ name: 'Math', ms: 90000 }]);
+});
+
+test('indexed statistics update only live time and roll the week forward at local midnight', () => {
+  const midnight = +new Date(2026, 2, 9);
+  const old = +new Date(2026, 2, 2, 9);
+  const data = [
+    { id: 'new', name: 'Étude', start: midnight - 120000, plannedEnd: midnight + 120000 },
+    { id: 'past', name: 'etude', start: midnight - 300000, plannedEnd: midnight, actualEnd: midnight - 180000 },
+    { id: 'old', name: 'Other', start: old, plannedEnd: old + 60000, actualEnd: old + 60000 },
+  ];
+  const at = prepareStatistics(data);
+  for (const now of [midnight - 60000, midnight, midnight + 60000, midnight + 180000, midnight - 30000]) {
+    const { days, totals } = at(now);
+    assert.deepEqual(days, lastSevenDays(data, new Date(now)));
+    assert.deepEqual(totals, [
+      { name: 'Étude', ms: 120000 + elapsed(data[0], now) },
+      { name: 'Other', ms: 60000 },
+    ]);
+  }
+  assert.deepEqual(prepareStatistics([])(midnight).totals, []);
+});
+
+test('a long local day, ties and capped sessions stay correct across repeated ticks', () => {
+  const start = +new Date(2026, 10, 1);
+  const midnight = +new Date(2026, 10, 2);
+  const span = midnight - start;
+  const data = [
+    { id: 'open', name: 'Writing', start, plannedEnd: midnight + 60000 },
+    { id: 'done', name: 'Reading', start, plannedEnd: midnight, actualEnd: midnight },
+  ];
+  const at = prepareStatistics(data);
+  const tied = at(midnight);
+  assert.deepEqual(tied.totals, [{ name: 'Reading', ms: span }, { name: 'Writing', ms: span }]);
+  assert.equal(tied.days[5].ms, span * 2);
+  for (const now of [midnight + 1000, midnight + 120000, midnight + 120000]) {
+    const updated = at(now);
+    assert.deepEqual(updated.days, lastSevenDays(data, new Date(now)));
+    assert.equal(updated.totals[0].name, 'Writing');
+    assert.equal(updated.totals[0].ms, span + Math.min(now - midnight, 60000));
+  }
+  assert.equal(tied.days[6].ms, 0);
 });

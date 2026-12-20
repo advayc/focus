@@ -8,8 +8,7 @@ import { countdown } from "./lib/model";
 import { useSessions } from "./lib/use-sessions";
 
 export default function Focus() {
-  const { data, isLoading, error, now, trackerRunning, refresh, heldRemaining } = useSessions();
-  const current = data.find((session) => session.actualEnd === undefined);
+  const { current, isLoading, error, now, trackerRunning, refresh, heldRemaining } = useSessions();
   const paused = heldRemaining !== null;
   const remaining = heldRemaining ?? (current ? current.plannedEnd - now : 0);
   const color = remaining <= 60000 ? Color.Red : remaining <= 300000 ? Color.Orange : Color.Green;

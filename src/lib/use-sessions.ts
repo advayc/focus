@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { pausedRemaining, root, sessions } from "./storage";
 import { watchFolder } from "./watch";
 import { execFile } from "node:child_process";
@@ -17,38 +17,47 @@ export function useSessions() {
   const [data, setData] = useState<Session[]>([]);
   const [isLoading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(Date.now);
   const [trackerRunning, setTrackerRunning] = useState<boolean | undefined>();
   const [heldRemaining, setHeldRemaining] = useState<number | null>(null);
   /** `sessions()` returns the same array while the file is unchanged, so React skips the render. */
-  async function load() {
+  const current = useMemo(() => data.find((session) => session.actualEnd === undefined), [data]);
+  const load = useCallback(async () => {
     try {
       const [history, held] = await Promise.all([sessions(), pausedRemaining()]);
       setData(history);
       setHeldRemaining(held);
+      // The existing file check also advances idle charts past midnight without a second timer.
+      const time = Date.now();
+      setNow((previous) => new Date(previous).toDateString() === new Date(time).toDateString() ? previous : time);
       setError(undefined);
     }
     catch (err) { setError(err instanceof Error ? err.message : "Could not read session history."); }
     finally { setLoading(false); }
-  }
-  async function refresh() {
+  }, []);
+  const refresh = useCallback(async () => {
     await load();
     setTrackerRunning(await trackerIsRunning());
-  }
+  }, [load]);
   useEffect(() => {
     void refresh();
-    // File events replace the old 5 second poll. The slow fallback also rechecks the tracker.
+    // File events refresh the archive without launching a process.
     return watchFolder(root, () => void load(), { debounce: 150, fallback: 60_000 });
-  }, []);
+  }, [load, refresh]);
   useEffect(() => {
     const check = setInterval(() => void trackerIsRunning().then(setTrackerRunning), 60_000);
     return () => clearInterval(check);
   }, []);
   useEffect(() => {
-    if (heldRemaining !== null || trackerRunning === false || !data.some((session) => session.actualEnd === undefined)) return;
-    setNow(Date.now());
-    const clock = setInterval(() => setNow(Date.now()), 1000);
+    const start = Date.now();
+    setNow(start);
+    if (!current || heldRemaining !== null || trackerRunning === false || current.plannedEnd <= start) return;
+    const clock = setInterval(() => {
+      const time = Date.now();
+      setNow(time);
+      if (time >= current.plannedEnd) clearInterval(clock);
+    }, 1000);
     return () => clearInterval(clock);
-  }, [data, trackerRunning, heldRemaining]);
-  return { data, isLoading, error, now, refresh, trackerRunning, heldRemaining };
+  }, [current, trackerRunning, heldRemaining]);
+  return { data, current, isLoading, error, now, refresh, trackerRunning, heldRemaining };
 }
