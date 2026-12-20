@@ -5,7 +5,9 @@
 
 mod ranges;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::hash::Hash;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,7 @@ const PROTECTED_APPS: &[&str] = &[
     "local.focus.tracker",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Entry {
     pub host: String,
     pub port: u16,
@@ -110,6 +112,17 @@ pub struct Plan {
     pub rules: String,
     pub kill_ips: Vec<String>,
     pub apps: Vec<String>,
+    /// Keep the last usable answers per hostname. A failed refresh of one
+    /// name must not drop its rules or stall updates for the other names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns_answers: Option<HashMap<String, Vec<String>>>,
+}
+
+impl Plan {
+    pub fn needs_dns(&self) -> bool {
+        // Older plans lack the cache. Give those a chance to populate it.
+        self.dns_answers.as_ref().is_none_or(|answers| !answers.is_empty())
+    }
 }
 
 /// How often the daemon looks blocked hosts up again. Between lookups it reuses the stored plan.
@@ -200,7 +213,11 @@ pub fn next_wake(now: u64, end: u64, resolved_at: Option<u64>, last_verify: u64)
 
 /// Addresses that appeared in a refresh. Only these need their open connections reset.
 pub fn new_kill_ips(old: &[String], new: &[String]) -> Vec<String> {
-    new.iter().filter(|address| !old.contains(address)).cloned().collect()
+    if old == new {
+        return Vec::new();
+    }
+    let old: HashSet<_> = old.iter().collect();
+    new.iter().filter(|address| !old.contains(*address)).cloned().collect()
 }
 
 pub fn load_blocklist_str(text: &str) -> Result<Blocklist, String> {
@@ -233,57 +250,121 @@ pub fn load_blocklist_str(text: &str) -> Result<Blocklist, String> {
     Ok(list)
 }
 
+fn requested_apps<'a>(entries: &'a [String], apps: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let inline = entries.iter().filter_map(|raw| raw.trim().strip_prefix("app:"));
+    inline.chain(apps.iter().map(String::as_str)).map(str::trim).filter(|app| !app.is_empty())
+}
+
+/// Legacy sessions need the same app list while their network plan is rebuilding.
+pub fn blocked_apps(entries: &[String], apps: &[String]) -> Vec<String> {
+    unique(requested_apps(entries, apps).filter(|app| !protected_app(app)).map(str::to_owned).collect())
+}
+
 pub fn plan(list: &Blocklist, resolver: &dyn Fn(&str) -> Vec<String>) -> Result<Plan, String> {
-    let mut entries = Vec::new();
-    let mut apps = Vec::new();
+    plan_with_dns(list, None, |names| {
+        names.into_iter().map(|host| {
+            let answers = resolver(&host);
+            (host, answers)
+        }).collect()
+    })
+}
+
+/// Request each distinct hostname once, then emit rules in blocklist order,
+/// independent of the order in which the lookups finish.
+pub fn plan_with_dns(
+    list: &Blocklist,
+    previous: Option<&Plan>,
+    resolve: impl FnOnce(Vec<String>) -> HashMap<String, Vec<String>>,
+) -> Result<Plan, String> {
+    let mut entries = Vec::with_capacity(list.entries.len());
     for raw in &list.entries {
-        if let Some(app) = raw.trim().strip_prefix("app:") {
-            if !app.trim().is_empty() {
-                apps.push(app.trim().to_string());
-            }
+        if raw.trim().starts_with("app:") {
             continue;
         }
         if let Some(entry) = parse_entry(raw) {
             entries.push(entry);
         }
     }
-    apps.extend(list.apps.iter().map(|app| app.trim().to_string()).filter(|app| !app.is_empty()));
-    apps = unique(apps);
-    let refused: Vec<_> = apps.iter().filter(|app| protected_app(app)).cloned().collect();
-    apps.retain(|app| !protected_app(app));
+    let apps = blocked_apps(&list.entries, &list.apps);
     if list.allowlist && entries.is_empty() {
         return Err("An allowlist needs at least one website. An empty allowlist would block the whole network.".into());
     }
     let expanded = expand_entries(&entries, list.common_subdomains);
+    // Expansion already removes duplicate (host, port, mask) tuples. Only
+    // lists with ports or masks can repeat a name in different tuples.
+    let plain = expanded.iter().all(|e| e.mask == 0 && e.port == 0);
     let domains = if list.allowlist {
         Vec::new()
     } else {
-        unique(
-            expanded
-                .iter()
-                .filter(|entry| entry.port == 0 && entry.host != "*" && !is_ip(&entry.host) && !forbidden_host(&entry.host))
-                .map(|entry| entry.host.clone())
-                .collect(),
-        )
+        let names = expanded.iter()
+            .filter(|e| e.port == 0 && e.host != "*" && !is_ip(&e.host) && !forbidden_host(&e.host))
+            .map(|e| e.host.clone())
+            .collect();
+        if plain { names } else { unique(names) }
     };
-    let specs = pf_specs(&expanded, list.allowlist, resolver);
+    let mut seen = HashSet::new();
+    let names: Vec<_> = expanded.iter().map(|e| &e.host)
+        .filter(|host| uses_dns(host) && (plain || seen.insert(*host)))
+        .cloned()
+        .collect();
+    let count = names.len();
+    let mut answers = if count > 0 { resolve(names) } else { HashMap::new() };
+    for addresses in answers.values_mut() {
+        // DNS can rotate identical answers. A reorder must not cause a PF reload.
+        addresses.retain(|ip| !forbidden_host(ip) && is_ip(ip));
+        addresses.sort_unstable();
+        addresses.dedup();
+    }
+    if answers.len() != count || answers.values().any(Vec::is_empty) {
+        if let Some(previous) = previous {
+            let Some(cache) = &previous.dns_answers else {
+                // There is no safe way to recover per-host addresses from
+                // older merged rules. Leave those rules intact.
+                return Err("DNS was incomplete. Keeping the existing rules.".into());
+            };
+            for (host, ips) in cache {
+                if answers.get(host).is_none_or(Vec::is_empty) {
+                    answers.insert(host.clone(), ips.clone());
+                }
+            }
+        }
+        // An explicit allowlist or port entry needs a usable address. Extra
+        // aliases such as www may not exist, and plain hosts work offline.
+        for entry in &entries {
+            if (list.allowlist || entry.port != 0) && uses_dns(&entry.host)
+                && answers.get(&entry.host).is_none_or(Vec::is_empty)
+            {
+                return Err(format!("Could not resolve {} for its network rule.", entry.host));
+            }
+        }
+        if answers.len() != count {
+            // Include timed-out names in the cache so we still schedule a refresh.
+            for entry in &expanded {
+                if uses_dns(&entry.host) && !answers.contains_key(&entry.host) {
+                    answers.insert(entry.host.clone(), Vec::new());
+                }
+            }
+        }
+    }
+    let specs = pf_specs(&expanded, list.allowlist, &answers);
     let rules = render_rules(&specs, list.allowlist, list.allow_local_networks);
     if domains.is_empty() && rules.is_empty() && apps.is_empty() {
-        if !refused.is_empty() {
+        if requested_apps(&list.entries, &list.apps).next().is_some() {
             return Err("That app has to keep running for the Mac to stay usable.".into());
         }
         return Err("Add at least one website or app.".into());
     }
-    let kill_ips = specs
-        .iter()
+    let any_ports = specs.iter().any(|spec| spec.port != 0);
+    let kill_ips = specs.into_iter()
         .filter(|spec| spec.dest != "any" && spec.mask == 0)
-        .map(|spec| spec.dest.clone())
-        .collect::<Vec<_>>();
+        .map(|spec| spec.dest)
+        .collect();
     Ok(Plan {
         domains,
         rules,
-        kill_ips: unique(kill_ips),
+        kill_ips: if any_ports { unique(kill_ips) } else { kill_ips },
         apps,
+        dns_answers: Some(answers),
     })
 }
 
@@ -296,6 +377,9 @@ pub fn protected_app(id: &str) -> bool {
 
 pub fn parse_entry(raw: &str) -> Option<Entry> {
     let cleaned = clean_entry(raw)?;
+    if !cleaned.contains(['/', ':']) {
+        return accept(Entry { host: cleaned, port: 0, mask: 0 });
+    }
     let entry = parse_bracket_ipv6(&cleaned)
         .or_else(|| parse_bare_ipv6(&cleaned))
         .or_else(|| parse_simple(&cleaned))?;
@@ -323,13 +407,8 @@ fn clean_entry(raw: &str) -> Option<String> {
             text.truncate(index);
         }
     }
-    let mut out = String::new();
-    for character in text.chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '/' | ':' | '[' | ']') {
-            out.push(character);
-        }
-    }
-    if out.is_empty() { None } else { Some(out) }
+    text.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '[' | ']'));
+    if text.is_empty() { None } else { Some(text) }
 }
 
 fn parse_simple(text: &str) -> Option<Entry> {
@@ -423,53 +502,63 @@ fn is_ipv4(host: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok()
 }
 
+fn uses_dns(host: &str) -> bool {
+    host != "*" && !is_ip(host) && !is_google_family(host)
+}
+
 fn is_google_family(host: &str) -> bool {
-    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
-    let Some(brand_at) = labels.iter().position(|label| BRANDS.contains(label)) else {
-        return false;
-    };
-    let after = &labels[brand_at + 1..];
-    if after.is_empty() || after.len() > 2 {
-        return false;
+    let mut labels = host.split('.').filter(|label| !label.is_empty());
+    while let Some(label) = labels.next() {
+        if BRANDS.contains(&label) {
+            let mut count = 0;
+            for suffix in labels {
+                count += 1;
+                if count > 2 || suffix.len() > 3 || !suffix.bytes().all(|c| c.is_ascii_alphabetic()) {
+                    return false;
+                }
+            }
+            return count > 0;
+        }
+        if !label.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
     }
-    if !after.iter().all(|label| (1..=3).contains(&label.len()) && label.chars().all(|character| character.is_ascii_alphabetic())) {
-        return false;
-    }
-    labels[..brand_at].iter().all(|label| !label.is_empty() && label.chars().all(|character| character.is_ascii_alphanumeric()))
+    false
 }
 
 fn expand_entries(entries: &[Entry], common: bool) -> Vec<Entry> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(entries.len() * if common { 2 } else { 1 });
+    let mut facebook_ports = HashSet::new();
     for entry in entries {
-        push_unique(&mut out, entry.clone());
+        out.push(entry.clone());
         if !common || is_ip(&entry.host) || entry.host == "*" {
             continue;
         }
         if let Some(bare) = entry.host.strip_prefix("www.") {
             if !bare.is_empty() {
-                push_unique(&mut out, entry.with_host(bare));
+                out.push(entry.with_host(bare));
             }
         } else {
             let www = format!("www.{}", entry.host);
-            push_unique(&mut out, entry.with_host(&www));
+            out.push(entry.with_host(&www));
         }
         if entry.host.ends_with("twitter.com") {
-            push_unique(&mut out, entry.with_host("api.twitter.com"));
+            out.push(entry.with_host("api.twitter.com"));
         }
         if entry.host.ends_with("netflix.com") {
             for host in ["assets.nflxext.com", "codex.nflxext.com", "nflxext.com"] {
-                push_unique(&mut out, entry.with_host(host));
+                out.push(entry.with_host(host));
             }
         }
-        if entry.host.ends_with("facebook.com") {
+        if entry.host.ends_with("facebook.com") && facebook_ports.insert(entry.port) {
             for cidr in ranges::FACEBOOK_V4 {
                 if let Some(parsed) = parse_entry(cidr) {
-                    push_unique(&mut out, Entry { port: entry.port, ..parsed });
+                    out.push(Entry { port: entry.port, ..parsed });
                 }
             }
         }
     }
-    out
+    unique(out)
 }
 
 impl Entry {
@@ -478,59 +567,42 @@ impl Entry {
     }
 }
 
-fn push_unique(entries: &mut Vec<Entry>, entry: Entry) {
-    if !entries.iter().any(|existing| existing == &entry) {
-        entries.push(entry);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Spec {
     dest: String,
     port: u16,
     mask: u8,
 }
 
-fn pf_specs(entries: &[Entry], allowlist: bool, resolver: &dyn Fn(&str) -> Vec<String>) -> Vec<Spec> {
-    let mut specs = Vec::new();
-    let mut resolutions = HashMap::new();
+fn pf_specs(entries: &[Entry], allowlist: bool, answers: &HashMap<String, Vec<String>>) -> Vec<Spec> {
+    let mut specs = Vec::with_capacity(entries.len());
+    let mut google_ports = HashSet::new();
     for entry in entries {
         if entry.host == "*" {
-            push_spec(&mut specs, Spec { dest: "any".into(), port: entry.port, mask: 0 });
+            specs.push(Spec { dest: "any".into(), port: entry.port, mask: 0 });
+            continue;
+        }
+        if let Some(addresses) = answers.get(&entry.host) {
+            for address in addresses {
+                let mask = mask_for(address, entry.mask);
+                specs.push(Spec { dest: address.clone(), port: entry.port, mask });
+            }
             continue;
         }
         if is_ip(&entry.host) {
             let mask = mask_for(&entry.host, entry.mask);
-            push_spec(&mut specs, Spec { dest: entry.host.clone(), port: entry.port, mask });
+            specs.push(Spec { dest: entry.host.clone(), port: entry.port, mask });
             continue;
         }
-        if is_google_family(&entry.host) {
-            if allowlist {
-                for range in ranges::GOOGLE_RANGES {
-                    if let Some(parsed) = parse_entry(range) {
-                        push_spec(&mut specs, Spec { dest: parsed.host, port: entry.port, mask: parsed.mask });
-                    }
+        if allowlist && is_google_family(&entry.host) && google_ports.insert(entry.port) {
+            for range in ranges::GOOGLE_RANGES {
+                if let Some(parsed) = parse_entry(range) {
+                    specs.push(Spec { dest: parsed.host, port: entry.port, mask: parsed.mask });
                 }
             }
-            continue;
-        }
-        let addresses = resolutions.entry(entry.host.as_str()).or_insert_with(|| {
-            let mut addresses = resolver(&entry.host);
-            // DNS can rotate the order of identical answers. Keep the rendered rules
-            // stable so a reorder won't reload PF or kill existing connections.
-            addresses.sort_unstable();
-            addresses.dedup();
-            addresses
-        });
-        for address in addresses {
-            if forbidden_host(address) || !is_ip(address) {
-                continue;
-            }
-            let mask = mask_for(address, entry.mask);
-            push_spec(&mut specs, Spec { dest: address.clone(), port: entry.port, mask });
         }
     }
-    specs
+    unique(specs)
 }
 
 fn mask_for(host: &str, mask: u8) -> u8 {
@@ -543,17 +615,12 @@ fn mask_for(host: &str, mask: u8) -> u8 {
     mask
 }
 
-fn push_spec(specs: &mut Vec<Spec>, spec: Spec) {
-    if !specs.iter().any(|existing| existing == &spec) {
-        specs.push(spec);
-    }
-}
-
 fn render_rules(specs: &[Spec], allowlist: bool, allow_local: bool) -> String {
     if specs.is_empty() && !allowlist {
         return String::new();
     }
-    let mut rules = String::from("# Focus packet filter anchor\n");
+    let mut rules = String::with_capacity(32 + specs.len() * 112);
+    rules.push_str("# Focus packet filter anchor\n");
     if allowlist {
         rules.push_str("block return out proto tcp from any to any\n");
         rules.push_str("block return out proto udp from any to any\n");
@@ -564,16 +631,18 @@ fn render_rules(specs: &[Spec], allowlist: bool, allow_local: bool) -> String {
             }
         }
     }
+    let verb = if allowlist { "pass" } else { "block return" };
     for spec in specs {
-        let dest = match (spec.dest.as_str(), spec.mask) {
-            ("any", _) => "any".to_string(),
-            (dest, 0) => dest.to_string(),
-            (dest, mask) => format!("{dest}/{mask}"),
-        };
-        let port = if spec.port > 0 { format!(" port {}", spec.port) } else { String::new() };
-        let verb = if allowlist { "pass" } else { "block return" };
-        rules.push_str(&format!("{verb} out proto tcp from any to {dest}{port}\n"));
-        rules.push_str(&format!("{verb} out proto udp from any to {dest}{port}\n"));
+        for proto in ["tcp", "udp"] {
+            write!(rules, "{verb} out proto {proto} from any to {}", spec.dest).unwrap();
+            if spec.mask != 0 {
+                write!(rules, "/{}", spec.mask).unwrap();
+            }
+            if spec.port > 0 {
+                write!(rules, " port {}", spec.port).unwrap();
+            }
+            rules.push('\n');
+        }
     }
     if allowlist {
         for (proto, port) in [("tcp", 53), ("udp", 53), ("udp", 123), ("tcp", 67), ("udp", 67), ("tcp", 68), ("udp", 68), ("udp", 5353), ("tcp", 5353)] {
@@ -595,15 +664,11 @@ pub fn render_hosts(original: &str, domains: &[String]) -> String {
     if domains.is_empty() {
         return base;
     }
-    let mut block = String::from(HOSTS_HEADER);
-    block.push('\n');
+    writeln!(base, "\n{HOSTS_HEADER}").unwrap();
     for domain in domains {
-        block.push_str(&format!("0.0.0.0\t{domain}\n::\t{domain}\n"));
+        writeln!(base, "0.0.0.0\t{domain}\n::\t{domain}").unwrap();
     }
-    block.push_str(HOSTS_FOOTER);
-    block.push('\n');
-    base.push('\n');
-    base.push_str(&block);
+    writeln!(base, "{HOSTS_FOOTER}").unwrap();
     base
 }
 
@@ -694,16 +759,18 @@ fn strip_pf(original: &str) -> String {
     text
 }
 
-fn unique(mut values: Vec<String>) -> Vec<String> {
-    let mut seen = Vec::new();
-    values.retain(|value| {
-        if seen.contains(value) {
-            false
-        } else {
-            seen.push(value.clone());
-            true
-        }
-    });
+/// Preserve the first occurrence and rule order. Borrow the keys for the first
+/// pass so a large list needs no second copy of its host names and addresses.
+fn unique<T: Eq + Hash>(mut values: Vec<T>) -> Vec<T> {
+    if values.len() < 2 {
+        return values;
+    }
+    let mut seen = HashSet::with_capacity(values.len());
+    let keep: Vec<_> = values.iter().map(|v| seen.insert(v)).collect();
+    if seen.len() != values.len() {
+        let mut keep = keep.into_iter();
+        values.retain(|_| keep.next().unwrap());
+    }
     values
 }
 
@@ -787,14 +854,107 @@ mod tests {
 
     #[test]
     fn resolves_a_host_once_per_plan_across_ports() {
-        let entries = (8000..8010).map(|port| parse_entry(&format!("example.com:{port}")).unwrap()).collect::<Vec<_>>();
+        let list = Blocklist {
+            entries: (8000..8010).map(|port| format!("example.com:{port}")).collect(),
+            common_subdomains: false,
+            ..Blocklist::default()
+        };
         let calls = std::cell::Cell::new(0);
-        let specs = pf_specs(&entries, false, &|_| {
+        let built = plan(&list, &|_| {
             calls.set(calls.get() + 1);
             vec!["203.0.113.10".into()]
-        });
+        }).unwrap();
         assert_eq!(calls.get(), 1);
-        assert_eq!(specs.iter().map(|spec| spec.port).collect::<Vec<_>>(), (8000..8010).collect::<Vec<_>>());
+        let ports: Vec<_> = built.rules.lines().filter(|line| line.contains("proto tcp"))
+            .map(|line| line.split_whitespace().last().unwrap().parse::<u16>().unwrap()).collect();
+        assert_eq!(ports, (8000..8010).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn static_rules_skip_dns_and_old_plans_allow_a_refresh() {
+        let list = Blocklist {
+            entries: vec!["youtube.com".into(), "192.0.2.10".into(), ":443".into()],
+            ..Blocklist::default()
+        };
+        let built = plan_with_dns(&list, None, |_| panic!("no lookups expected")).unwrap();
+        assert!(!built.needs_dns());
+        let mut old = serde_json::to_value(&built).unwrap();
+        old.as_object_mut().unwrap().remove("dnsAnswers");
+        assert!(serde_json::from_value::<Plan>(old).unwrap().needs_dns());
+    }
+
+    #[test]
+    fn batch_answers_preserve_order_and_deduplicate_rules_and_apps() {
+        let list = Blocklist {
+            entries: ["one.test", "two.test", "one.test", "three.test", "one.test:443"]
+                .map(String::from).to_vec(),
+            apps: ["app.b", "app.a", "app.b"].map(String::from).to_vec(),
+            common_subdomains: false,
+            ..Blocklist::default()
+        };
+        let built = plan_with_dns(&list, None, |names| {
+            assert_eq!(names, ["one.test", "two.test", "three.test"]);
+            HashMap::from([
+                ("three.test".into(), vec!["203.0.113.8".into()]),
+                ("two.test".into(), vec!["203.0.113.3".into(), "127.0.0.1".into()]),
+                ("one.test".into(), vec!["203.0.113.8".into(), "invalid".into()]),
+            ])
+        }).unwrap();
+        assert!(built.needs_dns());
+        assert_eq!(built.domains, ["one.test", "two.test", "three.test"]);
+        assert_eq!(built.apps, ["app.b", "app.a"]);
+        assert_eq!(built.kill_ips, ["203.0.113.8", "203.0.113.3"]);
+        assert_eq!(built.rules.matches("proto tcp").count(), 3);
+        assert!(built.rules.contains("to 203.0.113.8 port 443"));
+        assert!(!built.rules.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn a_partial_refresh_keeps_known_good_rules_per_host() {
+        let list = Blocklist {
+            entries: ["still.test", "changed.test", "missing.test", "offline.test"].map(String::from).to_vec(),
+            common_subdomains: false,
+            ..Blocklist::default()
+        };
+        let original = plan(&list, &|host| {
+            let n = list.entries.iter().position(|e| e == host).unwrap() + 1;
+            vec![format!("203.0.113.{n}")]
+        }).unwrap();
+        let partial = |_: Vec<String>| HashMap::from([
+            ("still.test".into(), vec!["0.0.0.0".into(), "::".into()]),
+            ("changed.test".into(), vec!["203.0.113.9".into()]),
+            ("offline.test".into(), vec![]),
+        ]);
+        let updated = plan_with_dns(&list, Some(&original), partial).unwrap();
+        assert_eq!(updated.kill_ips, ["203.0.113.1", "203.0.113.9", "203.0.113.3", "203.0.113.4"]);
+        assert_eq!(plan_with_dns(&list, Some(&updated), |_| HashMap::new()).unwrap(), updated);
+        let legacy = Plan { dns_answers: None, ..original };
+        assert!(plan_with_dns(&list, Some(&legacy), partial).is_err());
+    }
+
+    #[test]
+    fn timed_out_initial_dns_keeps_hosts_but_never_installs_a_partial_allowlist() {
+        let mut list = Blocklist { entries: vec!["example.test".into()], ..Blocklist::default() };
+        let offline = plan_with_dns(&list, None, |_| HashMap::new()).unwrap();
+        assert!(offline.needs_dns());
+        assert_eq!(offline.domains, ["example.test", "www.example.test"]);
+        list.allowlist = true;
+        assert!(plan_with_dns(&list, None, |_| HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn explicit_dns_rules_require_usable_answers_even_if_a_plain_host_came_first() {
+        let mut list = Blocklist { entries: vec!["example.test".into()], allowlist: true, ..Blocklist::default() };
+        assert!(plan(&list, &|_| vec![]).is_err());
+        assert!(plan(&list, &|_| vec!["0.0.0.0".into(), "::".into()]).is_err());
+        let active = plan(&list, &|host| {
+            if host == "example.test" { vec!["203.0.113.8".into()] } else { vec![] }
+        }).unwrap();
+        assert_eq!(plan_with_dns(&list, Some(&active), |_| HashMap::new()).unwrap(), active);
+        list.allowlist = false;
+        list.entries.push("example.test:443".into());
+        assert!(plan_with_dns(&list, None, |_| HashMap::new()).is_err());
+        assert!(plan(&list, &|_| vec![]).is_err());
     }
 
     #[test]

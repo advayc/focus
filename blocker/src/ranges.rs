@@ -1,7 +1,7 @@
-/// Public address ranges SelfControl adds for two networks whose names do not
-/// cover the addresses those sites actually use. Facebook's list is the RADB
-/// origin set their project ships. Google's list is the 2021 gstatic publish
-/// they ship for allowlist mode, with the invalid prefix length 240 removed.
+//! Public address ranges SelfControl adds for two networks whose names do not
+//! cover the addresses those sites actually use. Facebook's list is the RADB
+//! origin set their project ships. Google's list is the 2021 gstatic publish
+//! they ship for allowlist mode, with the invalid prefix length 240 removed.
 
 pub const FACEBOOK_V4: &[&str] = &[
     "31.13.24.0/21",
