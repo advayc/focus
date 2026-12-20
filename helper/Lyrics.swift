@@ -34,29 +34,40 @@ enum LyricsHold {
 
 enum LyricsCatalog {
     static func lookup(title: String, artist: String, album: String, duration: Double) async -> LyricDocument? {
+        guard !Task.isCancelled else { return nil }
         let key = [title, artist, album, String(Int(duration.rounded()))].joined(separator: "|").lowercased()
         if let cached = cached(key) { return cached }
         let lrclib = await lrclib(title: title, artist: artist, album: album, duration: duration)
+        guard !Task.isCancelled else { return nil }
         if isSynced(lrclib) {
             store(lrclib, for: key)
             return lrclib
         }
         async let musixmatch = musixmatch(title: title, artist: artist, album: album, duration: duration)
         async let petit = petitLyrics(title: title, artist: artist, album: album)
-        let extras = await [musixmatch, petit]
-        let found = [lrclib].compactMap { $0 } + extras.compactMap { $0 }
+        let match = await musixmatch
+        guard !Task.isCancelled else { return nil }
+        // A synced Musixmatch result outranks every remaining fallback. Returning cancels PetitLyrics.
+        if isSynced(match) {
+            store(match, for: key)
+            return match
+        }
+        let found = [lrclib, match, await petit].compactMap { $0 }
+        guard !Task.isCancelled else { return nil }
         let best = found.first { isSynced($0) } ?? found.first { isPlain($0) } ?? found.first
         store(best, for: key)
         return best
     }
 
+    private static let timestamp = try! NSRegularExpression(pattern: #"^\s*\[(?:(\d+):)?(\d+)(?:\.(\d+))?\]\s*(.*)$"#)
+    private static let lineElement = try! NSRegularExpression(pattern: #"<line(?:\s[^>]*)?>([\s\S]*?)</line>"#)
+
     static func parseLRC(_ raw: String) -> [SyncedLyricLine] {
-        let pattern = try! NSRegularExpression(pattern: #"^\s*\[(?:(\d+):)?(\d+)(?:\.(\d+))?\]\s*(.*)$"#)
         var lines: [SyncedLyricLine] = []
         for (index, entry) in raw.split(whereSeparator: \.isNewline).enumerated() {
             let text = String(entry)
             let range = NSRange(text.startIndex..., in: text)
-            guard let match = pattern.firstMatch(in: text, range: range) else { continue }
+            guard let match = timestamp.firstMatch(in: text, range: range) else { continue }
             func group(_ index: Int) -> String? {
                 let range = match.range(at: index)
                 guard range.location != NSNotFound, let swift = Range(range, in: text) else { return nil }
@@ -138,10 +149,9 @@ enum LyricsCatalog {
     }
 
     static func parsePetitWordSync(_ xml: String) -> [SyncedLyricLine] {
-        guard let expression = try? NSRegularExpression(pattern: #"<line(?:\s[^>]*)?>([\s\S]*?)</line>"#) else { return [] }
         var lines: [SyncedLyricLine] = []
         let range = NSRange(xml.startIndex..., in: xml)
-        for (index, match) in expression.matches(in: xml, range: range).enumerated() {
+        for (index, match) in lineElement.matches(in: xml, range: range).enumerated() {
             guard let body = Range(match.range(at: 1), in: xml) else { continue }
             let part = String(xml[body])
             guard let text = xmlValue(part, tag: "linestring"),
@@ -253,21 +263,17 @@ enum LyricsCatalog {
         if timed.type == "3", let lines = nonEmpty(parsePetitWordSync(String(decoding: payload, as: UTF8.self))) {
             return LyricDocument(source: .petitlyrics, body: .synced(lines))
         }
-        if timed.type == "2",
-           let plain = await petitRequest(title: title, artist: artist, album: album, lyricsType: 1),
-           let text = Data(base64Encoded: plain.data),
-           let lines = nonEmpty(decodePetitLineSync(timing: payload, text: String(decoding: text, as: UTF8.self))) {
-            return LyricDocument(source: .petitlyrics, body: .synced(lines))
-        }
         if timed.type == "1", let lines = plainLines(String(decoding: payload, as: UTF8.self)) {
             return LyricDocument(source: .petitlyrics, body: .plain(lines))
         }
-        if let plain = await petitRequest(title: title, artist: artist, album: album, lyricsType: 1),
-           let text = Data(base64Encoded: plain.data),
-           let lines = plainLines(String(decoding: text, as: UTF8.self)) {
-            return LyricDocument(source: .petitlyrics, body: .plain(lines))
+        guard !Task.isCancelled,
+              let plain = await petitRequest(title: title, artist: artist, album: album, lyricsType: 1),
+              let data = Data(base64Encoded: plain.data) else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        if timed.type == "2", let lines = nonEmpty(decodePetitLineSync(timing: payload, text: text)) {
+            return LyricDocument(source: .petitlyrics, body: .synced(lines))
         }
-        return nil
+        return plainLines(text).map { LyricDocument(source: .petitlyrics, body: .plain($0)) }
     }
 
     private struct PetitSong {
@@ -397,15 +403,15 @@ enum LyricsCatalog {
     }
 
     private static func xmlValue(_ xml: String, tag: String) -> String? {
-        let pattern = "<\(tag)>([\\s\\S]*?)</\(tag)>"
-        guard let expression = try? NSRegularExpression(pattern: pattern),
-              let match = expression.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
-              let range = Range(match.range(at: 1), in: xml) else { return nil }
-        return String(xml[range])
+        // These fields have literal, attribute-free tags. Avoid compiling two regexes per line.
+        guard let open = xml.range(of: "<\(tag)>", options: .literal),
+              let close = xml.range(of: "</\(tag)>", options: .literal, range: open.upperBound..<xml.endIndex) else { return nil }
+        return String(xml[open.upperBound..<close.lowerBound])
     }
 
     private static func decodeXML(_ text: String) -> String {
-        text.replacingOccurrences(of: "&lt;", with: "<")
+        guard text.contains("&") else { return text }
+        return text.replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&apos;", with: "'")
@@ -420,6 +426,7 @@ enum LyricsCatalog {
     }
 
     private static func data(for request: URLRequest) async throws -> (Data, Int) {
+        try Task.checkCancellation()
         let (data, response) = try await URLSession.shared.data(for: request)
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
@@ -437,6 +444,7 @@ private actor MusixmatchSession {
     private var expiry = Date.distantPast
 
     func token() async -> String? {
+        guard !Task.isCancelled else { return nil }
         if let token, expiry > Date() { return token }
         guard let fresh = await fetchToken(), fresh.count > 8, !fresh.allSatisfy({ $0 == "0" }), !fresh.contains("UpgradeOnly") else {
             token = nil

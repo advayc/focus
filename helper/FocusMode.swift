@@ -211,38 +211,30 @@ struct BlockTimeControls<AdditionalActions: View>: View {
     var disabled: Bool
     let extend: (Int) -> Void
     let custom: () -> Void
-    var approvalID: String?
     var paused = false
     var pause: (() -> Void)?
     let additionalActions: () -> AdditionalActions
 
     init(disabled: Bool = false, extend: @escaping (Int) -> Void, custom: @escaping () -> Void,
-         approvalID: String? = nil, paused: Bool = false, pause: (() -> Void)? = nil,
+         paused: Bool = false, pause: (() -> Void)? = nil,
          @ViewBuilder additionalActions: @escaping () -> AdditionalActions = { EmptyView() }) {
         self.disabled = disabled
         self.extend = extend
         self.custom = custom
-        self.approvalID = approvalID
         self.paused = paused
         self.pause = pause
         self.additionalActions = additionalActions
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    extensionButtons
-                    additionalActions()
-                }
-                VStack(spacing: 8) {
-                    extensionButtons
-                    additionalActions()
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                extensionButtons
+                additionalActions()
             }
-            if let approvalID {
-                FocusApprovalButton(id: approvalID)
-                    .disabled(disabled)
+            VStack(spacing: 8) {
+                extensionButtons
+                additionalActions()
             }
         }
     }
@@ -504,13 +496,13 @@ struct FocusMode: View {
                 PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo,
                               large: true, diameter: diameter, windowActive: windowActive)
             } else if let session = activeSession {
-                FocusCountdown(active: windowActive) { date in
+                FocusCountdown(active: windowActive && !store.blockPaused) { date in
                     FocusDial(store: store, session: session, minutes: $minutes, now: date, diameter: diameter,
                               groupName: session.name, groupColor: store.displayColor(session.name))
                 }
                 SessionGroupButton(store: store, session: session)
                     .frame(maxWidth: 380)
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID,
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) },
                                   paused: store.blockPaused, pause: isDemo ? nil : { store.toggleBlockPause() })
             } else {
                 let group = store.rememberedGroup()

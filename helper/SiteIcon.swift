@@ -1,13 +1,23 @@
 import AppKit
 import Foundation
+import ImageIO
 import SwiftUI
 
 /// Loads and caches website favicons for the blocklist editor.
 @MainActor
 enum SiteIconStore {
-    private static var memory: [String: NSImage] = [:]
-    private static var missing: Set<String> = []
-    private static var pending: [String: Task<Data?, Never>] = [:]
+    private static let memory: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+    private static let missing: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 512
+        return cache
+    }()
+    private static var pending: [String: Task<CGImage?, Never>] = [:]
+    nonisolated private static let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-.")
 
     /// Maps a blocklist entry to the host used for icon lookup.
     /// "instagram" becomes "instagram.com" and "https://www.reddit.com/r/x" becomes "reddit.com".
@@ -20,42 +30,38 @@ enum SiteIconStore {
         while text.hasPrefix("*.") { text.removeFirst(2) }
         while text.hasSuffix(".") { text.removeLast() }
         if text.hasPrefix("www.") { text.removeFirst(4) }
-        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-.")
         guard !text.isEmpty, text.allSatisfy({ allowed.contains($0) }) else { return nil }
         let labels = text.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("-") && !$0.hasSuffix("-") }) else { return nil }
         return labels.count == 1 ? "\(text).com" : text
     }
 
-    static func cached(for host: String) -> NSImage? {
-        if let image = memory[host] { return image }
-        guard let data = try? Data(contentsOf: file(for: host)), let image = NSImage(data: data) else { return nil }
-        memory[host] = image
-        return image
-    }
-
     static func icon(for host: String) async -> NSImage? {
-        if let image = cached(for: host) { return image }
-        if missing.contains(host) { return nil }
-        let task: Task<Data?, Never>
+        let key = host as NSString
+        if let image = memory.object(forKey: key) { return image }
+        if Task.isCancelled || missing.object(forKey: key) != nil { return nil }
+        let task: Task<CGImage?, Never>
         if let existing = pending[host] {
             task = existing
         } else {
-            task = Task<Data?, Never> { await download(host) }
+            task = Task(priority: .utility) { await load(host) }
             pending[host] = task
         }
-        let data = await task.value
+        let bitmap = await task.value
         pending[host] = nil
-        if let image = memory[host] { return image }
-        guard let data, let image = NSImage(data: data) else {
-            missing.insert(host)
+        if let image = memory.object(forKey: key) { return image }
+        guard let bitmap else {
+            missing.setObject(true, forKey: key)
             return nil
         }
-        memory[host] = image
+        let image = NSImage(cgImage: bitmap, size: .zero)
+        memory.setObject(image, forKey: key)
         return image
     }
 
-    nonisolated private static func download(_ host: String) async -> Data? {
+    // Keep disk access and image decoding off the main actor, including on a cache hit.
+    nonisolated private static func load(_ host: String) async -> CGImage? {
+        if let data = try? Data(contentsOf: file(for: host)), let icon = thumbnail(data) { return icon }
         guard let encoded = host.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) else { return nil }
         // A favicon service still works while the site itself is blocked.
         let sources = [
@@ -68,17 +74,24 @@ enum SiteIconStore {
             request.cachePolicy = .reloadIgnoringLocalCacheData
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
-                  let png = pngData(data) else { continue }
-            store(png, host: host)
-            return png
+                  let icon = thumbnail(data) else { continue }
+            let png = NSMutableData()
+            if let output = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil) {
+                CGImageDestinationAddImage(output, icon, nil)
+                if CGImageDestinationFinalize(output) { store(png as Data, host: host) }
+            }
+            return icon
         }
         return nil
     }
 
-    nonisolated private static func pngData(_ data: Data) -> Data? {
-        guard let image = NSImage(data: data), let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [:])
+    nonisolated static func thumbnail(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 64,
+        ] as CFDictionary)
     }
 
     nonisolated private static func store(_ data: Data, host: String) {
@@ -134,8 +147,8 @@ struct SiteIconView: View {
         }
         .task(id: site) {
             guard let host = SiteIconStore.host(for: site) else { image = nil; return }
-            image = SiteIconStore.cached(for: host)
-            if image == nil { image = await SiteIconStore.icon(for: host) }
+            let icon = await SiteIconStore.icon(for: host)
+            if !Task.isCancelled { image = icon }
         }
     }
 }

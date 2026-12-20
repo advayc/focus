@@ -3,6 +3,8 @@ import Combine
 import SwiftUI
 
 enum OverlayGeometry {
+    private static let windowRadius: CGFloat = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 ? 16 : 10
+
     static func cocoaFrame(fromQuartz rect: CGRect, primaryHeight: CGFloat) -> NSRect {
         NSRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
     }
@@ -26,8 +28,7 @@ enum OverlayGeometry {
             abs($0.minX - frame.minX) < 1.5 && abs($0.minY - frame.minY) < 1.5
                 && abs($0.width - frame.width) < 1.5 && abs($0.height - frame.height) < 1.5
         }
-        if fullscreen { return 0 }
-        return ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 ? 16 : 10
+        return fullscreen ? 0 : windowRadius
     }
 
     static func scale(for frame: NSRect, screens: [(frame: NSRect, scale: CGFloat)]) -> CGFloat {
@@ -39,13 +40,27 @@ enum OverlayGeometry {
 
     /// Mission Control and App Exposé put a Dock window one point above the screen.
     /// Window frames reported while that window is up are the overview tiles, not the app.
-    static func overviewActive(_ windows: [[String: Any]]) -> Bool {
+    static func overviewActive(_ windows: [NSDictionary]) -> Bool {
         windows.contains { window in
-            guard (window[kCGWindowOwnerName as String] as? String) == "Dock" else { return false }
-            if (window[kCGWindowName as String] as? String) == "Mission Control" { return true }
-            guard let bounds = window[kCGWindowBounds as String] as? [String: Any] else { return false }
+            guard (window.object(forKey: kCGWindowOwnerName) as? String) == "Dock" else { return false }
+            if (window.object(forKey: kCGWindowName) as? String) == "Mission Control" { return true }
+            guard let bounds = window.object(forKey: kCGWindowBounds) as? NSDictionary else { return false }
             return (bounds["Y"] as? NSNumber)?.doubleValue == -1
         }
+    }
+
+    static func windowAbove(_ index: Int, in windows: [NSDictionary]) -> Int? {
+        index > 0 ? windows[index - 1].object(forKey: kCGWindowNumber) as? Int : nil
+    }
+
+    static func coverableWindow(_ window: NSDictionary) -> (CGWindowID, CGRect)? {
+        guard (window.object(forKey: kCGWindowLayer) as? NSNumber)?.intValue == 0,
+              let id = (window.object(forKey: kCGWindowNumber) as? NSNumber)?.uint32Value,
+              let bounds = window.object(forKey: kCGWindowBounds) as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+              rect.width >= 100, rect.height >= 80,
+              (window.object(forKey: kCGWindowAlpha) as? NSNumber)?.doubleValue ?? 1 > 0.05 else { return nil }
+        return (id, rect)
     }
 
     static func frameDrifted(_ frame: NSRect, from good: NSRect) -> Bool {
@@ -104,6 +119,9 @@ enum BlockedAppFeedback {
     private var end: Date?
     private var panels: [CGWindowID: ShieldPanel] = [:]
     private var observers: [NSObjectProtocol] = []
+    private var applicationObservation: NSKeyValueObservation?
+    private var targets: [pid_t: NSRunningApplication] = [:]
+    private var screensAsleep = false
     private var timer: Timer?
     private let overview = OverviewWatch()
     private var overviewUntil: TimeInterval = 0
@@ -117,45 +135,89 @@ enum BlockedAppFeedback {
             stop()
             return
         }
-        guard changed || timer == nil else { return }
-        if timer == nil {
+        guard changed || applicationObservation == nil else { return }
+        if applicationObservation == nil {
+            // AppKit updates this list on the main run loop, including accessory apps.
+            // There is no reason to enumerate it on every window geometry check.
+            applicationObservation = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
+                DispatchQueue.main.async { [weak self] in self?.updateTargets() }
+            }
             let center = NSWorkspace.shared.notificationCenter
             for event in [NSWorkspace.didActivateApplicationNotification,
+                          NSWorkspace.didHideApplicationNotification,
+                          NSWorkspace.didUnhideApplicationNotification,
+                          NSWorkspace.screensDidSleepNotification,
+                          NSWorkspace.screensDidWakeNotification,
+                          NSWorkspace.didWakeNotification,
                           NSWorkspace.activeSpaceDidChangeNotification] {
                 observers.append(center.addObserver(forName: event, object: nil, queue: .main) {
                     [weak self] notification in
                     let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                    MainActor.assumeIsolated {
-                        if event == NSWorkspace.activeSpaceDidChangeNotification { self?.hideCovers() }
-                        self?.refresh(activated: app?.processIdentifier)
-                    }
+                    MainActor.assumeIsolated { self?.workspaceChanged(event, app: app) }
                 })
             }
             overview.onSignal = { [weak self] in self?.suspendForOverview() }
             overview.start()
         }
-        refresh()
+        updateTargets(force: true)
     }
 
     private var isActive: Bool { !identifiers.isEmpty && (end.map { $0 > .now } ?? true) }
+
+    private func workspaceChanged(_ event: Notification.Name, app: NSRunningApplication?) {
+        if event == NSWorkspace.screensDidSleepNotification {
+            screensAsleep = true
+            for panel in panels.values { panel.setScreenAwake(false) }
+            scheduleRefresh()
+            return
+        }
+        if event == NSWorkspace.screensDidWakeNotification {
+            screensAsleep = false
+            for panel in panels.values { panel.setScreenAwake(true) }
+        }
+        if event == NSWorkspace.activeSpaceDidChangeNotification { hideCovers() }
+        let activation = event == NSWorkspace.didActivateApplicationNotification
+        if let app, !matches(app) {
+            // Switching away from a covered app must release keyboard focus immediately.
+            if activation && !targets.isEmpty { refresh() }
+            return
+        }
+        updateTargets(force: true, activated: activation ? app?.processIdentifier : nil)
+    }
+
+    private func matches(_ app: NSRunningApplication) -> Bool {
+        guard let identifier = app.bundleIdentifier else { return false }
+        return identifiers.contains(identifier.lowercased())
+    }
+
+    private func updateTargets(force: Bool = false, activated: pid_t? = nil) {
+        guard isActive else { stop(); return }
+        var next: [pid_t: NSRunningApplication] = [:]
+        for app in NSWorkspace.shared.runningApplications where matches(app) && !app.isHidden && !app.isTerminated {
+            if app.processIdentifier > 0 { next[app.processIdentifier] = app }
+        }
+        guard force || next != targets else { return }
+        targets = next
+        refresh(activated: activated)
+    }
 
     private func refresh(activated: pid_t? = nil) {
         guard isActive else {
             stop()
             return
         }
-        defer { scheduleRefresh() }
-        guard let store else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now >= overviewUntil else { return }
-        let apps = NSWorkspace.shared.runningApplications.filter {
-            $0.bundleIdentifier.map { identifiers.contains($0.lowercased()) } == true && !$0.isHidden
-        }
-        guard !apps.isEmpty else {
-            hideCovers()
+        guard let store else { stop(); return }
+        if targets.isEmpty { hideCovers() }
+        guard !targets.isEmpty, !screensAsleep, ProcessInfo.processInfo.systemUptime >= overviewUntil else {
+            scheduleRefresh()
             return
         }
-        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+        // Keep the native dictionaries. Bridging every window's keys and values to Swift
+        // is expensive, especially on machines with many open windows.
+        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [NSDictionary] else {
+            scheduleRefresh()
+            return
+        }
         if OverlayGeometry.overviewActive(windows) {
             suspendForOverview()
             return
@@ -163,20 +225,12 @@ enum BlockedAppFeedback {
         let screenScales = NSScreen.screens.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
         let screens = screenScales.map(\.frame)
         let height = OverlayGeometry.primaryHeight(from: screens)
-        let byPID = Dictionary(uniqueKeysWithValues: apps.map { (Int($0.processIdentifier), $0) })
-        let orderedIDs = windows.compactMap { $0[kCGWindowNumber as String] as? Int }
-        let indices = Dictionary(orderedIDs.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var keyboardCover: ShieldPanel?
         var present = Set<CGWindowID>()
-        for window in windows {
-            guard let pid = window[kCGWindowOwnerPID as String] as? Int, let app = byPID[pid],
-                  (window[kCGWindowLayer as String] as? Int) == 0,
-                  let id = window[kCGWindowNumber as String] as? CGWindowID,
-                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.width >= 100, rect.height >= 80,
-                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0.05 else { continue }
+        for (index, window) in windows.enumerated() {
+            guard let pid = (window.object(forKey: kCGWindowOwnerPID) as? NSNumber)?.int32Value,
+                  let app = targets[pid], let (id, rect) = OverlayGeometry.coverableWindow(window) else { continue }
             let raw = OverlayGeometry.cocoaFrame(fromQuartz: rect, primaryHeight: height)
             guard screens.contains(where: { $0.intersects(raw) }) else { continue }
             let frame = OverlayGeometry.aligned(raw, scale: OverlayGeometry.scale(for: raw, screens: screenScales))
@@ -205,8 +259,9 @@ enum BlockedAppFeedback {
             // Stay directly above this window. Raising the cover for a Dock click paints it
             // over the taskbar even when the blocked app is in the background.
             if panel.level != .normal { panel.level = .normal }
-            if let windowIndex = indices[Int(id)], indices[panel.windowNumber] != windowIndex - 1 {
+            if OverlayGeometry.windowAbove(index, in: windows) != panel.windowNumber {
                 panel.order(.above, relativeTo: Int(id))
+                panel.updateVisibility()
             }
         }
         for id in Array(panels.keys) where !present.contains(id) {
@@ -219,14 +274,32 @@ enum BlockedAppFeedback {
         } else if let cover = NSApp.keyWindow as? ShieldPanel {
             cover.resignKey()
         }
+        scheduleRefresh()
+    }
 
+    private static func refreshInterval(hasTargets: Bool, screensAsleep: Bool, overviewDelay: TimeInterval,
+                                        foreground: Bool, visibleCover: Bool) -> TimeInterval? {
+        guard hasTargets, !screensAsleep else { return nil }
+        if overviewDelay > 0 { return overviewDelay }
+        // Geometry changes in other processes have no reliable notification without
+        // Accessibility permission. Keep the fast check for any visible or active target.
+        return foreground || visibleCover ? 0.18 : 1
     }
 
     private func scheduleRefresh() {
+        let interval = Self.refreshInterval(
+            hasTargets: !targets.isEmpty, screensAsleep: screensAsleep,
+            overviewDelay: overviewUntil - ProcessInfo.processInfo.systemUptime,
+            foreground: !panels.isEmpty && targets.values.contains(where: \.isActive),
+            visibleCover: panels.values.contains { $0.occlusionState.contains(.visible) }
+        )
+        guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
-        let interval: TimeInterval = panels.isEmpty && ProcessInfo.processInfo.systemUptime >= overviewUntil ? 1 : 0.18
-        let next = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+        timer = nil
+        guard let interval else { return }
+        let next = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.refresh() }
         }
         next.tolerance = interval * 0.15
         RunLoop.main.add(next, forMode: .common)
@@ -234,6 +307,7 @@ enum BlockedAppFeedback {
     }
 
     private func suspendForOverview() {
+        guard isActive, !targets.isEmpty, !screensAsleep else { return }
         overviewUntil = ProcessInfo.processInfo.systemUptime + 0.45
         hideCovers()
         scheduleRefresh()
@@ -247,6 +321,10 @@ enum BlockedAppFeedback {
     }
 
     private func stop() {
+        applicationObservation = nil
+        targets.removeAll()
+        screensAsleep = false
+        overviewUntil = 0
         let center = NSWorkspace.shared.notificationCenter
         observers.forEach { center.removeObserver($0) }
         observers.removeAll()
@@ -254,6 +332,31 @@ enum BlockedAppFeedback {
         timer?.invalidate()
         timer = nil
         hideCovers()
+    }
+
+    static func selfTest() {
+        let paused = BlockedAppEnforcer()
+        paused.identifiers = ["com.example.blocked"]
+        precondition(paused.isActive)
+        paused.end = .distantPast
+        precondition(!paused.isActive)
+        precondition(refreshInterval(hasTargets: false, screensAsleep: false, overviewDelay: 0, foreground: false, visibleCover: false) == nil)
+        precondition(refreshInterval(hasTargets: true, screensAsleep: true, overviewDelay: 0, foreground: true, visibleCover: true) == nil)
+        precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0.45, foreground: true, visibleCover: true) == 0.45)
+        precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0, foreground: true, visibleCover: false) == 0.18)
+        precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0, foreground: false, visibleCover: true) == 0.18)
+        precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0, foreground: false, visibleCover: false) == 1)
+        let windows: [NSDictionary] = [[kCGWindowNumber: 8], [kCGWindowNumber: 9]]
+        precondition(OverlayGeometry.windowAbove(0, in: windows) == nil)
+        precondition(OverlayGeometry.windowAbove(1, in: windows) == 8)
+        precondition(!OverlayGeometry.overviewActive(windows))
+        precondition(OverlayGeometry.overviewActive([[kCGWindowOwnerName: "Dock", kCGWindowBounds: ["Y": -1]]]))
+        let bounds = CGRect(x: 100, y: 150, width: 300, height: 200)
+        let window: NSMutableDictionary = [kCGWindowNumber: 42, kCGWindowLayer: 0, kCGWindowBounds: bounds.dictionaryRepresentation]
+        let (id, rect) = OverlayGeometry.coverableWindow(window)!
+        precondition(id == 42 && rect == bounds)
+        window[kCGWindowAlpha] = 0.01
+        precondition(OverlayGeometry.coverableWindow(window) == nil)
     }
 }
 
@@ -289,6 +392,7 @@ private final class ShieldPanel: NSPanel {
     private var message: ShieldMessageView!
     private(set) var appPID: pid_t = 0
     private var applyingFrame = false
+    private var screenAwake = true
     private var frameObservers: [NSObjectProtocol] = []
     var onExternalFrameChange: ((NSRect) -> Void)?
 
@@ -337,6 +441,15 @@ private final class ShieldPanel: NSPanel {
         message.deny()
     }
 
+    func setScreenAwake(_ awake: Bool) {
+        screenAwake = awake
+        updateVisibility()
+    }
+
+    func updateVisibility() {
+        message.setActive(screenAwake && occlusionState.contains(.visible))
+    }
+
     func apply(frame: NSRect, radius: CGFloat) {
         if backdrop.cornerRadius != radius { backdrop.cornerRadius = radius }
         guard self.frame != frame else { return }
@@ -348,6 +461,10 @@ private final class ShieldPanel: NSPanel {
 
     func watchExternalFrames() {
         let center = NotificationCenter.default
+        let visibility = center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: self, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateVisibility() }
+        }
+        frameObservers.append(visibility)
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
             let observer = center.addObserver(forName: name, object: self, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -363,7 +480,7 @@ private final class ShieldPanel: NSPanel {
         let center = NotificationCenter.default
         frameObservers.forEach { center.removeObserver($0) }
         frameObservers.removeAll()
-        message.stop()
+        message.setActive(false)
         super.orderOut(sender)
     }
 
@@ -414,7 +531,7 @@ private final class ShieldMessageView: NSView {
     private var iconSize: [NSLayoutConstraint] = []
     private var compact: Bool?
     private var short = false
-    /// False while the panel is ordered out, so the countdown doesn't tick unseen.
+    /// Stop the clock when ordered out, fully occluded, or the display is asleep.
     private var active = false
 
     init(store: Store) {
@@ -501,9 +618,6 @@ private final class ShieldMessageView: NSView {
             stack.topAnchor.constraint(equalTo: content.topAnchor),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
-        storeObserver = store.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in MainActor.assumeIsolated { self?.updateSession() } }
         updateLayout()
         updateSession()
     }
@@ -524,9 +638,18 @@ private final class ShieldMessageView: NSView {
         updateSession()
     }
 
-    func stop() {
-        active = false
-        countdown.configure(end: nil, compact: compact ?? false)
+    func setActive(_ visible: Bool) {
+        guard active != visible else { return }
+        active = visible
+        if visible {
+            storeObserver = store?.objectWillChange
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in MainActor.assumeIsolated { self?.updateSession() } }
+            updateSession()
+        } else {
+            storeObserver = nil
+            countdown.configure(end: nil, compact: compact ?? false)
+        }
     }
 
     override func layout() {
@@ -590,10 +713,6 @@ private final class ShieldMessageView: NSView {
     /// Scale and fade in with a light spring, then play the blocked sound.
     func appear() {
         BlockedAppFeedback.play()
-        if !active {
-            active = true
-            updateSession()
-        }
         guard let layer = content.layer else { return }
         layer.removeAnimation(forKey: "appear")
         guard !reduceMotion else { return }
