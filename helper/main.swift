@@ -22,15 +22,15 @@ struct Archive: Codable {
 struct BlockState: Equatable {
     var running: Bool
     var end: Date?
-    var approvalID: String? = nil
-    var approvedStop = false
     var apps: [String] = []
     var paused = false
     var remaining: TimeInterval? = nil
 
+    /// The saved end stays fixed while paused. Only resume supplies a new deadline.
+    var countdownEnd: Date? { running && !paused ? end : nil }
+
     func isActive(at now: Date) -> Bool {
-        if running && paused { return true }
-        return running && (end.map { $0 > now } ?? true)
+        running && (countdownEnd.map { $0 > now } ?? true)
     }
 }
 struct TrackerCommand: Decodable { var type: String; var id: UUID?; var name: String; var oldName: String?; var response: Bool?; var colorIndex: Int? }
@@ -153,6 +153,7 @@ struct StatisticsSummary {
         days = max(1, (calendar.dateComponents([.day], from: calendar.startOfDay(for: start), to: today).day ?? 0) + 1)
         var total: TimeInterval = 0
         var activeDays = Set<Date>()
+        var lastDay: DateInterval?
         var blocks = 0
         var longest: TimeInterval = 0
         for session in sessions {
@@ -164,11 +165,15 @@ struct StatisticsSummary {
             total += seconds
             blocks += 1
             longest = max(longest, seconds)
-            var day = calendar.startOfDay(for: overlapStart)
-            while day < overlapEnd {
-                activeDays.insert(day)
-                guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { break }
-                day = next
+            // Most adjacent sessions share a day. Only ask Calendar for new boundaries
+            // on a day change, including when a block spans midnight.
+            if let lastDay, overlapStart >= lastDay.start, overlapEnd <= lastDay.end { continue }
+            var cursor = overlapStart
+            while cursor < overlapEnd {
+                guard let day = calendar.dateInterval(of: .day, for: cursor), day.end > cursor else { break }
+                activeDays.insert(day.start)
+                lastDay = day
+                cursor = day.end
             }
         }
         self.total = total
@@ -190,17 +195,24 @@ final class Store: ObservableObject {
     /// The block is still on, and the countdown is frozen until resume.
     @Published private(set) var blockPaused = false
     @Published private(set) var blockPausedRemaining: TimeInterval = 0
-    private var requestedPause: Bool?
-    private var pauseRequestID = UUID()
+    private var pauseConfirmation: Task<Void, Never>?
+    private var requestedPause: Bool? {
+        didSet {
+            if requestedPause == nil {
+                pauseConfirmation?.cancel()
+                pauseConfirmation = nil
+            }
+        }
+    }
     @Published var readError: String? = nil
     @Published var startingBlock = false
     /// True while a break is asking to lift the block it owns.
     @Published var clearingBlock = false
     @Published private(set) var extendingBlock = false
     private var pendingExtensions: [Int] = []
-    @Published private(set) var activeApprovalID: String?
     private var statusTimer: Timer?
     private var directoryWatchers: [DispatchSourceFileSystemObject] = []
+    private var watchingAllDirectories = false
     private var monitoring = false
     private var archiveHealthy = true
     private var cachedGroups: [String]?
@@ -208,10 +220,7 @@ final class Store: ObservableObject {
     private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?, paused: Bool, remaining: TimeInterval?)?
     var onSessionStarted: ((UUID) -> Void)?
     var onSessionEnded: ((Session) -> Void)?
-    var onApprovedStop: (() -> Void)?
     var onBlockedAppsChanged: ((Set<String>, Date?) -> Void)?
-    /// Publishes the live session for the password-protected status page.
-    var onActivity: (() -> Void)?
 
     private struct FileRevision: Equatable {
         let device: dev_t
@@ -290,7 +299,8 @@ final class Store: ObservableObject {
 
     private func watchDirectories() {
         directoryWatchers.forEach { $0.cancel() }
-        let directories = Set([FocusBlock.supportURL, groupDirectory, commandDirectory])
+        let groups = groupDirectory, commands = commandDirectory
+        let directories = [FocusBlock.supportURL, groups, commands]
         directoryWatchers = directories.compactMap { directory in
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let descriptor = open(directory.path, O_EVTONLY)
@@ -304,23 +314,17 @@ final class Store: ObservableObject {
                 if !source.data.intersection([.rename, .delete, .revoke]).isEmpty {
                     self.watchDirectories()
                 }
-                let path = directory.path
-                if path == self.groupDirectory.path {
-                    self.poll(importGroups: true)
-                } else if path == self.commandDirectory.path {
-                    self.poll(processIncoming: true)
-                } else {
-                    self.poll()
-                }
+                self.poll(importGroups: directory == groups, processIncoming: directory == commands)
             }
             source.resume()
             return source
         }
+        watchingAllDirectories = directoryWatchers.count == directories.count
     }
 
     private func scheduleStatusCheck(deadline: Date? = nil, retry: Bool = false) {
         guard monitoring else { return }
-        let watching = directoryWatchers.count == Set([FocusBlock.supportURL, groupDirectory, commandDirectory]).count
+        let watching = watchingAllDirectories
         let retryDate = retry || !watching ? Date().addingTimeInterval(FocusIdle.statusRetryInterval) : nil
         let nextCheck = [deadline, retryDate].compactMap { $0 }.min()
         if statusTimer?.fireDate == nextCheck { return }
@@ -339,6 +343,7 @@ final class Store: ObservableObject {
     }
 
     deinit {
+        pauseConfirmation?.cancel()
         statusTimer?.invalidate()
         directoryWatchers.forEach { $0.cancel() }
     }
@@ -360,8 +365,7 @@ final class Store: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let approval = try await FocusApproval.prepare()
-                try await FocusBlock.start(until: end, approval: approval)
+                try await FocusBlock.start(until: end)
                 self.startingBlock = false
                 self.poll()
                 completion?(true)
@@ -449,16 +453,14 @@ final class Store: ObservableObject {
             }
             if let block {
                 let active = block.isActive(at: now)
-                if block.approvedStop && sessions.contains(where: { $0.actualEnd == nil }) { onApprovedStop?() }
                 if !unchanged || (running && !active) { apply(block, now: now) }
-                updateApprovalID(active ? block.approvalID : nil)
-                scheduleStatusCheck(deadline: active ? block.end : nil)
+                scheduleStatusCheck(deadline: active ? block.countdownEnd : nil)
                 updateBlockedApps(active ? block : nil)
             } else {
                 scheduleStatusCheck()
-                updateApprovalID(nil)
                 if status != "Ready for your next block" { status = "Ready for your next block" }
                 setRunning(false)
+                if requestedPause != nil { requestedPause = nil }
                 if blockPaused { blockPaused = false }
                 updateBlockedApps(nil)
             }
@@ -496,12 +498,7 @@ final class Store: ObservableObject {
         } else {
             changed = true
         }
-        if changed { onBlockedAppsChanged(identifiers, block.end) }
-    }
-    private func updateApprovalID(_ id: String?) {
-        guard id != activeApprovalID else { return }
-        activeApprovalID = id
-        Task { @MainActor in FocusApproval.shared.reconcile(id: id) }
+        if changed { onBlockedAppsChanged(identifiers, block.countdownEnd) }
     }
     private func setRunning(_ next: Bool) {
         guard running != next else { return }
@@ -523,21 +520,22 @@ final class Store: ObservableObject {
             }
             blockPaused = pause
             requestedPause = pause
-            let requestID = UUID()
-            pauseRequestID = requestID
             readError = nil
-            for delay in [0.15, 0.5, 1.5, 3.0, 6.0] {
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(delay))
-                    guard let self else { return }
-                    self.poll()
-                    if delay == 6.0, self.pauseRequestID == requestID, self.requestedPause != nil {
-                        self.requestedPause = nil
-                        self.lastStatus = nil
-                        self.poll()
-                        self.readError = "The block service did not confirm the pause change. Please try again."
-                    }
-                }
+            // The status file normally confirms the request immediately. Keep one cancellable
+            // fallback for a missed event, then reconcile the optimistic state on timeout.
+            pauseConfirmation = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                    self?.poll()
+                    try await Task.sleep(for: .milliseconds(5500))
+                } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.poll()
+                guard self.requestedPause != nil else { return }
+                self.requestedPause = nil
+                self.lastStatus = nil
+                self.poll()
+                self.readError = "The block service did not confirm the pause change. Please try again."
             }
         } catch {
             readError = error.localizedDescription
@@ -575,7 +573,6 @@ final class Store: ObservableObject {
                 save()
                 onSessionStarted?(session.id)
             }
-            onActivity?()
         } else {
             if blockPaused { blockPaused = false }
             setRunning(false)
@@ -1344,7 +1341,7 @@ struct Dashboard: View {
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
             case .history:
-                FocusCountdown(active: store.running && windowState.visible, interval: FocusIdle.historyInterval) { date in
+                FocusCountdown(active: store.running && !store.blockPaused && windowState.visible, interval: FocusIdle.historyInterval) { date in
                     FocusHistory(store: store, isDemo: isDemo, now: max(date, Date()), editGroup: editGroup,
                                  deleteGroup: deleteGroup, range: $range, selected: $selectedPeriod, groupFilter: $groupFilter)
                 }
@@ -1692,7 +1689,7 @@ struct Dashboard: View {
 
             settingsSection("Spotify") {
                 if showSpotify {
-                    Button(SpotifyAPI.isSignedIn ? "Queue account…" : "Connect queue…") {
+                    Button("Queue account…") {
                         page = .timer
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSpotifyAccount"), object: nil) }
                     }
@@ -1718,14 +1715,6 @@ struct Dashboard: View {
                 .help("Export study blocks to Apple Calendar, Google Calendar, Notion Calendar, or an ICS file.")
                 .disabled(isDemo)
                 .buttonHover()
-            }
-
-            settingsSection("Stop Approval") {
-                FocusApprovalSettings(disabled: store.running || store.startingBlock || isDemo)
-            }
-
-            settingsSection("On another device") {
-                FocusStatusSettings(disabled: isDemo)
             }
 
             settingsSection("About", showsDivider: false) {
@@ -1854,7 +1843,7 @@ struct Dashboard: View {
                         }
                     }
                 }
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID,
+                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) },
                                   paused: store.blockPaused, pause: isDemo ? nil : { store.toggleBlockPause() })
             } else {
                 Text(store.status).font(.headline)
@@ -2008,11 +1997,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var closedFrame: NSRect?
     private var shortcutMonitor: Any?
     var statusItem: NSStatusItem?
-    private var statusPublish: Timer?
-    private var sharingProgress = false
     static let reopenNotification = Notification.Name("local.controltrack.tracker.reopen")
     private var showWindowObserver: NSObjectProtocol?
     private var reopenObserver: NSObjectProtocol?
+    private var screensAsleep = false
     private var subjectPromptOpen = false
     override init() {
         let arguments = CommandLine.arguments
@@ -2113,31 +2101,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func setStatusPublishTimer(_ running: Bool) {
-        statusPublish?.invalidate()
-        statusPublish = nil
-        sharingProgress = running
-        guard running else { return }
-        publishProgress()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.publishProgress() }
-        RunLoop.main.add(timer, forMode: .common)
-        statusPublish = timer
-    }
-
-    private func publishProgress() {
-        guard sharingProgress else { return }
-        let session = store.sessions.first { $0.actualEnd == nil }
-        let now = Date()
-        FocusStatusServer.shared.update(
-            FocusProgressBuilder.current(
-                now: now, running: store.running, blockPaused: store.blockPaused,
-                blockPausedRemaining: store.blockPausedRemaining, session: session,
-                cycle: pomodoro.cycle, settings: pomodoro.settings
-            ),
-            history: FocusStatusHistoryBuilder.current(now: now, sessions: store.sessions)
-        )
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         if !isDemo {
@@ -2163,7 +2126,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ) { [weak self] _ in
                 self?.showWindow()
             }
-            store.onApprovedStop = { [weak self] in self?.pomodoro.stop(releaseBlock: false) }
+            let workspace = NSWorkspace.shared.notificationCenter
+            for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
+                workspace.addObserver(self, selector: #selector(screenStateChanged(_:)), name: name, object: nil)
+            }
             store.startMonitoring()
             // A block restored at login should keep Focus in the menu bar.
             store.onSessionStarted = { [weak self] _ in
@@ -2176,12 +2142,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             pomodoro.onAlert = { [weak self] in self?.showWindow() }
             pomodoro.activate()
-            store.onActivity = { [weak self] in self?.publishProgress() }
-            FocusStatusServer.shared.onRunningChange = { [weak self] running in
-                self?.setStatusPublishTimer(running)
-            }
-            let share = UserDefaults.standard.bool(forKey: FocusStatusServer.enabledKey) && FocusStatusServer.shared.hasPassword()
-            FocusStatusServer.shared.setEnabled(share)
             FocusUpdate.scheduleAutomaticCheck { [weak self] in
                 guard let self, !self.store.running, !self.store.startingBlock,
                       !self.pomodoro.cycle.isBreakRunning else { return false }
@@ -2434,7 +2394,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return ctx.makeImage()
     }
 
-    private func setWindowVisible(_ visible: Bool) {
+    @objc private func screenStateChanged(_ notification: Notification) {
+        screensAsleep = notification.name == NSWorkspace.screensDidSleepNotification
+        guard let window else { return }
+        setWindowVisible(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+    }
+
+    private func setWindowVisible(_ onScreen: Bool) {
+        let visible = onScreen && !screensAsleep
         if windowState.visible != visible { windowState.visible = visible }
     }
 
@@ -2460,6 +2427,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 if CommandLine.arguments.contains("--self-test") {
     FocusShortcuts.selfTest()
+    StatisticsReport.selfTest()
+    FocusBlock.selfTest()
+    MainActor.assumeIsolated {
+        BlockedAppEnforcer.selfTest()
+        SpotifyController.selfTest()
+    }
     precondition(FocusUpdate.isNewer("1.2.0", than: "1.1"))
     precondition(!FocusUpdate.isNewer("1.2.0", than: "1.2.0"))
     precondition(FocusUpdate.decide(current: .adHoc, update: .adHoc, gatekeeperAccepted: false) == .accept)
@@ -2468,9 +2441,11 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(FocusUpdate.decide(current: .team("ABC"), update: .team("OTHER"), gatekeeperAccepted: true) == .reject("The update was signed by a different developer."))
     precondition(FocusUpdate.decide(current: .team("ABC"), update: .adHoc, gatekeeperAccepted: false) == .reject("This update is not signed by the same developer."))
     let pausedBlock = BlockState(running: true, end: Date(timeIntervalSince1970: 0), paused: true, remaining: 90)
-    precondition(pausedBlock.isActive(at: Date()))
+    precondition(pausedBlock.isActive(at: Date()) && pausedBlock.countdownEnd == nil)
+    let resumedEnd = Date().addingTimeInterval(90)
+    precondition(BlockState(running: true, end: resumedEnd).countdownEnd == resumedEnd)
+    precondition(BlockState(running: false, end: resumedEnd).countdownEnd == nil)
     precondition(!BlockState(running: true, end: Date(timeIntervalSince1970: 0)).isActive(at: Date()))
-    FocusStatusServer.selfTest()
     precondition(!FocusInstall.shouldAdopt(running: FocusInstall.installedApp, arguments: ["Focus"], environment: [:]))
     precondition(!FocusInstall.shouldAdopt(running: URL(fileURLWithPath: "/tmp/Focus.app"), arguments: ["Focus", "--self-test"], environment: [:]))
     precondition(FocusInstall.shouldAdopt(running: URL(fileURLWithPath: "/tmp/Focus.app"), arguments: ["Focus"], environment: [:]))
@@ -2863,6 +2838,9 @@ if CommandLine.arguments.contains("--self-test") {
                                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     memset(cover.bitmapData!, 0xFF, cover.bytesPerPlane)
     let coverData = cover.representation(using: .png, properties: [:])!
+    let icon = SiteIconStore.thumbnail(coverData)
+    precondition(icon?.width == 64 && icon?.height == 32)
+    precondition(SiteIconStore.thumbnail(Data()) == nil)
     let coverSource = CGImageSourceCreateWithData(coverData as CFData, nil)!
     let thumbnail = SpotifyArtwork.thumbnail(from: coverSource)
     precondition(thumbnail?.width == SpotifyArtwork.maxPixels && thumbnail?.height == SpotifyArtwork.maxPixels / 2)

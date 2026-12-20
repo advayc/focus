@@ -1,9 +1,10 @@
+mod dns;
 mod watch;
 
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::ToSocketAddrs;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -14,11 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use focus_block::{
     ANCHOR_FILE, DAEMON_LABEL, DAEMON_PLIST, DEFAULT_HOSTS, HOSTS_FILE, LIBEXEC, PF_CONF, RETRY_SECS, SESSION_PATH,
-    VPN_HOST_FILES, BlockHold, Blocklist, HoldRequest, Plan, dns_due, hosts_block_present, load_blocklist_str,
-    new_kill_ips, next_wake, parse_hold_request, pf_anchor_present, plan, render_hosts, run_self_test, splice_pf_conf,
+    VPN_HOST_FILES, BlockHold, Blocklist, HoldRequest, Plan, blocked_apps, dns_due, hosts_block_present, load_blocklist_str,
+    new_kill_ips, next_wake, parse_hold_request, pf_anchor_present, render_hosts, run_self_test, splice_pf_conf,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use watch::{Kind, Watcher};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -29,30 +29,9 @@ struct Request {
     status: Option<String>,
     uid: Option<u32>,
     gid: Option<u32>,
-    approval: Option<ApprovalTicket>,
     /// Seconds to add while a block is paused. Ignored otherwise.
     #[serde(default)]
     add: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct ApprovalTicket {
-    id: String,
-    commitment: String,
-}
-
-fn is_hex(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn approval_matches(ticket: &ApprovalTicket, proof: &str) -> bool {
-    is_hex(proof, 64) && format!("{:x}", Sha256::digest(proof.as_bytes())) == ticket.commitment
-}
-
-fn has_approved_stop(session: &Session) -> bool {
-    let Some(ticket) = &session.approval else { return false };
-    let path = Path::new(&session.status_path).with_file_name("block-approval");
-    read_user_file(&path, session.uid, 64).is_some_and(|proof| approval_matches(ticket, &proof))
 }
 
 impl Session {
@@ -67,19 +46,7 @@ impl Session {
     }
 }
 
-fn read_user_file(path: &Path, uid: u32, length: usize) -> Option<String> {
-    let file = fs::OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.uid() != uid || metadata.len() != length as u64 {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(length as u64 + 1).read_to_string(&mut text).ok()?;
-    Some(text)
-}
-
-fn read_user_file_max(path: &Path, uid: u32, max_len: usize) -> Option<String> {
+fn read_user_file(path: &Path, uid: u32, max_len: usize) -> Option<String> {
     let file = fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -87,15 +54,15 @@ fn read_user_file_max(path: &Path, uid: u32, max_len: usize) -> Option<String> {
         return None;
     }
     let mut text = String::new();
-    file.take(max_len as u64).read_to_string(&mut text).ok()?;
-    Some(text)
+    file.take(max_len as u64 + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= max_len).then_some(text)
 }
 
 /// Reads a pause or resume written by the signed-in user, then removes it.
 /// The file cannot carry a duration. The daemon is the only thing that stores remaining time.
 fn take_hold_request(session: &Session) -> Option<HoldRequest> {
     let path = Path::new(&session.status_path).with_file_name("block-hold");
-    let text = read_user_file_max(&path, session.uid, 32)?;
+    let text = read_user_file(&path, session.uid, 32)?;
     // Drop a leftover request so the next block does not start paused.
     let fresh = fs::metadata(&path).ok().and_then(|meta| meta.modified().ok()).and_then(|modified| {
         modified.duration_since(UNIX_EPOCH).ok().map(|age| now_secs().saturating_sub(age.as_secs()) <= 30)
@@ -119,7 +86,9 @@ struct Session {
     gid: u32,
     status_path: String,
     allowlist_flushed: bool,
-    approval: Option<ApprovalTicket>,
+    /// Only a new session known to have skipped setup may skip normal cleanup.
+    #[serde(default, skip_serializing_if = "is_false")]
+    skipped_network_setup: bool,
     /// The rules last applied. Sessions written by older versions have none and plan again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Plan>,
@@ -134,18 +103,16 @@ struct Session {
     paused_remaining: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StatusFile {
+struct StatusFile<'a> {
     running: bool,
     end: Option<u64>,
-    apps: Vec<String>,
+    apps: Cow<'a, [String]>,
     error: Option<String>,
-    approval_id: Option<String>,
-    approved_stop: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     paused: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     remaining: Option<u64>,
 }
 
@@ -175,7 +142,7 @@ fn main() {
 fn print_rules(args: &[String]) -> Result<(), String> {
     let path = flag(args, "--blocklist").ok_or("rules needs --blocklist")?;
     let list = read_blocklist(Path::new(&path))?;
-    let built = plan(&list, &resolve_host)?;
+    let built = dns::build(&list, None)?;
     println!("# hosts");
     for domain in &built.domains {
         println!("0.0.0.0\t{domain}");
@@ -190,17 +157,12 @@ fn print_rules(args: &[String]) -> Result<(), String> {
 }
 
 fn print_status() -> Result<(), String> {
-    match fs::read_to_string(SESSION_PATH) {
-        Ok(text) => {
-            println!("{text}");
-            Ok(())
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            println!("{{\"running\":false}}");
-            Ok(())
-        }
-        Err(error) => Err(format!("Could not read the block: {error}")),
+    if let Some(session) = read_session()? {
+        println!("{}", serde_json::to_string(&session).map_err(|error| error.to_string())?);
+    } else {
+        println!("{{\"running\":false}}");
     }
+    Ok(())
 }
 
 fn privileged(command: &str, args: &[String]) -> Result<(), String> {
@@ -227,19 +189,17 @@ fn start(args: &[String]) -> Result<(), String> {
     let status_path = request.status.ok_or("The block request did not include a status file.")?;
     let uid = request.uid.ok_or("The block request did not include the user id.")?;
     let gid = request.gid.unwrap_or(uid);
-    if let Some(ticket) = &request.approval {
-        if !is_hex(&ticket.id, 32) || !is_hex(&ticket.commitment, 64) {
-            return Err("The stop approval ticket is invalid.".into());
-        }
-    }
     if end <= now_secs() {
         return Err("Choose a block that ends in the future.".into());
     }
     let list = read_blocklist(Path::new(&blocklist_path))?;
-    let built = plan(&list, &resolve_host)?;
+    let built = dns::build(&list, None)?;
     let resolved_at = now_secs();
+    if end <= resolved_at {
+        return Err("The block ended while resolving websites.".into());
+    }
     if let Some(previous) = read_session()? {
-        if previous.end > now_secs() {
+        if previous.hold().still_blocking(resolved_at) {
             return Err("A focus block is already running.".into());
         }
         clear(false)?;
@@ -257,16 +217,19 @@ fn start(args: &[String]) -> Result<(), String> {
         gid,
         status_path,
         allowlist_flushed: false,
-        approval: request.approval,
+        skipped_network_setup: false,
         plan: None,
         resolved_at,
         paused: false,
         paused_remaining: 0,
     };
-    apply(&mut session, &built, None, true)?;
-    session.plan = Some(built.clone());
+    session.skipped_network_setup = !network_block(&session);
+    if !session.skipped_network_setup {
+        apply(&mut session, &built, None, true)?;
+    }
+    session.plan = Some(built);
     write_session(&session)?;
-    write_status(&session, true, &built.apps, false)?;
+    write_status(&session, true)?;
     if let Err(error) = install_daemon() {
         let _ = clear(true);
         return Err(error);
@@ -283,7 +246,7 @@ fn extend(args: &[String]) -> Result<(), String> {
         let next = hold.extend(add)?;
         session.paused_remaining = next.remaining;
         write_session(&session)?;
-        write_status(&session, true, &session.apps, false)?;
+        write_status(&session, true)?;
         return Ok(());
     }
     let end = request.end.ok_or("Choose how many minutes to add.")?;
@@ -295,38 +258,89 @@ fn extend(args: &[String]) -> Result<(), String> {
     }
     session.end = end;
     write_session(&session)?;
-    write_status(&session, true, &session.apps, false)?;
+    write_status(&session, true)?;
     Ok(())
 }
 
+type Refresh = (Blocklist, Result<Plan, String>);
+
+#[derive(Default)]
 struct DaemonState {
     last_verify: u64,
+    // The persisted timestamp and the last refresh attempt for that plan.
+    // Avoid rewriting the entire session just to advance a timestamp.
+    last_refresh: Option<(u64, u64)>,
+    pending: Option<mpsc::Receiver<Refresh>>,
 }
 
-enum Pass {
-    Finished,
-    Wait { wake_at: u64, session: Session },
+impl DaemonState {
+    fn refreshed_at(&self, stored: u64) -> u64 {
+        match self.last_refresh {
+            Some((stamp, checked)) if stamp == stored => checked,
+            _ => stored,
+        }
+    }
+
+    fn start_refresh(&mut self, mut session: Session, watcher: &Watcher) -> Result<(), String> {
+        let previous = session.plan.take();
+        let list = session.into_list();
+        let notify = watcher.dns_notifier();
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let result = dns::build(&list, previous.as_ref());
+            if tx.send((list, result)).is_ok() {
+                notify();
+            }
+        }).map_err(|error| format!("Could not schedule DNS: {error}"))?;
+        self.pending = Some(rx);
+        Ok(())
+    }
+
+    fn finished_refresh(&mut self, session: &Session) -> Option<Result<Plan, String>> {
+        let result = self.pending.as_ref()?.try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return None;
+        }
+        self.pending = None;
+        match result {
+            Ok((list, result)) if session.matches_list(&list) => Some(result),
+            Ok(_) => None,
+            Err(_) => Some(Err("The DNS worker stopped.".into())),
+        }
+    }
 }
 
 fn network_block(session: &Session) -> bool {
-    !session.entries.is_empty() || session.allowlist
+    session.allowlist
+        || session.pf_token.is_some()
+        || session.entries.iter().any(|raw| !raw.trim().starts_with("app:"))
+        || session.plan.as_ref().is_some_and(|p| !p.rules.is_empty() || !p.domains.is_empty())
 }
 
-fn session_list(session: &Session) -> Blocklist {
-    Blocklist {
-        entries: session.entries.clone(),
-        apps: session.apps.clone(),
-        allowlist: session.allowlist,
-        allow_local_networks: session.allow_local_networks,
-        common_subdomains: session.common_subdomains,
+impl Session {
+    fn into_list(self) -> Blocklist {
+        Blocklist {
+            entries: self.entries,
+            apps: self.apps,
+            allowlist: self.allowlist,
+            allow_local_networks: self.allow_local_networks,
+            common_subdomains: self.common_subdomains,
+        }
+    }
+
+    fn matches_list(&self, list: &Blocklist) -> bool {
+        self.entries == list.entries
+            && self.apps == list.apps
+            && self.allowlist == list.allowlist
+            && self.allow_local_networks == list.allow_local_networks
+            && self.common_subdomains == list.common_subdomains
     }
 }
 
 /// Folders catch atomic replacements and files that appear later. The files themselves
 /// catch in-place edits.
-fn watch_paths(session: Option<&Session>) -> Vec<(PathBuf, Kind)> {
+fn watch_paths(session: &Session) -> Vec<(PathBuf, Kind)> {
     let mut paths = vec![(Path::new(SESSION_PATH).parent().unwrap_or(Path::new("/")).to_path_buf(), Kind::Control)];
-    let Some(session) = session else { return paths };
     if let Some(folder) = Path::new(&session.status_path).parent() {
         paths.push((folder.to_path_buf(), Kind::Control));
     }
@@ -341,54 +355,31 @@ fn watch_paths(session: Option<&Session>) -> Vec<(PathBuf, Kind)> {
     paths
 }
 
-/// Runs for the whole block. It sleeps in kqueue until a protected file changes, the
-/// session or approval proof changes, the block ends, DNS is due, or the backstop check
-/// is due. A kill makes launchd start it again (KeepAlive, SuccessfulExit false).
+/// Sleep in kqueue until a file event, a scheduled check, or the end of a block.
 fn daemon() -> Result<(), String> {
     let mut watcher = Watcher::new()?;
-    let mut state = DaemonState { last_verify: 0 };
+    let mut state = DaemonState::default();
     let mut verify = true;
-    let mut known = read_session().ok().flatten();
     loop {
-        watcher.sync(&watch_paths(known.as_ref()));
-        let wake_at = match daemon_pass(&mut state, verify) {
-            Ok(Pass::Finished) => return Ok(()),
-            Ok(Pass::Wait { wake_at, session }) => {
-                known = Some(session);
-                wake_at
-            }
+        let wake_at = match daemon_pass(&mut state, &mut watcher, verify) {
+            Ok(None) => return Ok(()),
+            Ok(Some(wake_at)) => wake_at,
             Err(error) => {
                 eprintln!("{error}");
                 now_secs() + RETRY_SECS
             }
         };
-        watcher.sync(&watch_paths(known.as_ref()));
         let woke = watcher.wait(Duration::from_secs(wake_at.saturating_sub(now_secs())));
-        // A timer wake is the backstop, a DNS refresh, or the end. All of them verify.
-        verify = woke.system || !woke.control;
+        // A control event can coincide with a timer. In that case both need servicing.
+        verify = woke.system || !woke.control || now_secs() >= wake_at;
     }
 }
 
-fn daemon_pass(state: &mut DaemonState, verify: bool) -> Result<Pass, String> {
-    // Look hosts up before taking the lock so a slow DNS server can't hold up extend or clear.
-    let Some(peek) = read_session()? else { return Ok(Pass::Finished) };
-    let now = now_secs();
-    let network = network_block(&peek);
-    let refresh = peek.hold().still_blocking(now) && (peek.plan.is_none() || (network && dns_due(now, peek.resolved_at)));
-    let fresh = if refresh {
-        match plan(&session_list(&peek), &resolve_host) {
-            Ok(built) => Some(built),
-            Err(error) => {
-                eprintln!("Could not refresh the block rules: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
+fn daemon_pass(state: &mut DaemonState, watcher: &mut Watcher, verify: bool) -> Result<Option<u64>, String> {
     let _lock = Lock::acquire()?;
-    let Some(mut session) = read_session()? else { return Ok(Pass::Finished) };
+    let Some(mut session) = read_session()? else { return Ok(None) };
+    let paths = watch_paths(&session);
+    let watching_controls = watcher.sync(&paths);
     let now = now_secs();
     let mut dirty = false;
     if let Some(request) = take_hold_request(&session) {
@@ -404,48 +395,66 @@ fn daemon_pass(state: &mut DaemonState, verify: bool) -> Result<Pass, String> {
     }
     if !session.hold().still_blocking(now) {
         clear(false)?;
-        return Ok(Pass::Finished);
+        return Ok(None);
     }
-    if has_approved_stop(&session) {
-        clear_block(true, true)?;
-        return Ok(Pass::Finished);
-    }
-    let previous = session.plan.clone();
-    if refresh {
-        if let Some(built) = fresh {
-            session.plan = Some(built);
+    let network = network_block(&session);
+    let mut checked = state.refreshed_at(session.resolved_at);
+    let fresh = if let Some(result) = state.finished_refresh(&session) {
+        checked = now;
+        match result {
+            Ok(plan) => Some(plan),
+            Err(error) if session.plan.is_some() => {
+                eprintln!("Could not refresh the block rules: {error}");
+                None
+            }
+            Err(error) => return Err(error),
         }
-        // Record the attempt even when it failed so a broken resolver can't spin the loop.
-        session.resolved_at = now;
-        dirty = true;
+    } else {
+        None
+    };
+    let previous = session.plan.take();
+    let changed = fresh.is_some() && fresh != previous;
+    if let Some(built) = fresh.as_ref().or(previous.as_ref()) {
+        if network && (verify || changed) {
+            let token = session.pf_token.clone();
+            apply(&mut session, built, previous.as_ref(), false)?;
+            dirty |= session.pf_token != token;
+        }
     }
-    let built = session.plan.clone().ok_or("The block rules could not be planned.")?;
-    let rules_changed = previous.as_ref() != Some(&built);
-    // An app-only block has no system network files to maintain after starting.
-    if network && (verify || rules_changed) {
-        let token = session.pf_token.clone();
-        apply(&mut session, &built, previous.as_ref(), false)?;
-        dirty |= session.pf_token != token;
-    }
+    session.plan = fresh.or(previous);
     if verify {
         state.last_verify = now;
     }
-    if dirty {
+    if dirty || changed {
+        session.resolved_at = checked;
         write_session(&session)?;
     }
-    write_status(&session, true, &built.apps, false)?;
-    let resolve = if network { Some(session.resolved_at) } else { None };
-    // A paused block's committed end can be in the past. Waking on that end would spin.
-    let wake_end = if session.paused { now.saturating_add(focus_block::BACKSTOP_SECS) } else { session.end };
-    let wake_at = next_wake(now, wake_end, resolve, state.last_verify);
-    Ok(Pass::Wait { wake_at, session })
+    state.last_refresh = Some((session.resolved_at, checked));
+    write_status(&session, true)?;
+    if !watching_controls {
+        // The status write can recreate a deleted user directory.
+        watcher.sync(&paths);
+    }
+
+    // A paused block's committed end may be in the past. Never wake on it.
+    let end = if session.paused { u64::MAX } else { session.end };
+    let dns = network && session.plan.as_ref().is_some_and(Plan::needs_dns);
+    if state.pending.is_none() && (session.plan.is_none() || (dns && dns_due(now, checked))) {
+        // Keep responding to expiration, holds and file changes while DNS is slow.
+        state.start_refresh(session, watcher)?;
+    }
+    let pending = state.pending.is_some();
+    let resolve = (dns && !pending).then_some(checked);
+    let wake = next_wake(now, end, resolve, state.last_verify);
+    // Cover a lost worker signal or a control request written while reattaching.
+    Ok(Some(if pending || !watching_controls { wake.min(now + RETRY_SECS) } else { wake }))
+}
+
+fn needs_network_cleanup(session: Option<&Session>, emergency: bool) -> bool {
+    emergency || session.is_none_or(|s| !s.skipped_network_setup || network_block(s))
 }
 
 fn clear(emergency: bool) -> Result<(), String> {
-    clear_block(emergency, false)
-}
-
-fn clear_block(emergency: bool, approved_stop: bool) -> Result<(), String> {
     let session = read_session()?;
     if let Some(session) = &session {
         if !emergency && (session.paused || session.end > now_secs()) {
@@ -455,10 +464,29 @@ fn clear_block(emergency: bool, approved_stop: bool) -> Result<(), String> {
             ));
         }
     }
-    let hosts_saved = snapshot_hosts();
+    // Normal app-only sessions never install network files. An explicit recovery
+    // must still be able to remove stale rules even when the session is missing.
+    if needs_network_cleanup(session.as_ref(), emergency) {
+        clear_network()?;
+    }
+    if let Some(session) = &session {
+        if let Some(token) = &session.pf_token {
+            let _ = Command::new("/sbin/pfctl").args(["-X", token]).status();
+        }
+        write_status(session, false)?;
+        fs::remove_file(SESSION_PATH).map_err(|error| format!("Could not remove the finished block: {error}"))?;
+    }
+    let _ = fs::remove_file(DAEMON_PLIST);
+    // When the daemon calls clear, bootout can terminate this process.
+    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{DAEMON_LABEL}")]).status();
+    Ok(())
+}
+
+fn clear_network() -> Result<(), String> {
+    let mut hosts_saved = Vec::new();
     let pf_saved = fs::read_to_string(PF_CONF).ok();
     let anchor_saved = fs::read_to_string(ANCHOR_FILE).ok();
-    let hosts_result = write_host_files(&[]);
+    let hosts_result = write_host_files(&[], &mut hosts_saved);
     let pf_result = remove_anchor();
     if hosts_result.is_err() || pf_result.is_err() {
         restore_hosts(&hosts_saved);
@@ -470,25 +498,15 @@ fn clear_block(emergency: bool, approved_stop: bool) -> Result<(), String> {
         }
         return Err(hosts_result.err().or(pf_result.err()).unwrap_or_else(|| "Could not clear the block.".into()));
     }
-    if let Some(session) = &session {
-        if let Some(token) = &session.pf_token {
-            let _ = Command::new("/sbin/pfctl").args(["-X", token]).status();
-        }
-        write_status(session, false, &[], approved_stop)?;
-        fs::remove_file(SESSION_PATH).map_err(|error| format!("Could not remove the finished block: {error}"))?;
-    }
-    let _ = fs::remove_file(DAEMON_PLIST);
-    // When the daemon calls clear, bootout can terminate this process.
-    let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{DAEMON_LABEL}")]).status();
     Ok(())
 }
 
 fn apply(session: &mut Session, built: &Plan, previous: Option<&Plan>, initial: bool) -> Result<(), String> {
-    let hosts_saved = snapshot_hosts();
+    let mut hosts_saved = Vec::new();
     let pf_saved = fs::read_to_string(PF_CONF).map_err(|error| format!("Could not read {PF_CONF}: {error}"))?;
     let anchor_saved = fs::read_to_string(ANCHOR_FILE).ok();
     let previous_token = session.pf_token.clone();
-    if let Err(error) = install_files(session, built, previous, initial, &pf_saved, anchor_saved.as_deref()) {
+    if let Err(error) = install_files(session, built, previous, initial, &pf_saved, anchor_saved.as_deref(), &mut hosts_saved) {
         restore_hosts(&hosts_saved);
         let _ = atomic_write(Path::new(PF_CONF), &pf_saved);
         let _ = atomic_write(Path::new(ANCHOR_FILE), anchor_saved.as_deref().unwrap_or_default());
@@ -509,8 +527,9 @@ fn install_files(
     initial: bool,
     original_pf: &str,
     original_anchor: Option<&str>,
+    hosts_saved: &mut Vec<(PathBuf, String)>,
 ) -> Result<(), String> {
-    let hosts_changed = write_host_files(&built.domains)?;
+    let hosts_changed = write_host_files(&built.domains, hosts_saved)?;
     if hosts_changed {
         let _ = Command::new("/usr/bin/dscacheutil").arg("-flushcache").status();
         let _ = Command::new("/usr/bin/killall").args(["-HUP", "mDNSResponder"]).status();
@@ -542,9 +561,13 @@ fn install_files(
                 Some(previous) => original_anchor != Some(previous.rules.as_str()),
                 None => true,
             };
+        let added;
         let kill = match previous {
-            Some(previous) if !initial && !tampered => new_kill_ips(&previous.kill_ips, &built.kill_ips),
-            _ => built.kill_ips.clone(),
+            Some(previous) if !initial && !tampered => {
+                added = new_kill_ips(&previous.kill_ips, &built.kill_ips);
+                &added
+            }
+            _ => &built.kill_ips,
         };
         for address in kill.iter().take(400) {
             let _ = Command::new("/sbin/pfctl").args(["-k", address]).status();
@@ -592,8 +615,9 @@ fn remove_anchor() -> Result<(), String> {
     Ok(())
 }
 
-fn write_host_files(domains: &[String]) -> Result<bool, String> {
-    let mut changed = false;
+/// Keep the original text only for files we actually change. A normal verification
+/// reads each hosts file once and never rewrites it on an unrelated PF failure.
+fn write_host_files(domains: &[String], saved: &mut Vec<(PathBuf, String)>) -> Result<bool, String> {
     for path in host_targets() {
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -607,10 +631,10 @@ fn write_host_files(domains: &[String]) -> Result<bool, String> {
         let next = render_hosts(&original, domains);
         if next != original {
             atomic_write(&path, &next)?;
-            changed = true;
+            saved.push((path, original));
         }
     }
-    Ok(changed)
+    Ok(!saved.is_empty())
 }
 
 fn host_targets() -> Vec<PathBuf> {
@@ -621,10 +645,6 @@ fn host_targets() -> Vec<PathBuf> {
         }
     }
     paths
-}
-
-fn snapshot_hosts() -> Vec<(PathBuf, String)> {
-    host_targets().into_iter().filter_map(|path| fs::read_to_string(&path).ok().map(|text| (path, text))).collect()
 }
 
 fn restore_hosts(saved: &[(PathBuf, String)]) {
@@ -695,7 +715,7 @@ fn write_session(session: &Session) -> Result<(), String> {
     if let Some(parent) = Path::new(SESSION_PATH).parent() {
         fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    let text = serde_json::to_string_pretty(session).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string(session).map_err(|error| error.to_string())?;
     atomic_write(Path::new(SESSION_PATH), &text)?;
     let _ = fs::set_permissions(SESSION_PATH, fs::Permissions::from_mode(0o600));
     Ok(())
@@ -709,29 +729,35 @@ fn read_session() -> Result<Option<Session>, String> {
     }
 }
 
-fn write_status(session: &Session, running: bool, apps: &[String], approved_stop: bool) -> Result<(), String> {
-    let status = StatusFile {
+fn status_for(session: &Session, running: bool) -> StatusFile<'_> {
+    StatusFile {
         running,
         end: if running { Some(session.end) } else { None },
-        apps: if running { apps.to_vec() } else { Vec::new() },
+        apps: match (running, &session.plan) {
+            (false, _) => Cow::Borrowed(&[]),
+            (true, Some(built)) => Cow::Borrowed(&built.apps),
+            (true, None) => Cow::Owned(blocked_apps(&session.entries, &session.apps)),
+        },
         error: None,
-        approval_id: if running { session.approval.as_ref().map(|ticket| ticket.id.clone()) } else { None },
-        approved_stop,
         paused: running && session.paused,
         remaining: if running && session.paused { Some(session.paused_remaining) } else { None },
-    };
-    let path = PathBuf::from(&session.status_path);
+    }
+}
+
+fn write_status(session: &Session, running: bool) -> Result<(), String> {
+    let status = status_for(session, running);
+    let path = Path::new(&session.status_path);
+    let text = serde_json::to_string(&status).map_err(|error| error.to_string())?;
+    // Unchanged daemon refreshes should not churn the status file or wake the app.
+    if read_user_file(path, session.uid, text.len()).as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    let text = serde_json::to_string(&status).map_err(|error| error.to_string())?;
-    // Unchanged daemon refreshes should not churn the status file or wake the app.
-    if read_user_file(&path, session.uid, text.len()).as_deref() == Some(text.as_str()) {
-        return Ok(());
-    }
-    atomic_write(&path, &text)?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
-    let _ = chown(&path, Some(session.uid), Some(session.gid));
+    atomic_write(path, &text)?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    let _ = chown(path, Some(session.uid), Some(session.gid));
     Ok(())
 }
 
@@ -748,30 +774,6 @@ fn read_blocklist(path: &Path) -> Result<Blocklist, String> {
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned()
-}
-
-fn resolve_host(host: &str) -> Vec<String> {
-    let host = host.to_string();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let found = (host.as_str(), 0u16)
-            .to_socket_addrs()
-            .map(|addresses| addresses.map(|address| address.ip().to_string()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let _ = sender.send(found);
-    });
-    match receiver.recv_timeout(Duration::from_secs(3)) {
-        Ok(addresses) => {
-            let mut unique = Vec::new();
-            for address in addresses {
-                if !unique.contains(&address) {
-                    unique.push(address);
-                }
-            }
-            unique
-        }
-        Err(_) => Vec::new(),
-    }
 }
 
 fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
@@ -801,7 +803,7 @@ impl Lock {
             fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
         }
         let path = Path::new(SESSION_PATH).with_extension("lock");
-        let file = fs::OpenOptions::new().create(true).read(true).write(true).open(&path).map_err(|error| format!("Could not lock the block: {error}"))?;
+        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).map_err(|error| format!("Could not lock the block: {error}"))?;
         let result = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
         if result != 0 {
             return Err("Another block change is already running.".into());
@@ -826,22 +828,9 @@ unsafe extern "C" {
 
 
 #[cfg(test)]
-mod approval_tests {
+mod tests {
     use super::*;
-
-    #[test]
-    fn an_approval_cannot_be_replayed_for_another_block() {
-        let proof = "0".repeat(64);
-        let mut ticket = ApprovalTicket {
-            id: "1".repeat(32),
-            commitment: format!("{:x}", Sha256::digest(proof.as_bytes())),
-        };
-        assert!(approval_matches(&ticket, &proof));
-        assert!(!approval_matches(&ticket, &"1".repeat(64)));
-        assert!(!approval_matches(&ticket, &(proof.clone() + "\n")));
-        ticket.commitment = format!("{:x}", Sha256::digest("2".repeat(64)));
-        assert!(!approval_matches(&ticket, &proof));
-    }
+    use focus_block::plan;
 
     fn sample_session() -> Session {
         Session {
@@ -856,7 +845,7 @@ mod approval_tests {
             gid: 20,
             status_path: "/Users/test/Library/Application Support/Focus Ledger/block-status.json".into(),
             allowlist_flushed: false,
-            approval: None,
+            skipped_network_setup: false,
             plan: None,
             resolved_at: 0,
             paused: false,
@@ -866,17 +855,88 @@ mod approval_tests {
 
     #[test]
     fn a_session_from_an_older_version_still_loads() {
-        let old = r#"{"end":2000000000,"entries":["example.com"],"apps":[],"allowlist":false,"allowLocalNetworks":true,"commonSubdomains":true,"pfToken":null,"uid":501,"gid":20,"statusPath":"/tmp/s.json","allowlistFlushed":false,"approval":null}"#;
+        let old = r#"{"end":2000000000,"entries":["example.com"],"apps":[],"allowlist":false,"allowLocalNetworks":true,"commonSubdomains":true,"pfToken":null,"uid":501,"gid":20,"statusPath":"/tmp/s.json","allowlistFlushed":false,"approval":{"id":"legacy","commitment":"unused"}}"#;
         let session: Session = serde_json::from_str(old).unwrap();
+        assert!(!serde_json::to_string(&session).unwrap().contains("approval"));
         assert!(session.plan.is_none());
         assert_eq!(session.resolved_at, 0);
         assert!(!session.paused && session.paused_remaining == 0);
     }
 
     #[test]
+    fn local_status_preserves_pauses_and_uses_the_enforced_apps() {
+        let mut session = sample_session();
+        session.entries.push("app:com.example.Demo".into());
+        session.apps = vec!["com.apple.finder".into()];
+        assert_eq!(status_for(&session, true).apps.as_ref(), ["com.example.Demo"]);
+        session.plan = Some(plan(&session.clone().into_list(), &|_| vec![]).unwrap());
+        session.paused = true;
+        session.paused_remaining = 60;
+        let paused = serde_json::to_value(status_for(&session, true)).unwrap();
+        assert_eq!(paused, serde_json::json!({
+            "running": true, "end": session.end, "apps": ["com.example.Demo"],
+            "error": null, "paused": true, "remaining": 60
+        }));
+        let finished = serde_json::to_value(status_for(&session, false)).unwrap();
+        assert_eq!(finished, serde_json::json!({
+            "running": false, "end": null, "apps": [], "error": null
+        }));
+    }
+
+    #[test]
+    fn legacy_app_blocks_and_emergency_clear_still_clean_up_network_files() {
+        let mut session = sample_session();
+        session.entries.clear();
+        session.pf_token = None;
+        assert!(needs_network_cleanup(Some(&session), false));
+        session.skipped_network_setup = true;
+        assert!(!needs_network_cleanup(Some(&session), false));
+        assert!(needs_network_cleanup(Some(&session), true));
+        assert!(needs_network_cleanup(None, true));
+        session.pf_token = Some("123".into());
+        assert!(needs_network_cleanup(Some(&session), false));
+    }
+
+    #[test]
+    fn a_pending_refresh_does_not_block_holds_or_override_a_different_list() {
+        let mut session = sample_session();
+        let (tx, rx) = mpsc::channel();
+        let mut state = DaemonState { pending: Some(rx), last_refresh: Some((50, 70)), ..DaemonState::default() };
+        assert!(state.finished_refresh(&session).is_none());
+        assert_eq!(state.refreshed_at(50), 70);
+        assert_eq!(state.refreshed_at(90), 90);
+        let list = session.clone().into_list();
+        session.apply_hold(session.hold().apply(HoldRequest::Pause, session.end - 60).unwrap());
+        assert!(session.matches_list(&list));
+        tx.send((list, Err("stale".into()))).unwrap();
+        session.entries = vec!["different.test".into()];
+        assert!(state.finished_refresh(&session).is_none());
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn identical_status_does_not_replace_the_file_or_wake_the_app() {
+        let path = env::temp_dir().join(format!("focus-status-test-{}.json", std::process::id()));
+        let mut session = sample_session();
+        session.status_path = path.to_string_lossy().into_owned();
+        session.uid = unsafe { libc::getuid() };
+        session.gid = unsafe { libc::getgid() };
+        write_status(&session, true).unwrap();
+        let first = fs::metadata(&path).unwrap();
+        write_status(&session, true).unwrap();
+        let second = fs::metadata(&path).unwrap();
+        assert_eq!(first.ino(), second.ino());
+        assert_eq!(first.modified().unwrap(), second.modified().unwrap());
+        write_status(&session, false).unwrap();
+        let finished: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(finished["running"], false);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_stored_plan_round_trips() {
         let mut session = sample_session();
-        session.plan = Some(plan(&session_list(&session), &|_| vec!["203.0.113.10".into()]).unwrap());
+        session.plan = Some(plan(&session.clone().into_list(), &|_| vec!["203.0.113.10".into()]).unwrap());
         session.resolved_at = 1_700_000_000;
         let text = serde_json::to_string(&session).unwrap();
         let back: Session = serde_json::from_str(&text).unwrap();
@@ -887,7 +947,7 @@ mod approval_tests {
     #[test]
     fn the_daemon_watches_system_files_only_for_website_blocks() {
         let mut session = sample_session();
-        let paths = watch_paths(Some(&session));
+        let paths = watch_paths(&session);
         assert!(paths.contains(&(PathBuf::from("/Library/Application Support/Focus"), Kind::Control)));
         assert!(paths.contains(&(PathBuf::from("/Users/test/Library/Application Support/Focus Ledger"), Kind::Control)));
         for path in ["/etc", "/etc/hosts", "/etc/pf.conf", "/etc/pf.anchors", "/etc/pf.anchors/local.focus"] {
@@ -896,6 +956,8 @@ mod approval_tests {
         assert_eq!(paths.iter().filter(|(path, _)| path == Path::new("/etc")).count(), 1);
         session.entries.clear();
         session.apps = vec!["com.example.App".into()];
-        assert!(watch_paths(Some(&session)).iter().all(|(_, kind)| *kind == Kind::Control));
+        assert!(network_block(&session), "a packet filter token still needs cleanup");
+        session.pf_token = None;
+        assert!(watch_paths(&session).iter().all(|(_, kind)| *kind == Kind::Control));
     }
 }

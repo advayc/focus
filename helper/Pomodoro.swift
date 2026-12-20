@@ -302,9 +302,9 @@ final class PomodoroController: ObservableObject {
     }
 
     /// Ends the cycle. A break that owns the block asks to lift it. A focus round's block keeps running.
-    func stop(releaseBlock: Bool = true) {
+    func stop() {
         guard !store.startingBlock, !store.clearingBlock else { return }
-        let owned = releaseBlock && cycle.ownsBlock && store.running
+        let owned = cycle.ownsBlock && store.running
         alarm.stop()
         update { $0.stop() }
         if owned { store.clearOwnedBlock() }
@@ -394,7 +394,6 @@ final class PomodoroController: ObservableObject {
         guard next != cycle else { return }
         cycle = next
         if runningObserver != nil { scheduleBreakEnd() }
-        store.onActivity?()
         guard persists else { return }
         if next.phase == .idle {
             defaults.removeObject(forKey: PomodoroSettings.Key.cycle)
@@ -839,7 +838,7 @@ struct PomodoroPanel: View {
                 }
                 .padding(.top, 2)
                 BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) },
-                                  custom: { promptExtendBlock(store) }, approvalID: store.activeApprovalID,
+                                  custom: { promptExtendBlock(store) },
                                   paused: store.blockPaused, pause: disabled ? nil : { store.toggleBlockPause() }) {
                     timerTools
                 }

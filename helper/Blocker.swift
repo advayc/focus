@@ -12,29 +12,20 @@ struct FocusBlocklist: Codable {
     var commonSubdomains: Bool = true
 }
 
-struct FocusStatus: Codable {
-    var running: Bool = false
-    var end: Double?
-    var apps: [String] = []
-    var error: String?
-    var approvalID: String?
-    var approvedStop: Bool?
-    var paused: Bool?
-    var remaining: Double?
-
-    enum CodingKeys: String, CodingKey {
-        case running, end, apps, error, approvedStop, paused, remaining
-        case approvalID = "approvalId"
-    }
+private struct FocusStatus: Decodable {
+    let running: Bool
+    let end: Double?
+    let apps: [String]
+    let paused: Bool?
+    let remaining: Double?
 }
 
-private struct FocusRequest: Codable {
+private struct FocusRequest: Encodable {
     var blocklist: String
     var end: Int
     var status: String
     var uid: Int
     var gid: Int
-    var approval: FocusApprovalTicket?
     var add: Int?
 }
 
@@ -70,11 +61,10 @@ enum FocusBlock {
         "com.apple.finder", "com.apple.spotlight", "com.apple.security.agent", "com.apple.authd",
         "local.controltrack.tracker", "local.focus.tracker",
     ]
-    static var supportURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Focus Ledger", isDirectory: true)
-    }
-    static var blocklistURL: URL { supportURL.appendingPathComponent("blocklist.json") }
-    static var statusURL: URL { supportURL.appendingPathComponent("block-status.json") }
+    static let supportURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Focus Ledger", isDirectory: true)
+    static let blocklistURL = supportURL.appendingPathComponent("blocklist.json")
+    static let statusURL = supportURL.appendingPathComponent("block-status.json")
 
     static func executable() -> URL? {
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/focus-block")
@@ -85,16 +75,24 @@ enum FocusBlock {
     }
 
     static func load() -> FocusBlocklist {
-        if let data = try? Data(contentsOf: blocklistURL), let list = try? JSONDecoder().decode(FocusBlocklist.self, from: data) {
-            return list
-        }
+        if let list = savedBlocklist() { return list }
+        let list = legacyBlocklist()
+        if !list.entries.isEmpty { try? save(list) }
+        return list
+    }
+
+    private static func savedBlocklist() -> FocusBlocklist? {
+        guard let data = try? Data(contentsOf: blocklistURL) else { return nil }
+        return try? JSONDecoder().decode(FocusBlocklist.self, from: data)
+    }
+
+    private static func legacyBlocklist() -> FocusBlocklist {
         let defaults = UserDefaults(suiteName: "org.eyebeam.SelfControl")
         let hosts = defaults?.stringArray(forKey: "Blocklist") ?? []
         guard !hosts.isEmpty else { return FocusBlocklist() }
         var list = FocusBlocklist()
         list.entries = hosts
         list.allowlist = defaults?.bool(forKey: "BlockAsWhitelist") ?? false
-        try? save(list)
         return list
     }
 
@@ -109,10 +107,25 @@ enum FocusBlock {
         let data: Data
         do { data = try Data(contentsOf: statusURL) }
         catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
+        return try decodeStatus(data)
+    }
+
+    private static func decodeStatus(_ data: Data) throws -> BlockState {
         let status = try JSONDecoder().decode(FocusStatus.self, from: data)
         return BlockState(running: status.running, end: status.end.map { Date(timeIntervalSince1970: $0) },
-                          approvalID: status.approvalID, approvedStop: status.approvedStop == true, apps: status.apps,
-                          paused: status.paused == true, remaining: status.remaining)
+                          apps: status.apps, paused: status.paused == true, remaining: status.remaining)
+    }
+
+    static func selfTest() {
+        // Older status files may contain extra keys and omit the pause fields.
+        let legacy = try! decodeStatus(Data(#"{"running":true,"end":100,"apps":["example.app"],"extra":true}"#.utf8))
+        precondition(legacy == BlockState(running: true, end: Date(timeIntervalSince1970: 100), apps: ["example.app"]))
+        let held = try! decodeStatus(Data(#"{"running":true,"end":100,"apps":[],"paused":true,"remaining":30}"#.utf8))
+        precondition(held.isActive(at: Date(timeIntervalSince1970: 200)) && held.remaining == 30)
+        let request = FocusRequest(blocklist: "list", end: 100, status: "status", uid: 501, gid: 20)
+        let fields = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as! [String: Any]
+        precondition(Set(fields.keys) == ["blocklist", "end", "status", "uid", "gid"])
+        precondition(FocusBlocklistInput.unique(["A.test", "b.test", "a.TEST", "B.test", "c.test"]) == ["A.test", "b.test", "c.test"])
     }
 
     static func appIdentifiers(for apps: [String]) -> Set<String> {
@@ -122,19 +135,17 @@ enum FocusBlock {
         })
     }
 
-    @MainActor static func start(minutes: Int, approval: FocusApprovalTicket? = nil) async throws {
-        try await start(until: Date().addingTimeInterval(Double(minutes * 60)), approval: approval)
-    }
-
     /// Starts a block that ends at `end`. Breaks use this so the block matches the break clock.
-    @MainActor static func start(until end: Date, approval: FocusApprovalTicket? = nil) async throws {
-        let list = load()
+    @MainActor static func start(until end: Date) async throws {
+        let saved = savedBlocklist()
+        let list = saved ?? legacyBlocklist()
         if list.entries.isEmpty && list.apps.isEmpty { throw FocusBlockError("Add at least one website or app in Settings.") }
         if list.allowlist && list.entries.isEmpty { throw FocusBlockError("An allowlist needs at least one website. An empty allowlist would block the whole network.") }
-        try save(list)
+        // Only a legacy import needs writing. Replacing an unchanged file wakes directory watchers.
+        if saved == nil { try save(list) }
         let unix = Int(end.timeIntervalSince1970)
         if unix <= Int(Date().timeIntervalSince1970) { throw FocusBlockError("Choose a block that ends in the future.") }
-        try await run(command: "start", end: unix, approval: approval)
+        try await run(command: "start", end: unix)
     }
 
     /// Lifts a block before its end. Only a break that owns the block may call this.
@@ -171,10 +182,10 @@ enum FocusBlock {
         return app
     }
 
-    @MainActor private static func run(command: String, end: Int, approval: FocusApprovalTicket? = nil, add: Int? = nil) async throws {
+    @MainActor private static func run(command: String, end: Int, add: Int? = nil) async throws {
         guard executable() != nil else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
-        let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), approval: approval, add: add)
+        let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), add: add)
         let url = supportURL.appendingPathComponent("block-request.json")
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
         try await runPrivileged([command, "--request", url.path])
@@ -300,17 +311,16 @@ enum FocusBlocklistInput {
     }
 
     static func unique(_ items: [String]) -> [String] {
-        var seen: [String] = []
-        for item in items where !seen.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) {
-            seen.append(item)
-        }
-        return seen
+        guard items.count > 1 else { return items }
+        var seen = Set<String>(minimumCapacity: items.count)
+        return items.filter { seen.insert($0.folding(options: .caseInsensitive, locale: nil)).inserted }
     }
 
     static func appName(for path: String) -> String {
         let url = URL(fileURLWithPath: path)
-        return Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-            ?? Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+        let bundle = Bundle(url: url)
+        return bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
             ?? url.deletingPathExtension().lastPathComponent
     }
 }
@@ -345,7 +355,7 @@ struct BlocklistEditor: View {
                         if sites.isEmpty {
                             emptyLine("Add reddit.com, news.ycombinator.com, or paste a list.")
                         } else {
-                            VStack(spacing: 2) {
+                            LazyVStack(spacing: 2) {
                                 ForEach(sites, id: \.self) { site in
                                     siteRow(site)
                                 }
@@ -358,7 +368,7 @@ struct BlocklistEditor: View {
                         if apps.isEmpty {
                             emptyLine("Messages, Safari, and anything else that should close with the block.")
                         } else {
-                            VStack(spacing: 2) {
+                            LazyVStack(spacing: 2) {
                                 ForEach(apps, id: \.self) { app in
                                     appRow(app)
                                 }
@@ -427,7 +437,7 @@ struct BlocklistEditor: View {
                 .focused($siteField)
                 .onSubmit(addDraft)
             Button("Add", action: addDraft)
-                .disabled(FocusBlocklistInput.sites(from: draft).isEmpty)
+                .disabled(!draft.contains { !$0.isWhitespace && $0 != "," && $0 != ";" })
                 .buttonHover()
         }
         .padding(.horizontal, 10)
@@ -483,18 +493,19 @@ struct BlocklistEditor: View {
     }
 
     private func appRow(_ path: String) -> some View {
-        HStack(spacing: 10) {
+        let name = FocusBlocklistInput.appName(for: path)
+        return HStack(spacing: 10) {
             Image(nsImage: NSWorkspace.shared.icon(forFile: path))
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 22, height: 22)
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            Text(FocusBlocklistInput.appName(for: path))
+            Text(name)
                 .font(.callout)
                 .lineLimit(1)
                 .help(path)
             Spacer(minLength: 8)
-            GroupIconButton(symbol: "xmark", label: "Remove \(FocusBlocklistInput.appName(for: path))", destructive: true) {
+            GroupIconButton(symbol: "xmark", label: "Remove \(name)", destructive: true) {
                 apps.removeAll { $0 == path }
             }
         }

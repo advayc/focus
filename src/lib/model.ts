@@ -30,7 +30,7 @@ export function endOf(session: Session, now = Date.now()): number {
   return Math.max(session.start, session.actualEnd ?? Math.min(now, session.plannedEnd));
 }
 
-export function elapsed(session: Session, now = Date.now()): number {
+export function elapsed(session: Session, now = session.actualEnd ?? Date.now()): number {
   return Math.max(0, endOf(session, now) - session.start);
 }
 
@@ -73,20 +73,56 @@ export function normalizeName(value: string): string {
 
 export function uniqueGroups(names: string[]): string[] {
   const unique = new Map<string, string>();
+  const defaultName = normalizeName("Focus session");
   for (const name of names) {
     const trimmed = name.trim();
-    if (trimmed && normalizeName(trimmed) !== normalizeName("Focus session") && !unique.has(normalizeName(trimmed))) unique.set(normalizeName(trimmed), trimmed);
+    const key = normalizeName(trimmed);
+    if (trimmed && key !== defaultName && !unique.has(key)) unique.set(key, trimmed);
   }
   return [...unique.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
 }
 
-export function groupTotals(sessions: Session[], now = Date.now()): { name: string; ms: number }[] {
-  const groups = new Map<string, { name: string; ms: number }>();
+/** Index completed work once per archive. Only open sessions change on a clock tick. */
+export function prepareStatistics(sessions: Session[]) {
+  const groups = new Map<string, { name: string; ms: number; open: Session[] }>();
+  const open: Session[] = [];
+  const completed: Session[] = [];
   for (const session of sessions) {
     const key = normalizeName(session.name);
-    const group = groups.get(key) ?? { name: session.name, ms: 0 };
-    group.ms += elapsed(session, now);
-    groups.set(key, group);
+    let group = groups.get(key);
+    if (!group) {
+      group = { name: session.name, ms: 0, open: [] };
+      groups.set(key, group);
+    }
+    if (session.actualEnd === undefined) {
+      open.push(session);
+      group.open.push(session);
+    } else {
+      completed.push(session);
+      group.ms += elapsed(session);
+    }
   }
-  return [...groups.values()].sort((a, b) => b.ms - a.ms || a.name.localeCompare(b.name));
+  let week: ReturnType<typeof lastSevenDays> | undefined;
+  return (now: number) => {
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    if (!week || week[6].date.getTime() !== today.getTime()) week = lastSevenDays(completed, today);
+    const currentWeek = week;
+    const days = currentWeek.map(({ date, ms }, i) => {
+      const end = currentWeek[i + 1]?.date.getTime() ?? now;
+      for (const session of open) {
+        ms += Math.max(0, Math.min(end, endOf(session, now)) - Math.max(date.getTime(), session.start));
+      }
+      return { date, ms };
+    });
+    const totals = Array.from(groups.values(), (group) => ({
+      name: group.name,
+      ms: group.open.reduce((sum, session) => sum + elapsed(session, now), group.ms),
+    })).sort((a, b) => b.ms - a.ms || a.name.localeCompare(b.name));
+    return { days, totals };
+  };
+}
+
+export function groupTotals(sessions: Session[], now = Date.now()): { name: string; ms: number }[] {
+  return prepareStatistics(sessions)(now).totals;
 }

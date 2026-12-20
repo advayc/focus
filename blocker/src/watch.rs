@@ -1,11 +1,13 @@
 //! A kqueue wait for the block daemon. It wakes on changes to the files the block protects,
-//! on the approval proof, on session edits, or when a timer runs out. The timer uses the
+//! on pause and resume requests, on session edits, or when a timer runs out. The timer uses the
 //! continuous clock, so a block that ends while the Mac sleeps clears as soon as it wakes.
 
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Which part of the daemon an event concerns.
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 pub enum Kind {
     /// Hosts, pf.conf, the anchor, or their folders. These need a full check.
     System,
-    /// The session file or the approval proof. These need only the cheap checks.
+    /// The session file or a pause/resume request. These need only the cheap checks.
     Control,
 }
 
@@ -30,11 +32,12 @@ struct Watch {
 }
 
 pub struct Watcher {
-    kq: i32,
+    kq: Arc<OwnedFd>,
     watches: HashMap<PathBuf, Watch>,
 }
 
 const TIMER_ID: usize = 1;
+const DNS_ID: usize = 2;
 const VNODE_FLAGS: u32 = libc::NOTE_WRITE
     | libc::NOTE_EXTEND
     | libc::NOTE_DELETE
@@ -51,12 +54,28 @@ impl Watcher {
         if kq < 0 {
             return Err(format!("Could not watch the block files: {}", std::io::Error::last_os_error()));
         }
-        Ok(Self { kq, watches: HashMap::new() })
+        let kq = Arc::new(unsafe { OwnedFd::from_raw_fd(kq) });
+        let watcher = Self { kq, watches: HashMap::new() };
+        if !watcher.apply(&[event(DNS_ID, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0, 0)]) {
+            return Err(format!("Could not watch DNS updates: {}", std::io::Error::last_os_error()));
+        }
+        Ok(watcher)
+    }
+
+    /// Let a worker wake the blocked event loop without polling. Sharing ownership
+    /// keeps a late signal from targeting an unrelated, reused descriptor.
+    pub fn dns_notifier(&self) -> impl FnOnce() + Send + 'static {
+        let kq = Arc::clone(&self.kq);
+        move || {
+            let trigger = event(DNS_ID, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER, 0);
+            unsafe { libc::kevent(kq.as_raw_fd(), &trigger, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        }
     }
 
     /// Watches exactly `wanted`. Paths that don't exist yet are skipped; their folder
     /// should be in the list so that their creation wakes the daemon.
-    pub fn sync(&mut self, wanted: &[(PathBuf, Kind)]) {
+    /// Returns true when every control directory is being watched.
+    pub fn sync(&mut self, wanted: &[(PathBuf, Kind)]) -> bool {
         let keep: HashMap<&Path, Kind> = wanted.iter().map(|(path, kind)| (path.as_path(), *kind)).collect();
         let stale: Vec<PathBuf> = self
             .watches
@@ -83,6 +102,7 @@ impl Watcher {
                 unsafe { libc::close(fd) };
             }
         }
+        wanted.iter().all(|(path, kind)| *kind != Kind::Control || self.watches.contains_key(path))
     }
 
     #[cfg(test)]
@@ -106,17 +126,16 @@ impl Watcher {
         // Without the continuous timer a plain timeout still works, capped so a sleep
         // can't delay the end of a block by much.
         let fallback = if continuous { None } else { Some(timeout.min(Duration::from_secs(60))) };
-        if !self.collect(&mut wake, fallback) {
-            return wake;
-        }
-        let until = Instant::now() + COALESCE;
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || !self.collect(&mut wake, Some(left)) {
-                break;
+        if self.collect(&mut wake, fallback) {
+            let until = Instant::now() + COALESCE;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || !self.collect(&mut wake, Some(left)) {
+                    break;
+                }
             }
         }
-        if continuous {
+        if continuous && (wake.system || wake.control) {
             let _ = self.apply(&[event(TIMER_ID, libc::EVFILT_TIMER, libc::EV_DELETE, 0, 0)]);
         }
         wake
@@ -130,13 +149,17 @@ impl Watcher {
             tv_nsec: duration.subsec_nanos() as libc::c_long,
         });
         let pointer = spec.as_ref().map_or(std::ptr::null(), |spec| spec as *const libc::timespec);
-        let count = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, events.as_mut_ptr(), events.len() as i32, pointer) };
+        let count = unsafe { libc::kevent(self.kq.as_raw_fd(), std::ptr::null(), 0, events.as_mut_ptr(), events.len() as i32, pointer) };
         if count <= 0 {
             return false;
         }
         let mut file_event = false;
         let mut gone = Vec::new();
         for item in &events[..count as usize] {
+            if item.filter == libc::EVFILT_USER && item.ident == DNS_ID {
+                wake.control = true;
+                continue;
+            }
             if item.filter != libc::EVFILT_VNODE {
                 continue;
             }
@@ -166,7 +189,7 @@ impl Watcher {
 
     fn apply(&self, changes: &[libc::kevent]) -> bool {
         let result = unsafe {
-            libc::kevent(self.kq, changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null())
+            libc::kevent(self.kq.as_raw_fd(), changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null())
         };
         result >= 0
     }
@@ -177,7 +200,6 @@ impl Drop for Watcher {
         for watch in self.watches.values() {
             unsafe { libc::close(watch.fd) };
         }
-        unsafe { libc::close(self.kq) };
     }
 }
 
@@ -199,6 +221,16 @@ mod tests {
 
     fn wanted(dir: &Path, file: &Path) -> Vec<(PathBuf, Kind)> {
         vec![(dir.to_path_buf(), Kind::System), (file.to_path_buf(), Kind::System)]
+    }
+
+    #[test]
+    fn completed_dns_wakes_without_waiting_for_a_timer() {
+        let mut watcher = Watcher::new().unwrap();
+        let notify = watcher.dns_notifier();
+        let worker = std::thread::spawn(notify);
+        let wake = watcher.wait(Duration::from_secs(3));
+        worker.join().unwrap();
+        assert_eq!(wake, Wake { system: false, control: true });
     }
 
     #[test]
@@ -246,14 +278,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_control_directory_can_be_watched_after_recreation() {
+        let dir = temp_dir("missing");
+        let folder = dir.join("user");
+        let paths = [(folder.clone(), Kind::Control)];
+        let mut watcher = Watcher::new().unwrap();
+        assert!(!watcher.sync(&paths));
+        fs::create_dir(&folder).unwrap();
+        assert!(watcher.sync(&paths));
+        fs::write(folder.join("block-hold"), "pause").unwrap();
+        assert!(watcher.wait(Duration::from_secs(2)).control);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn control_events_are_separate_and_the_timer_fires() {
         let dir = temp_dir("control");
         let mut watcher = Watcher::new().unwrap();
         watcher.sync(&[(dir.clone(), Kind::Control)]);
-        let target = dir.join("block-approval");
+        let target = dir.join("block-hold");
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            fs::write(target, "proof").unwrap();
+            fs::write(target, "pause").unwrap();
         });
         let wake = watcher.wait(Duration::from_secs(30));
         writer.join().unwrap();
