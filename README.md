@@ -2,17 +2,17 @@
 
 Focus is a macOS app that blocks distracting websites and apps during timed focus sessions. Use a countdown or Pomodoro timer, organize sessions into groups, and review your focus time. Session history stays on your Mac.
 
-[![Focus demo](media/focus-demo.gif)](media/focus-demo.mp4)
+[![Watch the Focus walkthrough](site/poster.jpg)](https://focus.advay.ca/#demo)
 
 ## Install
 
-[Download Focus for Mac](https://github.com/advayc/focus/releases/latest/download/Focus.dmg) for macOS 13 or later on Apple silicon or Intel. Open the disk image, drag Focus into Applications, then open Focus. This build is ad-hoc signed. See the [first-open instructions](https://focus.advay.ca/#install) if macOS can’t verify the developer.
-
-You can also install from Terminal.
+On macOS 13 or later, run this in Terminal on an Apple silicon or Intel Mac.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
 ```
+
+You can also [download Focus for Mac](https://github.com/advayc/focus/releases/latest/download/Focus.dmg) and drag it into Applications. The disk image is ad-hoc signed.
 
 ## Get started
 

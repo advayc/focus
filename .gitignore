@@ -8,3 +8,8 @@ dist/
 raycast-env.d.ts
 *.backup-*.disabled
 .vercel
+
+# Local task notes and demo production files. The published assets live in site/.
+/.agents/tasks/
+/media/
+/out/
