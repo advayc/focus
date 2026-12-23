@@ -173,12 +173,20 @@ Focus appears in the menu bar and starts at login.
 macOS will ask for administrator permission the first time you start a block.
 EOF
   else
-    cat > "$bundle/How to open.txt" <<'EOF'
-This build is ad-hoc signed. Apple has not notarized it.
-macOS may prevent a downloaded copy from opening.
-For standard Gatekeeper approval, use a Developer ID signed, notarized release.
+    platforms="$arch"
+    if [ "$universal" -eq 1 ]; then platforms="Apple silicon and Intel"; fi
+    cat > "$bundle/How to open.txt" <<EOF
+Focus for Mac · macOS 13 or later · $platforms
 
-If Focus opens, it runs from the menu bar and starts at login.
+1. Drag Focus.app into Applications.
+2. Open Focus from Applications. Look for the Focus icon in your menu bar.
+
+Apple has not notarized this build. If macOS cannot verify the developer,
+check the release at https://github.com/advayc/focus/releases/latest.
+If you trust this copy, go to System Settings > Privacy & Security and
+choose Open Anyway for Focus. Do not open a damaged or modified download.
+
+Focus installs a copy in your user account and starts at login.
 macOS will ask for administrator permission the first time you start a block.
 EOF
   fi
@@ -200,7 +208,11 @@ EOF
     /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose "$stage/Focus.dmg"
   fi
 
-  /bin/mv -f "$stage/Focus.zip" "$stage/Focus.zip.sha256" "$stage/Focus.dmg" "$app_dir/"
+  (
+    cd "$stage"
+    /usr/bin/shasum -a 256 Focus.dmg > Focus.dmg.sha256
+  )
+  /bin/mv -f "$stage/Focus.zip" "$stage/Focus.zip.sha256" "$stage/Focus.dmg" "$stage/Focus.dmg.sha256" "$app_dir/"
   echo "Wrote $app_dir/Focus.zip and $app_dir/Focus.dmg"
 fi
 

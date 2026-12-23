@@ -61,7 +61,8 @@
       <p>Block distracting websites and apps while you work. Set a timer or run Pomodoro rounds, control Spotify, and see where your focus time went.</p>
       <div class="actions">
         <a class="download" href="https://github.com/advayc/focus/releases/latest/download/Focus.dmg">Download for Mac</a>
-        <small>macOS 13 or later</small>
+        <small>macOS 13 or later · Apple silicon and Intel</small>
+        <a href="#install">First time opening Focus?</a>
       </div>
     </section>
     <figure>
@@ -75,10 +76,10 @@
       <h2 id="install-heading">Install Focus</h2>
       <div>
         <ol>
-          <li>For a notarized release, open <strong>Focus.dmg</strong> and drag Focus to Applications.</li>
-          <li>Open Focus from Applications. It appears in your menu bar.</li>
+          <li>Open <strong>Focus.dmg</strong> and drag Focus into Applications.</li>
+          <li>Open Focus from Applications. It appears in your menu bar and starts at login.</li>
         </ol>
-        <p>Check the <a href="https://github.com/advayc/focus/releases/latest">release notes</a> for signing status. Ad-hoc builds can be rejected by Gatekeeper.</p>
+        <p>Apple hasn’t notarized this build. If macOS can’t verify the developer, check the <a href="https://github.com/advayc/focus/releases/latest">release notes and checksum</a>. If you trust the download, go to <strong>System Settings → Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong> for Focus. <a href="https://support.apple.com/en-us/102445">Apple’s guide</a> explains which warnings to look for.</p>
         <p>To install using Terminal, copy and run this command.</p>
         <div class="install-command">
           <pre><code id="install-script">curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash</code></pre>

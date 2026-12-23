@@ -4,11 +4,11 @@ Focus is a macOS menu bar app that blocks distracting websites and apps during t
 
 [![Focus demo](media/focus-demo.gif)](media/focus-demo.mp4)
 
-The demo shows the development build, including customizable keyboard shortcuts added after the latest release.
-
 ## Install
 
-Requires macOS 13 or later. The [latest release](https://github.com/advayc/focus/releases/latest) is ad-hoc signed. Install it from Terminal:
+[Download Focus for Mac](https://github.com/advayc/focus/releases/latest/download/Focus.dmg) for macOS 13 or later on Apple silicon or Intel. Open the disk image, drag Focus into Applications, then open Focus. This build is ad-hoc signed. See the [first-open instructions](https://focus.advay.ca/#install) if macOS can’t verify the developer.
+
+You can also install from Terminal.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash

@@ -18,4 +18,6 @@ jobs:
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Build and test both architectures
-        run: ./scripts/package.sh --universal --app-dir "$RUNNER_TEMP/focus-package"
+        run: ./scripts/package.sh --universal --zip --app-dir "$RUNNER_TEMP/focus-package"
+      - name: Verify the website and updater downloads
+        run: ./scripts/verify-release.sh "$RUNNER_TEMP/focus-package" "$GITHUB_REF_NAME"
