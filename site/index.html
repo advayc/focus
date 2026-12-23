@@ -7,6 +7,7 @@
   <title>Focus for Mac</title>
   <link rel="icon" type="image/png" href="icon.png">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="player.css">
   <link rel="stylesheet" href="features.css">
   <script defer src="waves.js"></script>
   <script defer src="features.js"></script>
@@ -44,7 +45,7 @@
       </div>
     </section>
     <figure class="shell" id="demo">
-      <div class="player">
+      <div class="player" role="group" aria-label="Focus walkthrough">
         <video controls playsinline preload="none" poster="poster.jpg?v=6" aria-label="Focus app walkthrough">
           <source src="focus-demo.mp4?v=6" type="video/mp4">
           <a href="focus-demo.mp4">Download the Focus walkthrough</a>
@@ -52,6 +53,37 @@
         <button type="button" class="play" hidden aria-label="Play the Focus walkthrough">
           <svg width="24" height="26" viewBox="0 0 24 26" aria-hidden="true"><path fill="currentColor" d="M4 2Q4 0 6 1L23 12Q24 13 23 14L6 25Q4 26 4 24Z"/></svg>
         </button>
+        <div class="transport" hidden>
+          <button class="toggle" aria-label="Play">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path class="start" d="M6 3v18l15-9Z"/>
+              <path class="pause" d="M5 3h5v18H5zM14 3h5v18h-5z"/>
+            </svg>
+          </button>
+          <span class="clock"><span>0:00</span><span> / 0:45</span></span>
+          <div class="timeline">
+            <input type="range" aria-label="Video position" min="0" max="45" step="0.1" value="0">
+            <span class="preview-time" aria-hidden="true" hidden></span>
+          </div>
+          <button class="mute" aria-label="Mute">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M2 9h4l6-5v16l-6-5H2Z"/>
+              <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path class="waves" d="M15.5 8a6 6 0 0 1 0 8M18.5 5a10 10 0 0 1 0 14"/>
+                <path class="silent" d="m16 9 6 6m0-6-6 6"/>
+              </g>
+            </svg>
+          </button>
+          <input class="volume" type="range" aria-label="Volume" min="0" max="100" value="100">
+          <button class="speed" aria-label="Change playback speed">1×</button>
+          <button class="expand" aria-label="Enter fullscreen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+              <path class="enter" d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/>
+              <path class="exit" d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>
+            </svg>
+          </button>
+        </div>
+        <div class="player-error" role="alert" hidden>Playback unavailable. <a href="focus-demo.mp4">Open the video directly</a></div>
       </div>
       <div class="chapters" role="group" aria-label="Play from chapter" hidden>
         <button data-start="0"><span>00:00</span>Blocklist</button>
