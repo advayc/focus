@@ -54,9 +54,9 @@ func validatedGroupName(_ input: String) throws -> String {
 }
 
 final class Store: ObservableObject {
-    @Published var sessions: [Session] = [] { didSet { invalidateHistory() } }
+    @Published var sessions: [Session] = [] { didSet { releaseHistoryCaches() } }
     @Published var nextName = ""
-    @Published var storedGroups: [String] = [] { didSet { invalidateHistory() } }
+    @Published var storedGroups: [String] = [] { didSet { releaseHistoryCaches() } }
     @Published var groupColors: [String: Int] = [:]
     @Published var customColors: [String: String] = [:]
     private var importedGroupFiles: Set<String> = []
@@ -535,23 +535,22 @@ final class Store: ObservableObject {
         }
     }
 
-    private func invalidateHistory() {
+    func releaseHistoryCaches() {
         cachedGroups = nil
         cachedReport = nil
     }
 
-    /// Selection, filtering and resizing can redraw the same report many times.
-    /// Cache just the last completed report. Open sessions still follow the live clock.
+    /// Selection and filtering can redraw a report several times per clock tick.
+    /// A live report is valid only for that exact instant.
     func statistics(range: StatisticsRange, now: Date, calendar: Calendar = .current) -> StatisticsReport {
         if let cachedReport, cachedReport.range == range, cachedReport.calendar == calendar,
-           cachedReport.locale == .current, calendar.isDate(cachedReport.date, inSameDayAs: now) {
+           cachedReport.locale == .current,
+           cachedReport.date == now || (!cachedReport.report.hasOpenSession && calendar.isDate(cachedReport.date, inSameDayAs: now)) {
             return cachedReport.report
         }
         let report = StatisticsReport(sessions: sessions, groups: groups() + ["Focus session"],
                                       range: range, now: now, calendar: calendar)
-        if !report.hasOpenSession {
-            cachedReport = (range, now, calendar, .current, report)
-        }
+        cachedReport = (range, now, calendar, .current, report)
         return report
     }
 

@@ -47,7 +47,12 @@ private func testHistoryUpdates(at archiveURL: URL) throws {
     precondition(updates == 2 && week(now).totals == ["Focus session": 25 * 3600])
     store.sessions = [Session(name: "Live", start: start, plannedEnd: tomorrow)]
     precondition(week(now).summary.total == 7200)
+    precondition(week(now).summary.total == 7200)
     precondition(week(now.addingTimeInterval(30)).summary.total == 7230)
+    store.releaseHistoryCaches()
+    precondition(week(now).summary.total == 7200)
+    store.sessions[0].actualEnd = now.addingTimeInterval(-60)
+    precondition(week(now).summary.total == 7140)
 }
 
 func runSelfTests() throws {

@@ -35,6 +35,7 @@ struct FocusHistory: View {
 
     var body: some View {
         historyView(store.statistics(range: range, now: now))
+        .onDisappear { store.releaseHistoryCaches() }
         .onChange(of: range) { _ in selected = nil; selectedWeek = nil; groupFilter = nil; showAllSessions = false }
         .alert("Calendar", isPresented: Binding(get: { calendarError != nil }, set: { if !$0 { calendarError = nil } })) {
             Button("OK") { calendarError = nil }
