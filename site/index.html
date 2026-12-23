@@ -10,6 +10,8 @@
   <link rel="stylesheet" href="planner.css">
   <link rel="stylesheet" href="statistics.css">
   <link rel="stylesheet" href="logo.css">
+  <link rel="stylesheet" href="music.css">
+  <script defer src="music.js"></script>
   <script defer src="logo.js"></script>
   <script defer src="statistics.js"></script>
   <script defer src="waves.js"></script>
@@ -48,31 +50,48 @@
     <section class="shell" id="planner" aria-label="Interactive Focus preview" hidden>
       <div class="desktop">
         <div class="dashboard">
-          <div class="titlebar">
-            <span class="traffic" aria-hidden="true"></span>
-            Focus
-            <span class="preview-tag">Preview</span>
-          </div>
-          <div class="views" role="group" aria-label="Preview screens">
-            <button aria-controls="timer-panel" aria-pressed="true">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="11" r="7"/><path d="M8 1h4m-2 3V1m0 10V7m5-1 2-2"/></svg>Timer
-            </button>
-            <button aria-controls="statistics-panel" aria-pressed="false">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 17v-6m6 6V3m6 14V7" stroke-width="3"/></svg>Statistics
-            </button>
-            <button aria-controls="blocklist-panel" aria-pressed="false">
-              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M4 4l12 12"/></svg>Blocklist
-            </button>
+          <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+            <symbol id="sliders-icon" viewBox="0 0 20 20">
+              <path d="M2 4h5m4 0h7M2 10h10m4 0h2M2 16h2m4 0h10"/>
+              <circle cx="9" cy="4" r="2"/><circle cx="14" cy="10" r="2"/><circle cx="6" cy="16" r="2"/>
+            </symbol>
+          </svg>
+          <div class="titlebar"><span class="traffic" aria-hidden="true"></span>Focus</div>
+          <div class="toolbar">
+            <div class="views" role="group" aria-label="Preview screens">
+              <button aria-controls="timer-panel" aria-pressed="true">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4a7.5 7.5 0 1 0 4-1v3m0 5L7 8"/></svg>Timer
+              </button>
+              <button aria-controls="statistics-panel" aria-pressed="false">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="9" width="4" height="8" rx="1"/><rect x="8" y="6" width="4" height="11" rx="1"/><rect x="14" y="3" width="4" height="14" rx="1"/></svg>Statistics
+              </button>
+            </div>
+            <div class="tools">
+              <div class="segmented" role="group" aria-label="Timer mode">
+                <button aria-pressed="true">Block</button>
+                <button aria-pressed="false">Pomodoro</button>
+              </div>
+              <button data-sheet="blocklist-panel" title="Edit blocklist" aria-label="Edit blocklist">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="1" y="3" width="18" height="14" rx="2"/><path d="M5 7h.2M5 10h.2M5 13h.2M9 7h6m-6 3h6m-6 3h4"/></svg>
+              </button>
+              <button class="layout-button" data-sheet="layout" title="Adjust layout" aria-label="Layout">
+                <svg aria-hidden="true"><use href="#sliders-icon"/></svg><span>Layout</span>
+              </button>
+              <button id="compact" title="Compact view" aria-label="Compact view" aria-pressed="false">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3l5 5M8 3v5H3m14 9-5-5m5 0h-5v5"/></svg>
+              </button>
+              <button data-sheet="settings" title="Pomodoro settings" aria-label="Pomodoro settings">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 2h4l.6 2 1.5.7 2-.9 2 3-1.5 1.6v2.9l1.5 1.6-2 3-2-.7-1.5.7L12 18H8l-.6-2.1-1.5-.7-2 .7-2-3 1.5-1.6V8.4L2 6.8l2-3 2 .9L7.4 4Z"/><circle cx="10" cy="10" r="3"/></svg>
+              </button>
+            </div>
           </div>
           <section id="timer-panel" aria-label="Timer">
             <div class="clock">
-              <div class="segmented" role="group" aria-label="Timer mode">
-                <button aria-pressed="false">Block</button>
-                <button aria-pressed="true">Pomodoro</button>
+              <div class="phases" role="group" aria-label="Starting phase" hidden>
+                <button>Focus</button><button>Short Break</button><button>Long Break</button>
               </div>
               <div class="dial">
-                <span class="phase" role="status">Focus</span>
-                <span class="digits" role="timer">25:00</span>
+                <span class="digits" role="timer">35:00</span>
                 <label class="group">
                   <select aria-label="Session group">
                     <option>Mathematics</option>
@@ -80,76 +99,139 @@
                     <option>Reading</option>
                   </select>
                 </label>
+                <button data-sheet="layout" aria-label="Adjust timer size" title="Timer size">
+                  <svg aria-hidden="true"><use href="#sliders-icon"/></svg>
+                </button>
+              </div>
+              <span class="phase" role="status" hidden></span>
+              <div class="block-controls">
+                <div>
+                  <label for="block-minutes">Block length</label>
+                  <output for="block-minutes">35m</output>
+                  <div class="stepper">
+                    <button aria-label="Add a minute">⌃</button>
+                    <button aria-label="Subtract a minute">⌄</button>
+                  </div>
+                </div>
+                <input type="range" id="block-minutes" min="0" max="1000" value="65">
               </div>
               <div class="timer-actions">
-                <button id="start-timer">Start Focus</button>
-                <button id="next-phase" hidden>Finish round</button>
+                <button id="start-timer">Start Block</button>
+                <button class="extend" data-add="15" hidden>+15 min</button>
+                <button class="extend" data-add="30" hidden>+30 min</button>
+                <button id="next-phase" hidden>Finish block</button>
                 <button id="reset-timer" aria-label="Reset preview timer" title="Reset timer" hidden>↺</button>
               </div>
             </div>
-            <div class="plan">
-              <h2>Plan a session</h2>
-              <div class="simulation" hidden>
-                <p>Choose a site or app to preview a block.</p>
-                <div class="targets" hidden></div>
-                <div class="shield" hidden>
-                  <svg aria-hidden="true" viewBox="0 0 32 32"><rect x="5" y="14" width="22" height="16" rx="4"/><path d="M10 14V9a6 6 0 0 1 12 0v5M16 20v4"/></svg>
-                  <strong></strong>
-                  <span></span>
-                  <button>Back to preview</button>
-                </div>
+            <section class="music" aria-label="Spotify preview">
+              <audio preload="none"></audio>
+              <div class="music-head">
+                <strong>
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5 14 1v4L8 6v6c0 3.5-6 4-6 1 0-1.9 2.2-2.6 4-2.8Z"/></svg>
+                  Spotify
+                </strong>
+                <button type="button" class="music-queue" aria-expanded="false" aria-controls="music-tracks">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h2v1H1zm4 0h10v1H5zM1 7h2v1H1zm4 0h10v1H5zM1 11h2v1H1zm4 0h10v1H5z"/></svg>
+                  Queue
+                </button>
+                <button type="button" class="music-loop" aria-pressed="false">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" d="M2 8V6a2 2 0 0 1 2-2h8l-2-2m0 4 2-2m2 4v2a2 2 0 0 1-2 2H4l2 2m0-4-2 2"/></svg>
+                  Loop
+                </button>
               </div>
-              <fieldset>
-                <legend hidden>Durations</legend>
-                <div class="pomodoro-controls">
-                  <label for="work-minutes">Focus time <span></span></label>
-                  <input type="range" id="work-minutes" min="5" max="120" value="25">
-                  <label for="break-minutes">Short break <span></span></label>
-                  <input type="range" id="break-minutes" min="1" max="30" value="5">
-                  <label for="long-minutes">Long break <span></span></label>
-                  <input type="range" id="long-minutes" min="5" max="60" value="15">
-                  <label for="work-rounds">Rounds <span></span></label>
-                  <input type="range" id="work-rounds" min="2" max="8" value="4">
-                </div>
-                <div class="block-controls" hidden>
-                  <label for="block-minutes">Block length <span></span></label>
-                  <input type="range" id="block-minutes" min="5" max="1440" value="35">
-                  <div class="presets" role="group" aria-label="Block presets">
-                    <button data-length="15">15m</button>
-                    <button data-length="30">30m</button>
-                    <button data-length="60">1h</button>
-                    <button data-length="120">2h</button>
-                  </div>
-                </div>
-              </fieldset>
-              <div class="timeline" aria-hidden="true"></div>
-              <div class="session-summary" role="status" aria-atomic="true">
-                <span class="work-time"></span>
-                <span class="break-time"></span>
-                <strong class="total-time"></strong>
+              <div class="music-cover"></div>
+              <div id="music-tracks" hidden>
+                <span>1 track · Demo soundtrack</span>
+                <button type="button" aria-label="Play All Caps from the beginning">
+                  <span class="music-cover"></span> All Caps · Madvillain <span>0:45</span>
+                </button>
               </div>
-              <button class="edit-blocklist"></button>
-            </div>
+              <strong class="music-name">All Caps</strong>
+              <span class="music-artist" role="status">Madvillain</span>
+              <div class="music-controls">
+                <button type="button" class="music-restart" aria-label="Restart track" title="Restart track">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h2v10H2zm2 5 10-6v12Z"/></svg>
+                </button>
+                <button type="button" class="music-toggle" aria-label="Play music" title="Play music">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2v12l10-6Z"/></svg>
+                </button>
+                <button type="button" class="music-skip" aria-label="Skip forward 10 seconds" title="Skip forward 10 seconds">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12 3h2v10h-2zm0 5L2 2v12Z"/></svg>
+                </button>
+                <button type="button" class="music-stop" aria-label="Stop music" title="Stop music">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h11v11h-11Z"/></svg>
+                </button>
+                <button type="button" class="music-mute" aria-label="Mute music" title="Mute music">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6h3l5-4v12l-5-4H2Z"/></svg>
+                </button>
+                <input class="music-volume" type="range" aria-label="Music volume" min="0" max="100" value="65">
+              </div>
+              <div class="music-progress">
+                <span>0:00</span>
+                <input class="music-seek" type="range" aria-label="Music position" min="0" max="45" value="0">
+                <span>0:45</span>
+              </div>
+            </section>
           </section>
-          <section id="blocklist-panel" hidden aria-label="Blocklist">
-            <h2>Edit blocklist</h2>
-            <p>Choose what Focus would block during a session.</p>
+          <dialog id="layout" aria-label="Timer layout">
+            <h2>Layout</h2>
+            <label for="size">Timer size <span>100%</span></label>
+            <input type="range" id="size" min="70" max="115" value="100">
+            <label><input type="checkbox" id="show-music" checked> Show Spotify</label>
+            <div class="sheet-actions">
+              <button id="restore">Reset Layout</button>
+              <button class="done">Done</button>
+            </div>
+          </dialog>
+          <dialog id="settings" class="plan" aria-label="Pomodoro settings">
+            <h2>Pomodoro settings</h2>
+            <fieldset>
+              <legend hidden>Durations</legend>
+              <div class="pomodoro-controls">
+                <label for="work-minutes">Focus time <span></span></label>
+                <input type="range" id="work-minutes" min="5" max="120" value="25">
+                <label for="break-minutes">Short break <span></span></label>
+                <input type="range" id="break-minutes" min="1" max="30" value="5">
+                <label for="long-minutes">Long break <span></span></label>
+                <input type="range" id="long-minutes" min="5" max="60" value="15">
+                <label for="work-rounds">Rounds <span></span></label>
+                <input type="range" id="work-rounds" min="2" max="8" value="4">
+              </div>
+            </fieldset>
+            <div class="timeline" aria-hidden="true"></div>
+            <div class="session-summary" role="status" aria-atomic="true">
+              <span class="work-time"></span>
+              <span class="break-time"></span>
+              <strong class="total-time"></strong>
+            </div>
+            <div class="sheet-actions">
+              <button class="done">Done</button>
+              <button id="apply-plan">Use Pomodoro</button>
+            </div>
+          </dialog>
+          <dialog id="blocklist-panel" aria-label="Blocklist">
+            <h2>Blocklist</h2>
+            <p class="edit-blocklist"></p>
             <div class="lists">
               <div>
                 <h3>Websites</h3>
-                <div id="websites"></div>
                 <form>
-                  <input type="text" placeholder="example.com" maxlength="80" autocapitalize="off" spellcheck="false" aria-label="Website domain" required>
+                  <input type="text" placeholder="Add a website" maxlength="80" autocapitalize="off" spellcheck="false" aria-label="Website domain" required>
                   <button>Add</button>
                 </form>
+                <div id="websites"></div>
               </div>
               <div>
                 <h3>Apps</h3>
                 <div id="apps"></div>
+                <select aria-label="Add app" id="add-app">
+                  <option value="">＋ Add App</option>
+                  <option>Messages</option><option>Discord</option><option>Mail</option><option>Safari</option>
+                </select>
               </div>
             </div>
-            <button class="done">Done</button>
-          </section>
+            <div class="sheet-actions"><button class="done">Done</button></div>
+          </dialog>
           <section id="statistics-panel" aria-label="Statistics" hidden>
             <div class="stats-layout">
               <div class="stats-overview">
@@ -182,9 +264,21 @@
           </section>
         </div>
       </div>
+      <div class="simulation" hidden>
+        <span>Try opening</span>
+        <div class="targets"></div>
+        <dialog class="shield" aria-label="Blocked preview">
+          <svg aria-hidden="true" viewBox="0 0 32 32"><rect x="5" y="14" width="22" height="16" rx="4"/><path d="M10 14V9a6 6 0 0 1 12 0v5M16 20v4"/></svg>
+          <strong></strong>
+          <span></span>
+          <button class="done">Back to preview</button>
+        </dialog>
+      </div>
       <div class="preview-caption">
-        <span>Start a timer, try blocking an app, then check Statistics. Nothing is blocked on your Mac.</span>
-        <a class="watch" href="#demo">Watch the video <span>0:45</span></a>
+        <span>Interactive preview · No sites or apps will be blocked.</span>
+        <button data-sheet="settings">Plan a session</button>
+        <button data-sheet="blocklist-panel">Edit blocklist</button>
+        <a class="watch" href="#demo">Watch video <span>0:45</span></a>
       </div>
     </section>
     <section class="shell install" id="install" aria-labelledby="install-heading">

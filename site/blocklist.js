@@ -1,77 +1,61 @@
-// Sample entries live in the page only. Never fetch or store the domains.
+// Keep the preview in memory. Never open or send the entered domains.
 (() => {
   const panel = document.querySelector("#blocklist-panel");
-  const edit = document.querySelector(".edit-blocklist");
   const form = panel.querySelector("form");
   const field = form.querySelector("input");
+  const picker = panel.querySelector("#add-app");
   const websites = panel.querySelector("#websites");
   const apps = panel.querySelector("#apps");
+  const targets = document.querySelector(".targets");
+  const shield = document.querySelector(".shield");
 
-  function add(list, name, checked) {
-    const row = document.createElement("label");
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = checked;
-    checkbox.value = name;
-    row.append(checkbox, name);
+  function add(list, name) {
+    const row = document.createElement("div");
+    const remove = document.createElement("button");
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", "Remove " + name);
+    row.dataset.name = name;
+    row.append(name, remove);
     list.append(row);
+    remove.addEventListener("click", () => {
+      row.remove();
+      update();
+      (list === websites ? field : picker).focus();
+    });
+    update();
   }
 
-  const targets = document.querySelector(".targets");
-  const prompt = document.querySelector(".simulation p");
-  const shield = document.querySelector(".shield");
-  const back = shield.querySelector("button");
-  let lastTarget;
-
-  function showTargets() {
-    const choices = panel.querySelectorAll(":checked");
-    shield.hidden = true;
-    prompt.hidden = targets.hidden = false;
-    prompt.textContent = choices.length
-      ? "Choose a site or app to preview a block."
-      : "Your blocklist is empty. Add a site or app to try blocking it.";
+  function update() {
+    const sites = websites.childElementCount;
+    const count = apps.childElementCount;
+    panel.querySelector(".edit-blocklist").textContent = sites + (sites === 1 ? " website" : " websites") +
+      " · " + count + (count === 1 ? " app" : " apps") + " · Preview only";
+    for (const option of picker.options) {
+      option.disabled = [...apps.children].some(row => row.dataset.name === option.value);
+    }
     targets.replaceChildren();
-    for (const item of choices) {
+    document.querySelector(".simulation > span").textContent = count + sites ? "Try opening" : "Your blocklist is empty.";
+    for (const row of panel.querySelectorAll("[data-name]")) {
       const button = document.createElement("button");
-      button.textContent = item.value;
+      button.textContent = row.dataset.name;
       button.addEventListener("click", () => {
-        lastTarget = button;
-        targets.hidden = prompt.hidden = true;
-        shield.hidden = false;
-        shield.querySelector("strong").textContent = item.value + " is blocked";
-        shield.querySelector("span").textContent = apps.contains(item)
+        shield.querySelector("strong").textContent = row.dataset.name + " is blocked";
+        shield.querySelector("span").textContent = apps.contains(row)
           ? "Switch to another app to continue."
           : "This site is unavailable during your focus session.";
-        back.focus({ preventScroll: true });
+        shield.showModal();
       });
       targets.append(button);
     }
   }
 
-  back.addEventListener("click", () => {
-    shield.hidden = true;
-    prompt.hidden = targets.hidden = false;
-    lastTarget.focus({ preventScroll: true });
+  add(websites, "youtube.com");
+  add(websites, "instagram.com");
+  add(apps, "Messages");
+  picker.addEventListener("change", () => {
+    if (picker.value) add(apps, picker.value);
+    picker.value = "";
   });
-  document.addEventListener("focus-preview-start", showTargets);
-
-  function update() {
-    if (!targets.hidden || !shield.hidden) showTargets();
-    const sites = websites.querySelectorAll(":checked").length;
-    const count = apps.querySelectorAll(":checked").length;
-    edit.textContent = "Blocklist · " + sites + (sites === 1 ? " site" : " sites") +
-      " and " + count + (count === 1 ? " app" : " apps") + " ›";
-  }
-
-  add(websites, "reddit.com", true);
-  add(websites, "youtube.com", true);
-  add(websites, "instagram.com", false);
-  add(apps, "Messages", true);
-  add(apps, "Discord", true);
-  add(apps, "Mail", false);
-  update();
-
-  panel.addEventListener("change", update);
   field.addEventListener("input", () => field.setCustomValidity(""));
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -81,19 +65,8 @@
       field.reportValidity();
       return;
     }
-    const match = [...websites.querySelectorAll("input")].find(input => input.value === name);
-    if (match) match.checked = true;
-    else add(websites, name, true);
+    if (![...websites.children].some(row => row.dataset.name === name)) add(websites, name);
     field.value = "";
     field.focus();
-    update();
   });
-
-  function switchView(id) {
-    const view = document.querySelector('[aria-controls="' + id + '"]');
-    view.click();
-    view.focus();
-  }
-  edit.addEventListener("click", () => switchView("blocklist-panel"));
-  panel.querySelector(".done").addEventListener("click", () => switchView("timer-panel"));
 })();

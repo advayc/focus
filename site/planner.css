@@ -1,84 +1,102 @@
 #planner {
   position: relative;
+  width: min(100% - 64px, 1160px);
   margin-bottom: clamp(48px, 6vw, 80px);
-  --blue: #409cff;
+  --blue: #007aff;
   --teal: #44d8c0;
   --indigo: #aa94ff;
   --subtle: #bcbcc2;
 }
+
+/* The 16:9 desktop and window proportions follow the Mac walkthrough. */
 .desktop {
+  container-type: inline-size;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16/9;
   background: #4563aa url(wallpaper.webp) center/cover;
-  padding: clamp(28px, 4vw, 54px);
-  border-radius: 18px;
+  border-radius: 16px;
 }
 .dashboard {
   color-scheme: dark;
-  color: #fafafa;
-  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #2c2c2e;
-  border-radius: 14px;
-  box-shadow: 0 20px 40px #0004, 0 0 0 1px #12121280, inset 0 1px #ffffff40;
+  color: #e5e5e5;
+  font: max(10px, .88cqw)/1.25 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #303030;
+  border-radius: 1cqw;
+  box-shadow: 0 1.8cqw 4cqw #0005, 0 0 0 1px #16161670, inset 0 0 0 1px #ffffff25;
+  width: 84cqw;
 }
-.dashboard :focus-visible { outline-color: #fff; outline-offset: 2px; }
-.titlebar {
-  position: relative;
-  font-weight: 600;
-  text-align: center;
-  padding: 11px 18px 7px;
-}
-.traffic, .preview-tag { position: absolute; top: 50%; transform: translateY(-50%); }
+.dashboard :focus-visible, #planner dialog :focus-visible { outline-color: white; outline-offset: 2px; }
+.titlebar { position: relative; font-weight: 550; text-align: center; line-height: 1.9cqw; }
 .traffic {
-  left: 17px;
-  width: 12px;
-  height: 12px;
+  position: absolute;
+  left: 1cqw;
+  top: 50%;
+  transform: translateY(-50%);
+  width: .84cqw;
+  aspect-ratio: 1;
   border-radius: 50%;
   background: #ff6059;
-  box-shadow: 20px 0 #ffbd44, 40px 0 #28c840;
+  box-shadow: 1.33cqw 0 #ffbd44, 2.66cqw 0 #28c840;
 }
-.preview-tag { right: 18px; font-size: 12px; font-weight: 400; color: var(--subtle); }
-.views, .views button, .preview-caption, .session-summary, .segmented, .timer-actions, .presets {
+.toolbar, .toolbar button, .views, .tools, .segmented, .timer-actions, .group, .phases, .block-controls > div {
   display: flex;
   align-items: center;
 }
-.views { padding: 4px 16px 12px; gap: 4px; border-bottom: 1px solid #ffffff16; }
-.views button, .segmented button, .timer-actions button, .presets button,
-#blocklist-panel button {
-  padding: 6px 12px;
-  border-radius: 7px;
-  font-size: 13px;
-  font-weight: 500;
+.toolbar {
+  justify-content: space-between;
+  padding-inline: 1.5cqw;
+  height: 3.75cqw;
+  border-bottom: 1px solid #ffffff12;
 }
-.views button { gap: 6px; color: #ddd; }
-.views button:last-child { margin-left: auto; }
-.views svg { width: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.7; }
-.dashboard button:hover:not(:disabled) { background-color: #ffffff14; }
-.views button[aria-pressed="true"], .segmented button[aria-pressed="true"] {
-  background: #555557;
-  color: white;
+.toolbar svg, .dial svg, .shield svg { fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.4; }
+.toolbar svg, .dial svg { width: 1.14em; height: 1.14em; }
+.toolbar button, .timer-actions button, .phases button {
+  justify-content: center;
+  gap: .52cqw;
+  border-radius: .38cqw;
+  padding: .35cqw .65cqw;
+  color: #ccc;
 }
-.dashboard button:disabled, .dashboard select:disabled { cursor: default; }
-#timer-panel, .lists {
+.toolbar button:hover:not(:disabled), .timer-actions button:hover, .dial button:hover { background: #ffffff18; }
+.views button[aria-pressed="true"], .layout-button, .timer-actions button { background: #ffffff0a; }
+.views button[aria-pressed="true"] { background: #ffffff12; color: white; font-weight: 550; }
+.tools { gap: .85cqw; }
+.tools button:has(> svg:only-child) { padding-inline: .3cqw; }
+.segmented, .phases { background: #ffffff12; border-radius: .4cqw; padding: 1px; }
+.segmented { margin-right: -.5cqw; }
+.segmented button { min-width: 5.7cqw; padding: .24cqw .4cqw; }
+.segmented button[aria-pressed="true"] { background: #ffffff23; color: white; }
+#planner :disabled { cursor: default; }
+#planner :disabled:not(select) { opacity: .65; }
+#timer-panel {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: clamp(28px, 4vw, 60px);
+  grid-template-columns: minmax(0, 37.5cqw) minmax(0, 1fr);
+  align-items: center;
+  min-height: 43cqw;
+  gap: 2.1cqw;
+  padding: 2cqw 1.5cqw 2cqw 2.75cqw;
 }
-#timer-panel { align-items: center; padding: 26px 6% 32px; }
+#timer-panel:has(.music[hidden]) { grid-template-columns: minmax(0, 37.5cqw); justify-content: center; padding-inline: 1.5cqw; }
 .clock {
   --accent: var(--blue);
-  display: grid;
   justify-items: center;
-  gap: 18px;
+  display: grid;
+  gap: .75cqw;
+  color: #ddd;
 }
-.segmented { background: #1d1d1f; padding: 3px; border-radius: 9px; }
-.segmented button { padding: 4px 18px; }
-.segmented :disabled[aria-pressed="false"] { color: var(--subtle); }
+.phases { border-radius: 100px; }
+.phases button { border-radius: inherit; font-size: .94em; }
+.phases [aria-pressed="true"] { background: var(--accent); color: white; }
 .dial {
+  --diameter: min(100%, 21cqw * var(--scale, 1));
   position: relative;
   display: grid;
   justify-items: center;
   align-content: center;
-  width: min(100%, 238px);
+  width: var(--diameter);
   aspect-ratio: 1;
+  container-type: inline-size;
   font-variant-numeric: tabular-nums;
 }
 .dial::before {
@@ -86,117 +104,153 @@
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  background: conic-gradient(var(--accent) var(--remaining, 100%), #47474a 0);
-  mask: radial-gradient(closest-side, transparent calc(100% - 7px), black calc(100% - 6px));
+  background: conic-gradient(var(--accent) var(--remaining, 100%), #474747 0);
+  mask: radial-gradient(closest-side, transparent 94%, black 95%);
   pointer-events: none;
 }
-.phase { color: var(--accent); font-weight: 600; }
-.digits { font-weight: 500; font-size: 60px; letter-spacing: -.05em; }
-.digits.hours { font-size: 42px; }
-.group { display: flex; align-items: center; gap: 4px; }
-.group::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--group); }
-.group select {
-  cursor: pointer;
-  border: 0;
-  background: none;
-  color: white;
-  font: inherit;
-  font-size: 13px;
-  width: auto;
+.digits {
+  font: 500 24.5cqw/1.14 ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.025em;
 }
-.timer-actions, .presets { gap: 8px; }
-.timer-actions button, .presets button, #blocklist-panel form button { background: #454547; }
-#planner #start-timer, #planner .done { background: #0873de; min-width: 110px; padding-block: 8px; }
-#planner #start-timer:hover, #planner .done:hover { background: #0963c1; }
-#planner #reset-timer { font-size: 20px; line-height: 1; }
-.dashboard h2 { font: 600 21px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: -.025em; }
-.plan fieldset { border: 0; padding: 0; margin: 18px 0; min-width: 0; }
-.plan fieldset:disabled { opacity: .7; }
-.plan label { display: flex; justify-content: space-between; }
-.plan label span { font-variant-numeric: tabular-nums; color: var(--subtle); }
-.plan input {
+.digits.hours { font-size: 18cqw; }
+.group { gap: .45em; margin-top: 2.7cqw; font-size: .96em; }
+.group::before { content: ""; width: .65em; height: .65em; border-radius: 50%; background: var(--group); }
+.group::after { content: ""; width: .4em; height: .4em; border: solid currentColor; border-width: 0 1px 1px 0; transform: translateY(-25%) rotate(45deg); }
+.group select { cursor: pointer; border: 0; background: none; color: inherit; font: inherit; appearance: none; padding: 0; field-sizing: content; }
+.dial button { position: absolute; bottom: 9%; color: #aaa; padding: .45em; border-radius: 4px; }
+.dial svg { display: block; }
+.phase { font-size: .94em; color: #bbb; }
+.block-controls { width: 100%; font-size: .95em; }
+.block-controls label { margin-right: auto; color: #bbb; }
+.stepper { display: grid; margin-left: .65em; background: #ffffff10; border-radius: .8em; }
+.stepper button { width: 1.55em; height: 1em; line-height: 1; }
+.stepper button:hover { color: #fff; background: #fff1; }
+.block-controls input, .plan input {
   display: block;
   width: 100%;
-  height: 25px;
+  height: 2em;
   margin: 0;
+  font-size: inherit;
   cursor: pointer;
   appearance: none;
-  color: var(--blue);
-  background: linear-gradient(to right, currentColor var(--fill), #555559 var(--fill)) center / 100% 5px no-repeat;
+  color: #0095ff;
+  background: linear-gradient(to right, currentColor var(--fill), #ffffff22 var(--fill)) center / 100% .45em no-repeat;
 }
-.plan input:disabled { cursor: default; }
+.block-controls input { margin: .25em 0 -.5em; }
+.block-controls input::-webkit-slider-thumb, .plan input::-webkit-slider-thumb {
+  appearance: none;
+  width: 1.6em;
+  height: 1.25em;
+  border-radius: 1em;
+  background: white;
+  box-shadow: 0 1px 4px #0005;
+}
+.block-controls input::-moz-range-thumb, .plan input::-moz-range-thumb { width: 1.6em; height: 1.25em; border: none; border-radius: 1em; background: white; }
+.timer-actions { flex-wrap: wrap; justify-content: center; gap: .65cqw; }
+#start-timer { color: white; background: #008ffa; border-radius: 2em; padding: .46em 1em; font-weight: 550; }
+#start-timer:hover { background: #007be5; }
+#start-timer:has(~ #next-phase:not([hidden])) { background: #ffffff12; border-radius: 5px; }
+.dashboard.compact:has(#timer-panel:not([hidden])) { width: max(53cqw, 540px); }
+.dashboard.compact .dial { width: auto; aspect-ratio: auto; container-type: normal; }
+.dashboard.compact .dial::before, .dashboard.compact .dial button, .dashboard.compact .layout-button { display: none; }
+.dashboard.compact .group { grid-row: 1; margin: 0 0 6px; }
+.dashboard.compact #timer-panel { min-height: 21cqw; }
+.dashboard.compact .digits { font-size: 38px; }
+#statistics-panel { min-height: 43cqw; }
+#statistics-panel .stats-layout { min-height: inherit; }
+.preview-caption, .simulation, .targets, .session-summary, .sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.preview-caption, .simulation { font-size: 14px; color: var(--muted); margin-top: 16px; gap: 12px 22px; }
+.preview-caption > span { margin-right: auto; }
+.preview-caption button, .targets button { text-decoration: underline; text-underline-offset: .2em; }
+.targets button { max-width: 100%; overflow-wrap: anywhere; }
+.watch span { font: 12px var(--mono); }
+
+#planner dialog {
+  color-scheme: dark;
+  width: min(390px, 94vw);
+  background: #303030;
+  color: #eee;
+  border: 1px solid #ffffff24;
+  border-radius: 15px;
+  box-shadow: 0 22px 70px #0006;
+  padding: 18px;
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, sans-serif;
+}
+#planner dialog::backdrop { background: #0b0b164d; }
+#planner dialog h2 { font: 600 18px -apple-system, BlinkMacSystemFont, sans-serif; letter-spacing: -.02em; margin-bottom: 10px; }
+#planner dialog p { color: var(--subtle); margin: 0 0 12px; font-size: 13px; }
+#planner dialog button, #add-app { border-radius: 6px; background: #ffffff15; padding: 4px 10px; color: white; font: inherit; }
+#planner dialog button:hover { background-color: #ffffff28; }
+#planner .sheet-actions button:last-child { background: #0873de; }
+.sheet-actions { justify-content: flex-end; margin-top: 18px; }
+#layout label { display: block; margin-top: 12px; }
+#layout input[type=range] { margin: 8px 0 0; width: 100%; }
+.plan fieldset { padding: 0; margin: 16px 0; border: 0; min-width: 0; }
+.plan label { display: flex; justify-content: space-between; }
+.plan label span { font-variant-numeric: tabular-nums; color: var(--subtle); }
+.plan input { font-size: 12px; }
 #break-minutes { color: var(--teal); }
 #long-minutes { color: var(--indigo); }
 #work-rounds { color: #ffaf5c; }
-.plan input + label, .presets { margin-top: 8px; }
-.plan input::-webkit-slider-thumb { appearance: none; width: 15px; height: 15px; border-radius: 50%; background: white; }
-.plan input::-moz-range-thumb { width: 15px; height: 15px; border: none; border-radius: 50%; background: white; }
+.plan input + label { margin-top: 6px; }
 .timeline { display: flex; height: 14px; gap: 2px; border-radius: 4px; overflow: hidden; }
 .timeline span { background: var(--blue); min-width: 2px; }
 .timeline span:nth-child(even) { background: var(--teal); }
-.timeline span:last-child:not(:first-child) { background: var(--indigo); }
-.session-summary { margin-top: 8px; gap: 4px 12px; font-size: 12px; color: var(--subtle); flex-wrap: wrap; }
+.timeline span:last-child { background: var(--indigo); }
+.session-summary { margin-top: 8px; font-size: 12px; color: var(--subtle); }
 .total-time { margin-left: auto; color: white; font-weight: 500; }
-.edit-blocklist { margin-top: 12px; color: #7cbeff; font-size: 13px; }
-#blocklist-panel { padding: 24px 6% 30px; }
-#blocklist-panel p { color: var(--subtle); margin: 4px 0 20px; }
-.lists h3 { font-size: 14px; margin-bottom: 6px; }
-.lists label, .lists form { display: flex; gap: 10px; align-items: center; padding-block: 10px; }
-.lists label { border-top: 1px solid #ffffff16; cursor: pointer; overflow-wrap: anywhere; }
-.lists input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); flex-shrink: 0; }
-.lists input[type=text] { width: 0; flex: 1; min-width: 0; padding: 7px; border: 1px solid #ffffff30; background: #222; border-radius: 6px; font: inherit; }
-.done { display: block; margin: 12px 0 0 auto; }
-.preview-caption { justify-content: space-between; gap: 12px; font-size: 14px; color: var(--muted); margin-top: 16px; }
-.watch { white-space: nowrap; }
-.watch span { font: 12px var(--mono); }
-@media (max-width: 940px) {
-  .desktop { padding: 26px; }
-  #timer-panel { padding-inline: 4%; gap: 22px; }
-  .dial { width: 210px; }
-  .digits.hours { font-size: 36px; }
-  .timer-actions { gap: 4px; }
-  #planner #start-timer { min-width: 88px; }
-  .timer-actions button { padding-inline: 8px; }
-}
-@media (max-width: 660px) {
-  .desktop { padding: 16px 10px; border-radius: 15px; }
-  #timer-panel, .lists { grid-template-columns: minmax(0, 1fr); }
-  #timer-panel { padding: 20px 6%; }
+.lists > div { padding: 12px; border-radius: 12px; background: #ffffff0a; border: 1px solid #ffffff10; margin-top: 12px; }
+.lists h3 { font-size: 13px; }
+.lists [data-name], .lists form { display: flex; gap: 10px; align-items: center; margin-top: 8px; overflow-wrap: anywhere; }
+#planner .lists [data-name] button { margin-left: auto; background: none; color: #bbb; font-size: 18px; padding: 0 4px; }
+.lists [data-name]::before { content: "◎"; color: #aaa; }
+#apps [data-name]::before { content: ""; width: 13px; height: 13px; border-radius: 4px; background: #32d74b; }
+.lists form { background: #ffffff0b; border: 1px solid #ffffff21; border-radius: 8px; padding: 8px; }
+.lists form:focus-within { border-color: #409cff; }
+.lists input { flex: 1; width: 0; border: 0; background: none; font: inherit; }
+#add-app { width: 100%; border: 0; text-align: center; margin-top: 10px; }
+.shield { text-align: center; overflow-wrap: anywhere; }
+.shield svg { width: 34px; color: #ff6961; }
+.shield strong, .shield span { display: block; margin: 10px 0; }
+.shield strong { font-size: 18px; }
+@media (max-width: 920px) {
+  #planner { width: calc(100% - 32px); }
+  .desktop { aspect-ratio: auto; padding-block: 24px; }
+  .dashboard, .dashboard.compact:has(#timer-panel:not([hidden])) { width: 94cqw; font-size: 12px; border-radius: 10px; }
+  .titlebar { line-height: 25px; }
+  .traffic { width: 9px; left: 12px; box-shadow: 15px 0 #ffbd44, 30px 0 #28c840; }
+  .toolbar { height: auto; padding: 5px 10px 10px; }
+  .toolbar button, .timer-actions button { border-radius: 5px; padding: 5px 7px; }
+  .segmented button { min-width: 68px; }
+  #timer-panel { grid-template-columns: repeat(2,minmax(0,1fr)); padding: 24px 12px; gap: 14px; }
+  #timer-panel:has(.music[hidden]) { grid-template-columns: minmax(0, 400px); }
+  .dial { --diameter: min(100%, 27cqw * var(--scale, 1)); }
   .clock { gap: 12px; }
-  .dial { width: 190px; }
-  .digits { font-size: 50px; }
-  .digits.hours { font-size: 33px; }
-  .views { padding-inline: 6px; justify-content: center; }
-  .views button { padding-inline: 8px; font-size: 12px; gap: 4px; }
-  .views button:last-child { margin: 0; }
-  .preview-caption { align-items: start; flex-direction: column; }
-  .plan { border-top: 1px solid #ffffff16; padding-top: 18px; }
-  .plan input { height: 32px; }
-  .timer-actions button { padding-inline: 7px; }
+  .preview-caption > span { width: 100%; }
 }
-@media (max-width: 380px) {
-  .views svg { display: none; }
-  .timer-actions { flex-wrap: wrap; justify-content: center; }
+@media (max-width: 720px) {
+  .desktop { padding-block: 14px; }
+  .toolbar { flex-wrap: wrap; justify-content: center; gap: 6px; }
+  .tools { flex-wrap: wrap; justify-content: center; gap: 2px; }
+  .tools button:has(> svg:only-child) { padding-inline: 6px; }
+  .tools .layout-button span { display: none; }
+  .segmented { margin: 0; border-radius: 7px; }
+  .segmented button { min-width: 0; }
+  #timer-panel, #timer-panel:has(.music[hidden]) { grid-template-columns: minmax(0, 1fr); padding: 20px 14px; gap: 26px; }
+  .dial { --diameter: min(100%, 190px * var(--scale, 1)); }
+  .clock, .music { width: min(100%, 400px); margin: auto; }
+
+  .phases button { padding: 5px 7px; }
+  .preview-caption { gap: 8px 15px; font-size: 13px; }
+  .preview-caption > span { flex-basis: 100%; }
+  .targets { max-width: 100%; }
 }
 @media (forced-colors: active) {
-  .plan input { appearance: auto; }
-  .timeline { display: none; }
+  .block-controls input, .plan input { appearance: auto; }
 }
-
-.simulation { min-height: 208px; padding-block: 18px; }
-.simulation p, .shield span { color: var(--subtle); margin-top: 0; }
-.targets { display: flex; flex-wrap: wrap; gap: 8px; }
-.simulation button { max-width: 100%; font-size: 13px; padding: 8px 12px; background: #454547; border-radius: 7px; overflow-wrap: anywhere; }
-.shield {
-  display: grid;
-  justify-items: center;
-  gap: 8px;
-  text-align: center;
-  background: #19191b;
-  border-radius: 12px;
-  padding: 16px;
-  overflow-wrap: anywhere;
-}
-.shield svg { width: 32px; fill: none; stroke: #ff6961; stroke-linecap: round; stroke-width: 2.5; }
-.shield strong { font-size: 17px; }
-.shield span { font-size: 13px; }
