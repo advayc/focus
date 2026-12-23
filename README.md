@@ -1,6 +1,6 @@
 # Focus
 
-Focus is a macOS menu bar app that blocks distracting websites and apps during timed focus sessions. Use a countdown or Pomodoro timer, organize sessions into groups, and review your focus time. Session history stays on your Mac.
+Focus is a macOS app that blocks distracting websites and apps during timed focus sessions. Use a countdown or Pomodoro timer, organize sessions into groups, and review your focus time. Session history stays on your Mac.
 
 [![Focus demo](media/focus-demo.gif)](media/focus-demo.mp4)
 
@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.s
 
 ## Get started
 
-1. Open Focus from the menu bar and select **Edit blocklist** to add websites and apps.
+1. Open Focus from the Dock or menu bar and select **Edit blocklist** to add websites and apps.
 2. Choose **Block** or **Pomodoro** and start a session. Focus needs administrator access to apply website blocks.
 3. Open **Statistics** to review your focus time. Focus Mode also has optional Spotify and Apple Music controls.
 

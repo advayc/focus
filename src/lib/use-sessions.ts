@@ -8,8 +8,9 @@ import type { Session } from "./model";
 
 async function trackerIsRunning(): Promise<boolean> {
   try {
-    const { stdout } = await run("/bin/launchctl", ["print", `gui/${process.getuid?.()}/local.focusledger.tracker`]);
-    return /state = running/.test(stdout);
+    // Finder and the Dock can launch Focus directly after a clean quit.
+    const { stdout } = await run("/usr/bin/lsappinfo", ["find", "bundleID=local.controltrack.tracker"]);
+    return stdout.includes("ASN:");
   } catch { return false; }
 }
 

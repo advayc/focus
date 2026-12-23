@@ -2101,9 +2101,43 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func installMainMenu() {
+        let bar = NSMenu()
+        func menu(_ title: String) -> NSMenu {
+            let submenu = NSMenu(title: title)
+            bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
+            return submenu
+        }
+        let app = menu("Focus")
+        app.addItem(withTitle: "About Focus", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide Focus", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit Focus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let edit = menu("Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let windows = menu("Window")
+        windows.addItem(withTitle: "Show Focus", action: #selector(showWindow), keyEquivalent: "").target = self
+        windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        NSApp.mainMenu = bar
+        NSApp.windowsMenu = windows
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
         if !isDemo {
+            NSApp.setActivationPolicy(.regular)
+            installMainMenu()
             BlockedAppEnforcer.shared.store = store
             store.onBlockedAppsChanged = { identifiers, end in
                 MainActor.assumeIsolated { BlockedAppEnforcer.shared.configure(identifiers: identifiers, end: end) }
@@ -2210,6 +2244,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func showWindow() {
         if window == nil { createDashboard() }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         setWindowVisible(true)
@@ -2217,7 +2252,24 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleWindow() {
         if let window, window.isVisible && window.isKeyWindow { window.close() } else { showWindow() }
     }
-    @objc func quit() { NSApp.terminate(nil) }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // App blocking depends on this process, even with the dashboard closed.
+        guard !isDemo, store.running || store.startingBlock || store.clearingBlock || pomodoro.cycle.isBreakRunning else {
+            return .terminateNow
+        }
+        // Never hold up logout, restart or shutdown.
+        if let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.typeCodeValue,
+           [kAEShutDown, kAERestart, kAEReallyLogOut].contains(reason) {
+            return .terminateNow
+        }
+        let alert = NSAlert()
+        alert.messageText = "A session is in progress"
+        alert.informativeText = "Focus needs to stay open to manage your timer and blocking. You can close the window and return from the Dock."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        return .terminateCancel
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     private func resizeWindow(large: Bool, showsSpotify: Bool, position: String, centerLyrics: Bool) {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
@@ -2422,7 +2474,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.contentView = nil
             self.window = nil
         }
-        NSApp.setActivationPolicy(.accessory)
     }
 }
 if CommandLine.arguments.contains("--self-test") {
@@ -2874,6 +2925,7 @@ if CommandLine.arguments.contains("--self-test") {
         }
     }
     let app = NSApplication.shared
+    if isPreview { app.setActivationPolicy(.accessory) }
     let delegate = Delegate()
     app.delegate = delegate
     app.run()
