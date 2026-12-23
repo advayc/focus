@@ -2270,6 +2270,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.runModal()
         return .terminateCancel
     }
+    func applicationWillTerminate(_ notification: Notification) {
+        if !isDemo { FocusInstall.finishLegacyUpgradeOnQuit() }
+    }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     private func resizeWindow(large: Bool, showsSpotify: Bool, position: String, centerLyrics: Bool) {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
@@ -2477,6 +2480,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 if CommandLine.arguments.contains("--self-test") {
+    try FocusInstall.selfTest()
     FocusShortcuts.selfTest()
     StatisticsReport.selfTest()
     FocusBlock.selfTest()

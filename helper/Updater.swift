@@ -178,8 +178,8 @@ enum FocusUpdate {
             throw FocusBlockError("The download does not match this Focus release.")
         }
         try verifyUpdate(app)
-        let installer = Bundle.main.url(forResource: "install-app", withExtension: "sh")
-            ?? app.appendingPathComponent("Contents/Resources/install-app.sh")
+        // The verified update owns its login policy and any installer migrations.
+        let installer = app.appendingPathComponent("Contents/Resources/install-app.sh")
         guard FileManager.default.isReadableFile(atPath: installer.path) else {
             throw FocusBlockError("Reinstall Focus from github.com/advayc/focus, then try updating again.")
         }
@@ -195,7 +195,7 @@ enum FocusUpdate {
         return true
     }
 
-    private static func verifyUpdate(_ app: URL) throws {
+    static func verifyUpdate(_ app: URL) throws {
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
         let current = signingTeam(at: Bundle.main.bundleURL).map(Trust.team) ?? .adHoc
         let update = signingTeam(at: app).map(Trust.team) ?? .adHoc
