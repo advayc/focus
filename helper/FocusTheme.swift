@@ -1,6 +1,13 @@
 import AppKit
 import SwiftUI
 
+let dashboardBackground = NSColor(name: nil) { appearance in
+    if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+        return NSColor(calibratedWhite: 0.14, alpha: 1)
+    }
+    return NSColor(calibratedWhite: 0.96, alpha: 1)
+}
+
 /// A named focus color. Built-in themes are fixed. Custom themes are stored on this Mac.
 struct FocusTheme: Codable, Equatable, Identifiable {
     var id: String
