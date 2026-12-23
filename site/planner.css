@@ -1,109 +1,202 @@
-#planner:not([hidden]) {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: clamp(48px, 8vw, 108px);
+#planner {
+  position: relative;
+  margin-bottom: clamp(48px, 6vw, 80px);
+  --blue: #409cff;
+  --teal: #44d8c0;
+  --indigo: #aa94ff;
+  --subtle: #bcbcc2;
+}
+.desktop {
+  background: #4563aa url(wallpaper.webp) center/cover;
+  padding: clamp(28px, 4vw, 54px);
+  border-radius: 18px;
+}
+.dashboard {
+  color-scheme: dark;
+  color: #fafafa;
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #2c2c2e;
+  border-radius: 14px;
+  box-shadow: 0 20px 40px #0004, 0 0 0 1px #12121280, inset 0 1px #ffffff40;
+}
+.dashboard :focus-visible { outline-color: #fff; outline-offset: 2px; }
+.titlebar {
+  position: relative;
+  font-weight: 600;
+  text-align: center;
+  padding: 11px 18px 7px;
+}
+.traffic, .preview-tag { position: absolute; top: 50%; transform: translateY(-50%); }
+.traffic {
+  left: 17px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ff6059;
+  box-shadow: 20px 0 #ffbd44, 40px 0 #28c840;
+}
+.preview-tag { right: 18px; font-size: 12px; font-weight: 400; color: var(--subtle); }
+.views, .views button, .preview-caption, .session-summary, .segmented, .timer-actions, .presets {
+  display: flex;
   align-items: center;
-  padding-block: clamp(48px, 7vw, 88px);
-  border-block: 1px solid var(--rule);
 }
-
-#planner p {
-  max-width: 42ch;
-  margin: 16px 0 32px;
-  color: var(--muted);
-}
-
-#planner .timeline {
-  display: flex;
-  height: 24px;
-  border-radius: 3px;
-  overflow: hidden;
-}
-
-#planner .timeline span,
-#planner .session-summary span::before {
-  background: var(--ink);
-}
-
-#planner .timeline span:nth-child(even),
-#planner .session-summary .break-time::before {
-  background: repeating-linear-gradient(120deg, #b9b8b1 0 3px, var(--paper) 3px 5px);
-}
-
-#planner .session-summary {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  margin-top: 12px;
-  font: 13px/1.5 var(--mono);
-}
-
-#planner .session-summary span::before {
-  content: "";
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  margin-right: 6px;
-  border-radius: 1px;
-}
-
-#planner .total-time { margin-left: auto; }
-
-#planner label {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
+.views { padding: 4px 16px 12px; gap: 4px; border-bottom: 1px solid #ffffff16; }
+.views button, .segmented button, .timer-actions button, .presets button,
+#blocklist-panel button {
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 13px;
   font-weight: 500;
 }
-
-#planner label span {
-  font: 15px var(--mono);
-  color: var(--ink);
+.views button { gap: 6px; color: #ddd; }
+.views button:last-child { margin-left: auto; }
+.views svg { width: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.7; }
+.dashboard button:hover:not(:disabled) { background-color: #ffffff14; }
+.views button[aria-pressed="true"], .segmented button[aria-pressed="true"] {
+  background: #555557;
+  color: white;
 }
-
-#planner input {
+.dashboard button:disabled, .dashboard select:disabled { cursor: default; }
+#timer-panel, .lists {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(28px, 4vw, 60px);
+}
+#timer-panel { align-items: center; padding: 26px 6% 32px; }
+.clock {
+  --accent: var(--blue);
+  display: grid;
+  justify-items: center;
+  gap: 18px;
+}
+.segmented { background: #1d1d1f; padding: 3px; border-radius: 9px; }
+.segmented button { padding: 4px 18px; }
+.segmented :disabled[aria-pressed="false"] { color: var(--subtle); }
+.dial {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  width: min(100%, 238px);
+  aspect-ratio: 1;
+  font-variant-numeric: tabular-nums;
+}
+.dial::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent) var(--remaining, 100%), #47474a 0);
+  mask: radial-gradient(closest-side, transparent calc(100% - 7px), black calc(100% - 6px));
+  pointer-events: none;
+}
+.phase { color: var(--accent); font-weight: 600; }
+.digits { font-weight: 500; font-size: 60px; letter-spacing: -.05em; }
+.digits.hours { font-size: 42px; }
+.group { display: flex; align-items: center; gap: 4px; }
+.group::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--group); }
+.group select {
+  cursor: pointer;
+  border: 0;
+  background: none;
+  color: white;
+  font: inherit;
+  font-size: 13px;
+  width: auto;
+}
+.timer-actions, .presets { gap: 8px; }
+.timer-actions button, .presets button, #blocklist-panel form button { background: #454547; }
+#planner #start-timer, #planner .done { background: #0873de; min-width: 110px; padding-block: 8px; }
+#planner #start-timer:hover, #planner .done:hover { background: #0963c1; }
+#planner #reset-timer { font-size: 20px; line-height: 1; }
+.dashboard h2 { font: 600 21px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: -.025em; }
+.plan fieldset { border: 0; padding: 0; margin: 18px 0; min-width: 0; }
+.plan fieldset:disabled { opacity: .7; }
+.plan label { display: flex; justify-content: space-between; }
+.plan label span { font-variant-numeric: tabular-nums; color: var(--subtle); }
+.plan input {
   display: block;
   width: 100%;
-  height: 36px;
+  height: 25px;
   margin: 0;
-  appearance: none;
   cursor: pointer;
-  background: linear-gradient(to right, var(--ink) var(--fill), var(--rule) var(--fill)) center / 100% 4px no-repeat;
-}
-
-#planner input + label { margin-top: 20px; }
-#planner input:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-#planner input::-webkit-slider-thumb {
   appearance: none;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--ink);
+  color: var(--blue);
+  background: linear-gradient(to right, currentColor var(--fill), #555559 var(--fill)) center / 100% 5px no-repeat;
 }
-
-#planner input::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
-  border: none;
-  border-radius: 50%;
-  background: var(--ink);
+.plan input:disabled { cursor: default; }
+#break-minutes { color: var(--teal); }
+#long-minutes { color: var(--indigo); }
+#work-rounds { color: #ffaf5c; }
+.plan input + label, .presets { margin-top: 8px; }
+.plan input::-webkit-slider-thumb { appearance: none; width: 15px; height: 15px; border-radius: 50%; background: white; }
+.plan input::-moz-range-thumb { width: 15px; height: 15px; border: none; border-radius: 50%; background: white; }
+.timeline { display: flex; height: 14px; gap: 2px; border-radius: 4px; overflow: hidden; }
+.timeline span { background: var(--blue); min-width: 2px; }
+.timeline span:nth-child(even) { background: var(--teal); }
+.timeline span:last-child:not(:first-child) { background: var(--indigo); }
+.session-summary { margin-top: 8px; gap: 4px 12px; font-size: 12px; color: var(--subtle); flex-wrap: wrap; }
+.total-time { margin-left: auto; color: white; font-weight: 500; }
+.edit-blocklist { margin-top: 12px; color: #7cbeff; font-size: 13px; }
+#blocklist-panel { padding: 24px 6% 30px; }
+#blocklist-panel p { color: var(--subtle); margin: 4px 0 20px; }
+.lists h3 { font-size: 14px; margin-bottom: 6px; }
+.lists label, .lists form { display: flex; gap: 10px; align-items: center; padding-block: 10px; }
+.lists label { border-top: 1px solid #ffffff16; cursor: pointer; overflow-wrap: anywhere; }
+.lists input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); flex-shrink: 0; }
+.lists input[type=text] { width: 0; flex: 1; min-width: 0; padding: 7px; border: 1px solid #ffffff30; background: #222; border-radius: 6px; font: inherit; }
+.done { display: block; margin: 12px 0 0 auto; }
+.preview-caption { justify-content: space-between; gap: 12px; font-size: 14px; color: var(--muted); margin-top: 16px; }
+.watch { white-space: nowrap; }
+.watch span { font: 12px var(--mono); }
+@media (max-width: 940px) {
+  .desktop { padding: 26px; }
+  #timer-panel { padding-inline: 4%; gap: 22px; }
+  .dial { width: 210px; }
+  .digits.hours { font-size: 36px; }
+  .timer-actions { gap: 4px; }
+  #planner #start-timer { min-width: 88px; }
+  .timer-actions button { padding-inline: 8px; }
 }
-
-@media (max-width: 960px) {
-  #planner .session-summary { font-size: 12px; gap: 8px 12px; }
+@media (max-width: 660px) {
+  .desktop { padding: 16px 10px; border-radius: 15px; }
+  #timer-panel, .lists { grid-template-columns: minmax(0, 1fr); }
+  #timer-panel { padding: 20px 6%; }
+  .clock { gap: 12px; }
+  .dial { width: 190px; }
+  .digits { font-size: 50px; }
+  .digits.hours { font-size: 33px; }
+  .views { padding-inline: 6px; justify-content: center; }
+  .views button { padding-inline: 8px; font-size: 12px; gap: 4px; }
+  .views button:last-child { margin: 0; }
+  .preview-caption { align-items: start; flex-direction: column; }
+  .plan { border-top: 1px solid #ffffff16; padding-top: 18px; }
+  .plan input { height: 32px; }
+  .timer-actions button { padding-inline: 7px; }
 }
-
-@media (max-width: 840px) {
-  #planner:not([hidden]) { grid-template-columns: 1fr; gap: 32px; }
-  #planner p { max-width: none; }
+@media (max-width: 380px) {
+  .views svg { display: none; }
+  .timer-actions { flex-wrap: wrap; justify-content: center; }
 }
-
-@media (max-width: 390px) {
-  #planner .total-time { flex-basis: 100%; }
-}
-
 @media (forced-colors: active) {
-  #planner input { appearance: auto; }
-  #planner .timeline { display: none; }
+  .plan input { appearance: auto; }
+  .timeline { display: none; }
 }
+
+.simulation { min-height: 208px; padding-block: 18px; }
+.simulation p, .shield span { color: var(--subtle); margin-top: 0; }
+.targets { display: flex; flex-wrap: wrap; gap: 8px; }
+.simulation button { max-width: 100%; font-size: 13px; padding: 8px 12px; background: #454547; border-radius: 7px; overflow-wrap: anywhere; }
+.shield {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  text-align: center;
+  background: #19191b;
+  border-radius: 12px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+.shield svg { width: 32px; fill: none; stroke: #ff6961; stroke-linecap: round; stroke-width: 2.5; }
+.shield strong { font-size: 17px; }
+.shield span { font-size: 13px; }

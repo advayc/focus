@@ -30,10 +30,10 @@ nav a:hover, footer a:hover { text-decoration: underline; }
   isolation: isolate;
   position: relative;
   text-align: center;
-  padding-block: clamp(42px, 5vw, 82px) clamp(54px, 5vw, 86px);
+  padding-block: clamp(30px, 3vw, 58px) clamp(48px, 4.5vw, 76px);
 }
 .intro canvas { position: absolute; inset: 0; width: 100%; height: 124%; z-index: -1; pointer-events: none; }
-h1, h2 { margin: 0; font: normal clamp(78px, 8.5vw, 122px)/1.05 Georgia, serif; letter-spacing: -.049em; }
+h1, h2 { margin: 0; font: normal clamp(78px, 8vw, 112px)/1.05 Georgia, serif; letter-spacing: -.049em; }
 h1 em { letter-spacing: -.065em; }
 h2 { font-size: clamp(40px, 4.5vw, 56px); letter-spacing: -.041em; }
 h3 { margin: 0; font-size: 19px; letter-spacing: -.02em; }
@@ -43,13 +43,14 @@ p { color: var(--muted); margin: 14px 0 20px; }
 .actions a { gap: 9px; padding: 13px 21px; border-radius: 999px; font-size: 15px; font-weight: 550; }
 .primary { background: var(--ink); color: white; }
 .primary:hover { background: #393937; }
-.watch { box-shadow: inset 0 0 0 1px #c9c8c3; background: var(--paper); }
-.watch span { font: 12px var(--mono); color: var(--muted); }
-.watch:hover { box-shadow: inset 0 0 0 1px var(--ink); }
+.try { box-shadow: inset 0 0 0 1px #c9c8c3; background: var(--paper); }
+.try span { font-size: 18px; line-height: 1; }
+.try:hover { box-shadow: inset 0 0 0 1px var(--ink); }
 small { display: block; color: var(--muted); font-size: 13px; margin-top: 16px; }
-small a { color: inherit; }
+[hidden] { display: none !important; }
 small span { margin: 0 4px; }
 figure { position: relative; margin-block: 0 clamp(48px, 6vw, 80px); }
+figure h2 { margin-bottom: 32px; }
 .player { position: relative; }
 video {
   display: block;
@@ -76,11 +77,10 @@ video {
 .chapters span { font: 12px var(--mono); color: var(--muted); margin-right: 10px; }
 .chapters button:hover, .chapters button[aria-current] { border-color: var(--ink); }
 figcaption { margin-top: 8px; color: var(--muted); font-size: 13px; }
-.install { display: grid; grid-template-columns: 2fr 3fr; gap: 10%; padding-block: clamp(48px, 7vw, 88px); }
+.install { border-block: 1px solid var(--rule); margin-bottom: clamp(48px, 6vw, 80px); display: grid; grid-template-columns: 2fr 3fr; gap: 10%; padding-block: clamp(48px, 7vw, 88px); }
 .install > div { min-width: 0; }
 .install p { margin-block: 10px 16px; }
 .install h2 + p { max-width: 34ch; margin-top: 16px; }
-.install p + h3 { margin-top: 32px; }
 .install p:last-child { margin-bottom: 0; }
 .command { display: flex; gap: 12px; align-items: center; background: #eeede8; border-radius: 8px; padding: 14px; }
 code { overflow-wrap: anywhere; font: 13px/1.6 var(--mono); }
@@ -95,7 +95,7 @@ footer .brand { font-size: 20px; }
 @media (max-width: 840px) {
   .shell, header.shell { width: min(100% - 40px, 640px); }
   .install { grid-template-columns: 1fr; gap: 36px; }
-  .intro { padding-block: 48px 68px; }
+  .intro { padding-block: 32px 60px; }
   h1 { font-size: clamp(45px, 13vw, 82px); }
   .intro p { margin: 18px auto 24px; }
   .chapters:not([hidden]) { grid-template-columns: repeat(3, 1fr); }
@@ -109,7 +109,6 @@ footer .brand { font-size: 20px; }
   .brand img { width: 24px; height: 24px; }
   .actions { gap: 8px; }
   .actions a { padding: 12px 15px; font-size: 14px; gap: 6px; }
-  .watch span { display: none; }
   .chapters button { font-size: 14px; }
   video { border-radius: 9px; }
 }
@@ -117,10 +116,8 @@ footer .brand { font-size: 20px; }
   nav { gap: 11px; }
   nav a[href="#demo"] { display: none; }
   .actions a { padding-inline: 10px; }
-  small span { display: none; }
-  small a { display: block; margin-top: 2px; }
 }
 @media (max-width: 350px) {
-  nav span, .watch svg { display: none; }
+  nav span, .try span { display: none; }
   .actions a { font-size: 13px; }
 }

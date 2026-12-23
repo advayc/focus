@@ -8,16 +8,21 @@
   <link rel="icon" type="image/png" href="icon.png">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="planner.css">
+  <link rel="stylesheet" href="statistics.css">
+  <link rel="stylesheet" href="logo.css">
+  <script defer src="logo.js"></script>
+  <script defer src="statistics.js"></script>
   <script defer src="waves.js"></script>
   <script defer src="planner.js"></script>
+  <script defer src="blocklist.js"></script>
   <script defer src="page.js"></script>
 </head>
 <body>
   <header class="shell">
     <a class="brand" href="#top"><img src="icon.png" alt="" width="32" height="32">Focus</a>
     <nav aria-label="Main">
-      <a href="#demo">Demo</a>
-      <a href="#planner" hidden>Planner</a>
+      <a href="#planner" hidden>Try Focus</a>
+      <a href="#demo">Video</a>
       <a href="#install">Install</a>
       <a href="https://github.com/advayc/focus">GitHub <span aria-hidden="true">↗</span></a>
     </nav>
@@ -29,24 +34,177 @@
         <h1 id="intro-heading">Focus <em>for</em> Mac</h1>
         <p>Block distracting sites and apps, set a timer, and track your focus time right on your Mac.</p>
         <div class="actions">
-          <a class="primary" href="https://github.com/advayc/focus/releases/latest/download/Focus.dmg">
-            <svg width="18" height="20" viewBox="0 0 20 23" fill="currentColor" aria-hidden="true">
-              <path d="M14.3 0c.2 2.6-1.9 5.2-4.6 5.1C9.6 2.7 11.6.3 14.3 0ZM19 8c-4.3 2.6-3.3 7.7.5 9.1-1.2 3.2-3.1 5.8-5.2 5.8-1.5 0-2.2-1-4.1-1-1.8 0-2.8 1-4.1 1C3.4 22.9 0 16.9 0 12.3c0-4.1 2.6-6.7 5.8-6.7 1.7 0 3.1 1.1 4.2 1.1 1.3 0 2.7-1.2 4.8-1.2 1.9 0 3.4 1.1 4.2 2.5Z"/>
+          <a class="primary" href="#install">
+            <svg width="20" height="20" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="1" y="3" width="20" height="16" rx="3"/><path d="m5 8 3 3-3 3m6 0h5"/>
             </svg>
-            Download for Mac
+            Install with Terminal
           </a>
-          <a class="watch" href="#demo">
-            <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
-              <circle cx="10" cy="10" r="8.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-              <path d="M8 6.5v7l5.5-3.5Z" fill="currentColor"/>
-            </svg>
-            Watch demo <span>0:45</span>
-          </a>
+          <a class="try" href="#planner" hidden>Try Focus <span aria-hidden="true">↓</span></a>
         </div>
-        <small>Free and open source <span>·</span> <a href="#install">First time opening Focus?</a></small>
+        <small>Free and open source <span>·</span> macOS 13 or later</small>
+      </div>
+    </section>
+    <section class="shell" id="planner" aria-label="Interactive Focus preview" hidden>
+      <div class="desktop">
+        <div class="dashboard">
+          <div class="titlebar">
+            <span class="traffic" aria-hidden="true"></span>
+            Focus
+            <span class="preview-tag">Preview</span>
+          </div>
+          <div class="views" role="group" aria-label="Preview screens">
+            <button aria-controls="timer-panel" aria-pressed="true">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="11" r="7"/><path d="M8 1h4m-2 3V1m0 10V7m5-1 2-2"/></svg>Timer
+            </button>
+            <button aria-controls="statistics-panel" aria-pressed="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 17v-6m6 6V3m6 14V7" stroke-width="3"/></svg>Statistics
+            </button>
+            <button aria-controls="blocklist-panel" aria-pressed="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M4 4l12 12"/></svg>Blocklist
+            </button>
+          </div>
+          <section id="timer-panel" aria-label="Timer">
+            <div class="clock">
+              <div class="segmented" role="group" aria-label="Timer mode">
+                <button aria-pressed="false">Block</button>
+                <button aria-pressed="true">Pomodoro</button>
+              </div>
+              <div class="dial">
+                <span class="phase" role="status">Focus</span>
+                <span class="digits" role="timer">25:00</span>
+                <label class="group">
+                  <select aria-label="Session group">
+                    <option>Mathematics</option>
+                    <option>Design</option>
+                    <option>Reading</option>
+                  </select>
+                </label>
+              </div>
+              <div class="timer-actions">
+                <button id="start-timer">Start Focus</button>
+                <button id="next-phase" hidden>Finish round</button>
+                <button id="reset-timer" aria-label="Reset preview timer" title="Reset timer" hidden>↺</button>
+              </div>
+            </div>
+            <div class="plan">
+              <h2>Plan a session</h2>
+              <div class="simulation" hidden>
+                <p>Choose a site or app to preview a block.</p>
+                <div class="targets" hidden></div>
+                <div class="shield" hidden>
+                  <svg aria-hidden="true" viewBox="0 0 32 32"><rect x="5" y="14" width="22" height="16" rx="4"/><path d="M10 14V9a6 6 0 0 1 12 0v5M16 20v4"/></svg>
+                  <strong></strong>
+                  <span></span>
+                  <button>Back to preview</button>
+                </div>
+              </div>
+              <fieldset>
+                <legend hidden>Durations</legend>
+                <div class="pomodoro-controls">
+                  <label for="work-minutes">Focus time <span></span></label>
+                  <input type="range" id="work-minutes" min="5" max="120" value="25">
+                  <label for="break-minutes">Short break <span></span></label>
+                  <input type="range" id="break-minutes" min="1" max="30" value="5">
+                  <label for="long-minutes">Long break <span></span></label>
+                  <input type="range" id="long-minutes" min="5" max="60" value="15">
+                  <label for="work-rounds">Rounds <span></span></label>
+                  <input type="range" id="work-rounds" min="2" max="8" value="4">
+                </div>
+                <div class="block-controls" hidden>
+                  <label for="block-minutes">Block length <span></span></label>
+                  <input type="range" id="block-minutes" min="5" max="1440" value="35">
+                  <div class="presets" role="group" aria-label="Block presets">
+                    <button data-length="15">15m</button>
+                    <button data-length="30">30m</button>
+                    <button data-length="60">1h</button>
+                    <button data-length="120">2h</button>
+                  </div>
+                </div>
+              </fieldset>
+              <div class="timeline" aria-hidden="true"></div>
+              <div class="session-summary" role="status" aria-atomic="true">
+                <span class="work-time"></span>
+                <span class="break-time"></span>
+                <strong class="total-time"></strong>
+              </div>
+              <button class="edit-blocklist"></button>
+            </div>
+          </section>
+          <section id="blocklist-panel" hidden aria-label="Blocklist">
+            <h2>Edit blocklist</h2>
+            <p>Choose what Focus would block during a session.</p>
+            <div class="lists">
+              <div>
+                <h3>Websites</h3>
+                <div id="websites"></div>
+                <form>
+                  <input type="text" placeholder="example.com" maxlength="80" autocapitalize="off" spellcheck="false" aria-label="Website domain" required>
+                  <button>Add</button>
+                </form>
+              </div>
+              <div>
+                <h3>Apps</h3>
+                <div id="apps"></div>
+              </div>
+            </div>
+            <button class="done">Done</button>
+          </section>
+          <section id="statistics-panel" aria-label="Statistics" hidden>
+            <div class="stats-layout">
+              <div class="stats-overview">
+                <h3>Weekly focus</h3>
+                <span class="stats-caption">Last 7 days · Example data</span>
+                <dl aria-label="Weekly totals">
+                  <div><dt>Focused</dt><dd></dd></div>
+                  <div><dt>Daily average</dt><dd></dd></div>
+                  <div><dt>Active days</dt><dd></dd></div>
+                  <div><dt>Blocks</dt><dd></dd></div>
+                  <div><dt>Longest block</dt><dd></dd></div>
+                </dl>
+                <div class="stats-groups" role="group" aria-label="Filter by group">
+                  <button type="button">All groups</button>
+                  <button type="button">Mathematics</button>
+                  <button type="button">Design</button>
+                  <button type="button">Reading</button>
+                </div>
+                <div class="stats-week" role="group" aria-label="Choose a day to see sessions"></div>
+              </div>
+              <div class="stats-detail">
+                <div class="stats-title">
+                  <h4>Sessions</h4>
+                  <button type="button" hidden>Show all days</button>
+                </div>
+                <span class="stats-caption" role="status"></span>
+                <ul aria-label="Focus sessions" tabindex="0"></ul>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+      <div class="preview-caption">
+        <span>Start a timer, try blocking an app, then check Statistics. Nothing is blocked on your Mac.</span>
+        <a class="watch" href="#demo">Watch the video <span>0:45</span></a>
+      </div>
+    </section>
+    <section class="shell install" id="install" aria-labelledby="install-heading">
+      <div>
+        <h2 id="install-heading">Install <em>Focus.</em></h2>
+        <p>For Apple silicon and Intel Macs running macOS 13 or later. Focus asks for administrator access to block websites.</p>
+        <a href="https://github.com/advayc/focus/blob/main/scripts/install.sh">Read the install script ↗</a>
+      </div>
+      <div>
+        <h3>Install with Terminal</h3>
+        <p>Open Terminal, paste the command below and press Return. Focus starts in your menu bar and opens at login.</p>
+        <div class="command">
+          <code id="install-script">curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash</code>
+          <button type="button" id="copy-install" hidden>Copy</button>
+        </div>
+        <p id="copy-status" role="status"></p>
       </div>
     </section>
     <figure class="shell" id="demo">
+      <h2>Watch the <em>walkthrough.</em></h2>
       <div class="player">
         <video controls playsinline preload="none" poster="poster.jpg?v=6" aria-label="Focus app walkthrough">
           <source src="focus-demo.mp4?v=6" type="video/mp4">
@@ -66,45 +224,6 @@
       </div>
       <figcaption>Music by Madvillain, “All Caps”</figcaption>
     </figure>
-    <section class="shell" id="planner" aria-labelledby="planner-heading" hidden>
-      <div>
-        <h2 id="planner-heading">Plan a <em>session.</em></h2>
-        <p>Try a Pomodoro cycle with short breaks between rounds and a 15-minute break at the end.</p>
-        <div class="timeline" aria-hidden="true"></div>
-        <div class="session-summary" role="status" aria-atomic="true">
-          <span class="work-time"></span>
-          <span class="break-time"></span>
-          <strong class="total-time"></strong>
-        </div>
-      </div>
-      <div class="planner-controls">
-        <label for="work-minutes">Focus time <span aria-hidden="true"></span></label>
-        <input type="range" id="work-minutes" min="5" max="120" value="25">
-        <label for="break-minutes">Short break <span aria-hidden="true"></span></label>
-        <input type="range" id="break-minutes" min="1" max="30" value="5">
-        <label for="work-rounds">Rounds <span aria-hidden="true"></span></label>
-        <input type="range" id="work-rounds" min="2" max="8" value="4">
-      </div>
-    </section>
-    <section class="shell install" id="install" aria-labelledby="install-heading">
-      <div>
-        <h2 id="install-heading">Install <em>Focus.</em></h2>
-        <p>For Apple silicon and Intel Macs running macOS 13 or later. Focus asks for administrator access to block websites.</p>
-        <a href="https://github.com/advayc/focus/releases/latest/download/Focus.dmg">Download Focus.dmg ↓</a>
-      </div>
-      <div>
-        <h3>First time opening Focus?</h3>
-        <p>Open <strong>Focus.dmg</strong> and drag Focus into Applications. Open it there once and it will start at login.</p>
-        <p>Apple hasn’t notarized this build. If macOS can’t verify the developer, check the <a href="https://github.com/advayc/focus/releases/latest">release notes and checksum</a>. If you trust the download, go to <strong>System Settings → Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong> for Focus. <a href="https://support.apple.com/en-us/102445">Apple’s guide</a> explains which warnings to look for.</p>
-        <h3>Install with Terminal</h3>
-        <p>Paste this command into Terminal and press Return.</p>
-        <div class="command">
-          <code id="install-script">curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash</code>
-          <button type="button" id="copy-install" hidden>Copy</button>
-        </div>
-        <p id="copy-status" role="status"></p>
-      </div>
-    </section>
   </main>
   <footer class="shell">
     <a class="brand" href="#top"><img src="icon.png" alt="" width="24" height="24">Focus</a>
