@@ -204,12 +204,15 @@ setupPlayer();
 const copyInstall = document.querySelector("#copy-install");
 const installScript = document.querySelector("#install-script");
 const copyStatus = document.querySelector("#copy-status");
-copyInstall.hidden = false;
-copyInstall.addEventListener("click", async () => {
+
+async function copyInstallCommand() {
+  copyStatus.textContent = "";
   try {
     await navigator.clipboard.writeText(installScript.textContent.trim());
     copyStatus.textContent = "Command copied.";
   } catch {
+    // Let the jump to #install finish before selecting the command.
+    await new Promise(requestAnimationFrame);
     const range = document.createRange();
     range.selectNodeContents(installScript);
     const selection = window.getSelection();
@@ -217,4 +220,8 @@ copyInstall.addEventListener("click", async () => {
     selection.addRange(range);
     copyStatus.textContent = "Command selected. Press Command-C to copy.";
   }
-});
+}
+
+copyInstall.hidden = false;
+copyInstall.addEventListener("click", copyInstallCommand);
+document.querySelector('.primary[href="#install"]').addEventListener("click", copyInstallCommand);
