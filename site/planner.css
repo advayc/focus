@@ -1,0 +1,109 @@
+#planner:not([hidden]) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: clamp(48px, 8vw, 108px);
+  align-items: center;
+  padding-block: clamp(48px, 7vw, 88px);
+  border-block: 1px solid var(--rule);
+}
+
+#planner p {
+  max-width: 42ch;
+  margin: 16px 0 32px;
+  color: var(--muted);
+}
+
+#planner .timeline {
+  display: flex;
+  height: 24px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+#planner .timeline span,
+#planner .session-summary span::before {
+  background: var(--ink);
+}
+
+#planner .timeline span:nth-child(even),
+#planner .session-summary .break-time::before {
+  background: repeating-linear-gradient(120deg, #b9b8b1 0 3px, var(--paper) 3px 5px);
+}
+
+#planner .session-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-top: 12px;
+  font: 13px/1.5 var(--mono);
+}
+
+#planner .session-summary span::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 1px;
+}
+
+#planner .total-time { margin-left: auto; }
+
+#planner label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-weight: 500;
+}
+
+#planner label span {
+  font: 15px var(--mono);
+  color: var(--ink);
+}
+
+#planner input {
+  display: block;
+  width: 100%;
+  height: 36px;
+  margin: 0;
+  appearance: none;
+  cursor: pointer;
+  background: linear-gradient(to right, var(--ink) var(--fill), var(--rule) var(--fill)) center / 100% 4px no-repeat;
+}
+
+#planner input + label { margin-top: 20px; }
+#planner input:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+#planner input::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+#planner input::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+@media (max-width: 960px) {
+  #planner .session-summary { font-size: 12px; gap: 8px 12px; }
+}
+
+@media (max-width: 840px) {
+  #planner:not([hidden]) { grid-template-columns: 1fr; gap: 32px; }
+  #planner p { max-width: none; }
+}
+
+@media (max-width: 390px) {
+  #planner .total-time { flex-basis: 100%; }
+}
+
+@media (forced-colors: active) {
+  #planner input { appearance: auto; }
+  #planner .timeline { display: none; }
+}

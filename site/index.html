@@ -3,113 +3,114 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Focus is a macOS menu bar app for timed work sessions, Pomodoro breaks, and blocking distractions.">
+  <meta name="description" content="Focus is a free, open-source Mac app for blocking distracting websites and apps, running Pomodoro timers, and tracking your focus time.">
   <title>Focus for Mac</title>
-  <link rel="icon" href="icon.png">
-  <style>
-    :root { color-scheme: light; --paper: #f7f6f2; --ink: #1e242c; --muted: #555e6a; --blue: #173f7a; }
-    * { box-sizing: border-box; }
-    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    ::selection { color: #15315c; background: #cddff8; }
-    a { color: var(--blue); text-underline-offset: .23em; }
-    a:hover { text-decoration-thickness: 2px; }
-    a:focus-visible { outline: 2px solid var(--blue); outline-offset: 5px; }
-    .shell { width: min(100% - 48px, 960px); margin-inline: auto; }
-    header, footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-block: 24px; }
-    header a, footer a { font-size: .9rem; }
-    .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; }
-    .brand img { width: 27px; height: 27px; object-fit: contain; }
-    .intro { max-width: 640px; padding-block: clamp(44px, 7vw, 90px) 38px; }
-    h1, h2 { margin: 0; letter-spacing: -.035em; line-height: 1.08; text-wrap: balance; }
-    h1 { font-family: Georgia, serif; font-size: clamp(3rem, 7.8vw, 5.5rem); font-weight: 400; }
-    h2 { font-size: clamp(1.6rem, 3vw, 2.1rem); }
-    .intro p { max-width: 50ch; margin: 16px 0 24px; font-size: clamp(1rem, 2.1vw, 1.2rem); color: var(--muted); }
-    .actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-    .download { display: inline-block; padding: .66rem 1rem; border-radius: 7px; background: var(--blue); color: white; font-weight: 600; text-decoration: none; }
-    .download:hover { background: #102f60; }
-    small { color: var(--muted); }
-    figure { margin: 0; }
-    video a { color: white; }
-    video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #24375e url(wallpaper.webp) center/cover; border-radius: 12px; }
-    figcaption { color: var(--muted); font-size: .875rem; margin-top: 8px; }
-    .install { display: grid; grid-template-columns: minmax(165px, 1fr) 2fr; gap: 24px; padding-block: 56px 36px; }
-    ol { margin: 0; padding-left: 1.25em; }
-    li + li { margin-top: .45em; }
-    .install p { color: var(--muted); margin: 14px 0 0; font-size: .9rem; max-width: 59ch; }
-    pre { margin: 14px 0 0; padding: 10px 12px; overflow-x: auto; background: #eceae4; border-radius: 8px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink); }
-    .install-command { display: flex; align-items: stretch; gap: 8px; margin-top: 14px; }
-    .install-command pre { flex: 1; min-width: 0; margin: 0; }
-    .install-command button { border: 1px solid #a7afbc; border-radius: 8px; padding: 0 12px; color: var(--blue); background: white; font: inherit; font-size: .875rem; font-weight: 600; white-space: nowrap; cursor: pointer; }
-    .install-command button:hover { background: #edf2f9; }
-    .install-command button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
-    #copy-status { min-height: 1.4em; margin-top: 6px; }
-    footer { color: var(--muted); font-size: .875rem; }
-    @media (max-width: 600px) {
-      .shell { width: calc(100% - 36px); }
-      .install { grid-template-columns: 1fr; gap: 14px; padding-top: 40px; }
-    }
-  </style>
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="planner.css">
+  <script defer src="waves.js"></script>
+  <script defer src="planner.js"></script>
+  <script defer src="page.js"></script>
 </head>
 <body>
   <header class="shell">
-    <span class="brand"><img src="icon.png" alt="">Focus</span>
-    <a href="https://github.com/advayc/focus">GitHub</a>
+    <a class="brand" href="#top"><img src="icon.png" alt="" width="32" height="32">Focus</a>
+    <nav aria-label="Main">
+      <a href="#demo">Demo</a>
+      <a href="#planner" hidden>Planner</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/advayc/focus">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
   </header>
-  <main class="shell">
+  <main>
     <section class="intro" aria-labelledby="intro-heading">
-      <h1 id="intro-heading">Focus for Mac</h1>
-      <p>Block distracting websites and apps while you work. Set a timer or run Pomodoro rounds, control Spotify, and see where your focus time went.</p>
-      <div class="actions">
-        <a class="download" href="https://github.com/advayc/focus/releases/latest/download/Focus.dmg">Download for Mac</a>
-        <small>macOS 13 or later · Apple silicon and Intel</small>
-        <a href="#install">First time opening Focus?</a>
+      <canvas aria-hidden="true"></canvas>
+      <div class="shell">
+        <h1 id="intro-heading">Focus <em>for</em> Mac</h1>
+        <p>Block distracting sites and apps, set a timer, and track your focus time right on your Mac.</p>
+        <div class="actions">
+          <a class="primary" href="https://github.com/advayc/focus/releases/latest/download/Focus.dmg">
+            <svg width="18" height="20" viewBox="0 0 20 23" fill="currentColor" aria-hidden="true">
+              <path d="M14.3 0c.2 2.6-1.9 5.2-4.6 5.1C9.6 2.7 11.6.3 14.3 0ZM19 8c-4.3 2.6-3.3 7.7.5 9.1-1.2 3.2-3.1 5.8-5.2 5.8-1.5 0-2.2-1-4.1-1-1.8 0-2.8 1-4.1 1C3.4 22.9 0 16.9 0 12.3c0-4.1 2.6-6.7 5.8-6.7 1.7 0 3.1 1.1 4.2 1.1 1.3 0 2.7-1.2 4.8-1.2 1.9 0 3.4 1.1 4.2 2.5Z"/>
+            </svg>
+            Download for Mac
+          </a>
+          <a class="watch" href="#demo">
+            <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+              <circle cx="10" cy="10" r="8.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M8 6.5v7l5.5-3.5Z" fill="currentColor"/>
+            </svg>
+            Watch demo <span>0:45</span>
+          </a>
+        </div>
+        <small>Free and open source <span>·</span> <a href="#install">First time opening Focus?</a></small>
       </div>
     </section>
-    <figure>
-      <video controls playsinline preload="none" poster="poster.jpg?v=6" aria-label="Focus app walkthrough">
-        <source src="focus-demo.mp4?v=6" type="video/mp4">
-        Your browser does not support embedded video.
-      </video>
-      <figcaption>Pomodoro, Spotify, Settings, website and app blocking, and weekly statistics. Music by MF DOOM.</figcaption>
+    <figure class="shell" id="demo">
+      <div class="player">
+        <video controls playsinline preload="none" poster="poster.jpg?v=6" aria-label="Focus app walkthrough">
+          <source src="focus-demo.mp4?v=6" type="video/mp4">
+          <a href="focus-demo.mp4">Download the Focus walkthrough</a>
+        </video>
+        <button type="button" class="play" hidden aria-label="Play the Focus walkthrough">
+          <svg width="24" height="26" viewBox="0 0 24 26" aria-hidden="true"><path fill="currentColor" d="M4 2Q4 0 6 1L23 12Q24 13 23 14L6 25Q4 26 4 24Z"/></svg>
+        </button>
+      </div>
+      <div class="chapters" role="group" aria-label="Play from chapter" hidden>
+        <button data-start="0"><span>00:00</span>Blocklist</button>
+        <button data-start="8"><span>00:08</span>Timer</button>
+        <button data-start="13"><span>00:13</span>Websites</button>
+        <button data-start="18"><span>00:18</span>Apps</button>
+        <button data-start="23"><span>00:23</span>Spotify</button>
+        <button data-start="39"><span>00:39</span>Statistics</button>
+      </div>
+      <figcaption>Music by Madvillain, “All Caps”</figcaption>
     </figure>
-    <section class="install" id="install" aria-labelledby="install-heading">
-      <h2 id="install-heading">Install Focus</h2>
+    <section class="shell" id="planner" aria-labelledby="planner-heading" hidden>
       <div>
-        <ol>
-          <li>Open <strong>Focus.dmg</strong> and drag Focus into Applications.</li>
-          <li>Open Focus from Applications. It appears in your menu bar and starts at login.</li>
-        </ol>
+        <h2 id="planner-heading">Plan a <em>session.</em></h2>
+        <p>Try a Pomodoro cycle with short breaks between rounds and a 15-minute break at the end.</p>
+        <div class="timeline" aria-hidden="true"></div>
+        <div class="session-summary" role="status" aria-atomic="true">
+          <span class="work-time"></span>
+          <span class="break-time"></span>
+          <strong class="total-time"></strong>
+        </div>
+      </div>
+      <div class="planner-controls">
+        <label for="work-minutes">Focus time <span aria-hidden="true"></span></label>
+        <input type="range" id="work-minutes" min="5" max="120" value="25">
+        <label for="break-minutes">Short break <span aria-hidden="true"></span></label>
+        <input type="range" id="break-minutes" min="1" max="30" value="5">
+        <label for="work-rounds">Rounds <span aria-hidden="true"></span></label>
+        <input type="range" id="work-rounds" min="2" max="8" value="4">
+      </div>
+    </section>
+    <section class="shell install" id="install" aria-labelledby="install-heading">
+      <div>
+        <h2 id="install-heading">Install <em>Focus.</em></h2>
+        <p>For Apple silicon and Intel Macs running macOS 13 or later. Focus asks for administrator access to block websites.</p>
+        <a href="https://github.com/advayc/focus/releases/latest/download/Focus.dmg">Download Focus.dmg ↓</a>
+      </div>
+      <div>
+        <h3>First time opening Focus?</h3>
+        <p>Open <strong>Focus.dmg</strong> and drag Focus into Applications. Open it there once and it will start at login.</p>
         <p>Apple hasn’t notarized this build. If macOS can’t verify the developer, check the <a href="https://github.com/advayc/focus/releases/latest">release notes and checksum</a>. If you trust the download, go to <strong>System Settings → Privacy &amp; Security</strong> and choose <strong>Open Anyway</strong> for Focus. <a href="https://support.apple.com/en-us/102445">Apple’s guide</a> explains which warnings to look for.</p>
-        <p>To install using Terminal, copy and run this command.</p>
-        <div class="install-command">
-          <pre><code id="install-script">curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash</code></pre>
-          <button type="button" id="copy-install" hidden>Copy command</button>
+        <h3>Install with Terminal</h3>
+        <p>Paste this command into Terminal and press Return.</p>
+        <div class="command">
+          <code id="install-script">curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash</code>
+          <button type="button" id="copy-install" hidden>Copy</button>
         </div>
         <p id="copy-status" role="status"></p>
       </div>
     </section>
   </main>
-  <footer class="shell"><span>Focus is open source.</span><a href="https://github.com/advayc/focus/releases">Releases</a></footer>
-  <script>
-    const copyInstall = document.getElementById("copy-install");
-    const installScript = document.getElementById("install-script");
-    const copyStatus = document.getElementById("copy-status");
-
-    copyInstall.hidden = false;
-    copyInstall.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(installScript.textContent.trim());
-        copyStatus.textContent = "Command copied.";
-      } catch {
-        const range = document.createRange();
-        range.selectNodeContents(installScript);
-        const selection = window.getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        copyStatus.textContent = "Command selected. Press Command-C to copy.";
-      }
-    });
-  </script>
+  <footer class="shell">
+    <a class="brand" href="#top"><img src="icon.png" alt="" width="24" height="24">Focus</a>
+    <a href="https://github.com/advayc/focus">Source code ↗</a>
+    <a href="https://github.com/advayc/focus/releases">Releases ↗</a>
+  </footer>
   <script>
     window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
   </script>
