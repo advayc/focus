@@ -49,10 +49,6 @@ enum OverlayGeometry {
         }
     }
 
-    static func windowAbove(_ index: Int, in windows: [NSDictionary]) -> Int? {
-        index > 0 ? windows[index - 1].object(forKey: kCGWindowNumber) as? Int : nil
-    }
-
     static func coverableWindow(_ window: NSDictionary) -> (CGWindowID, CGRect)? {
         guard (window.object(forKey: kCGWindowLayer) as? NSNumber)?.intValue == 0,
               let id = (window.object(forKey: kCGWindowNumber) as? NSNumber)?.uint32Value,
@@ -66,6 +62,49 @@ enum OverlayGeometry {
     static func frameDrifted(_ frame: NSRect, from good: NSRect) -> Bool {
         abs(frame.origin.x - good.origin.x) > 6 || abs(frame.origin.y - good.origin.y) > 6
             || abs(frame.width - good.width) > 6 || abs(frame.height - good.height) > 6
+    }
+}
+
+/// Window IDs are stable for the life of a window. Keep only IDs between checks,
+/// never window titles or bounds. Even tiny or transparent target windows can
+/// become coverable without changing their ID.
+private struct WindowOrder {
+    let ids: [CGWindowID]
+    let tracked: [CGWindowID]
+    let above: [CGWindowID: Int]
+
+    init?(_ windows: [NSDictionary], isTarget: (pid_t) -> Bool) {
+        var order: [CGWindowID] = []
+        var selected: [CGWindowID] = []
+        var above: [CGWindowID: Int] = [:]
+        var hasTarget = false
+        for window in windows {
+            guard let id = window[kCGWindowNumber] as? CGWindowID,
+                  let pid = window[kCGWindowOwnerPID] as? pid_t else { return nil }
+            let target = isTarget(pid)
+            if target || window[kCGWindowOwnerName] as? String == "Dock" {
+                selected.append(id)
+                if let previous = order.last { above[id] = Int(previous) }
+                hasTarget = hasTarget || target
+            }
+            order.append(id)
+        }
+        ids = order
+        // Without a target there is no cover to suspend for Mission Control.
+        tracked = hasTarget ? selected : []
+        self.above = above
+    }
+
+    func refresh() -> [NSDictionary]? {
+        guard !ids.isEmpty, FocusWindowOrderMatches(ids, ids.count) else { return nil }
+        if tracked.isEmpty { return [] }
+        guard let windows = FocusCopyWindowDetails(tracked, tracked.count) as? [NSDictionary],
+              windows.count == tracked.count else { return nil }
+        for (window, id) in zip(windows, tracked) {
+            guard window[kCGWindowNumber] as? CGWindowID == id,
+                  window[kCGWindowIsOnscreen] as? Bool == true else { return nil }
+        }
+        return windows
     }
 }
 
@@ -125,6 +164,7 @@ enum BlockedAppFeedback {
     private var timer: Timer?
     private let overview = OverviewWatch()
     private var overviewUntil: TimeInterval = 0
+    private var windowOrder: WindowOrder?
     private var placedFrames: [CGWindowID: NSRect] = [:]
 
     func configure(identifiers: Set<String>, end: Date?) {
@@ -197,6 +237,7 @@ enum BlockedAppFeedback {
             if app.processIdentifier > 0 { next[app.processIdentifier] = app }
         }
         guard force || next != targets else { return }
+        windowOrder = nil
         targets = next
         refresh(activated: activated)
     }
@@ -212,9 +253,18 @@ enum BlockedAppFeedback {
             scheduleRefresh()
             return
         }
-        // Keep the native dictionaries. Bridging every window's keys and values to Swift
-        // is expensive, especially on machines with many open windows.
-        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [NSDictionary] else {
+        let windows: [NSDictionary]
+        if let details = windowOrder?.refresh() {
+            windows = details
+        } else {
+            guard let all = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [NSDictionary] else {
+                scheduleRefresh()
+                return
+            }
+            windows = all
+            windowOrder = WindowOrder(all) { targets[$0] != nil }
+        }
+        if windows.isEmpty && panels.isEmpty {
             scheduleRefresh()
             return
         }
@@ -259,7 +309,14 @@ enum BlockedAppFeedback {
             // Stay directly above this window. Raising the cover for a Dock click paints it
             // over the taskbar even when the blocked app is in the background.
             if panel.level != .normal { panel.level = .normal }
-            if OverlayGeometry.windowAbove(index, in: windows) != panel.windowNumber {
+            // The filtered list omits unrelated windows between covers.
+            let above: Int?
+            if let windowOrder {
+                above = windowOrder.above[id]
+            } else {
+                above = index > 0 ? windows[index - 1][kCGWindowNumber] as? Int : nil
+            }
+            if above != panel.windowNumber {
                 panel.order(.above, relativeTo: Int(id))
                 panel.updateVisibility()
             }
@@ -322,6 +379,7 @@ enum BlockedAppFeedback {
 
     private func stop() {
         applicationObservation = nil
+        windowOrder = nil
         targets.removeAll()
         screensAsleep = false
         overviewUntil = 0
@@ -346,9 +404,16 @@ enum BlockedAppFeedback {
         precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0, foreground: true, visibleCover: false) == 0.18)
         precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0, foreground: false, visibleCover: true) == 0.18)
         precondition(refreshInterval(hasTargets: true, screensAsleep: false, overviewDelay: 0, foreground: false, visibleCover: false) == 1)
-        let windows: [NSDictionary] = [[kCGWindowNumber: 8], [kCGWindowNumber: 9]]
-        precondition(OverlayGeometry.windowAbove(0, in: windows) == nil)
-        precondition(OverlayGeometry.windowAbove(1, in: windows) == 8)
+        let windows: [NSDictionary] = [
+            [kCGWindowNumber: 7, kCGWindowOwnerPID: 10, kCGWindowOwnerName: "Dock"],
+            [kCGWindowNumber: 8, kCGWindowOwnerPID: 11],
+            [kCGWindowNumber: 9, kCGWindowOwnerPID: 12, kCGWindowAlpha: 0],
+        ]
+        let order = WindowOrder(windows) { $0 == 12 }!
+        precondition(order.ids == [7, 8, 9] && order.tracked == [7, 9])
+        precondition(order.above[7] == nil && order.above[9] == 8)
+        precondition(WindowOrder(windows) { _ in false }!.tracked.isEmpty)
+        precondition(WindowOrder([[:]]) { _ in true } == nil)
         precondition(!OverlayGeometry.overviewActive(windows))
         precondition(OverlayGeometry.overviewActive([[kCGWindowOwnerName: "Dock", kCGWindowBounds: ["Y": -1]]]))
         let bounds = CGRect(x: 100, y: 150, width: 300, height: 200)

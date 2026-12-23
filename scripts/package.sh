@@ -91,14 +91,14 @@ compile_helper() {
   local macos_target="$1"
   local output="$2"
   swiftc -target "$macos_target" -O -whole-module-optimization \
-    "$stage/sources"/*.swift -o "$output" "${swift_frameworks[@]}"
+    -import-objc-header "$stage/sources/WindowList.h" "$stage/sources"/*.swift -o "$output" "${swift_frameworks[@]}"
 }
 
 mkdir -p "$app_dir"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/focus-package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/sources" "$stage/bin"
-/bin/cp "$project_dir"/helper/*.swift "$stage/sources/"
+/bin/cp "$project_dir"/helper/*.swift "$project_dir/helper/WindowList.h" "$stage/sources/"
 
 echo "Building focus-block ($rust_native)…"
 build_blocker "$rust_native" "$stage/bin/focus-block-$arch"

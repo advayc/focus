@@ -335,6 +335,7 @@ final class PomodoroController: ObservableObject {
             if cycle.phase == .ready { startRound() }
             return
         }
+        guard cycle.phase == .focus else { return }
         let end = store.sessions.first.map { $0.actualEnd ?? min(now, $0.plannedEnd) } ?? now
         let current = settings
         var began = false

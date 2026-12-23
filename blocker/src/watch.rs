@@ -15,14 +15,17 @@ use std::time::{Duration, Instant};
 pub enum Kind {
     /// Hosts, pf.conf, the anchor, or their folders. These need a full check.
     System,
-    /// The session file or a pause/resume request. These need only the cheap checks.
+    /// The privileged session directory.
     Control,
+    /// The user's status directory also contains unrelated history and app files.
+    User,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Wake {
     pub system: bool,
     pub control: bool,
+    pub user: bool,
 }
 
 struct Watch {
@@ -102,7 +105,7 @@ impl Watcher {
                 unsafe { libc::close(fd) };
             }
         }
-        wanted.iter().all(|(path, kind)| *kind != Kind::Control || self.watches.contains_key(path))
+        wanted.iter().all(|(path, kind)| *kind == Kind::System || self.watches.contains_key(path))
     }
 
     #[cfg(test)]
@@ -135,7 +138,7 @@ impl Watcher {
                 }
             }
         }
-        if continuous && (wake.system || wake.control) {
+        if continuous && (wake.system || wake.control || wake.user) {
             let _ = self.apply(&[event(TIMER_ID, libc::EVFILT_TIMER, libc::EV_DELETE, 0, 0)]);
         }
         wake
@@ -165,12 +168,14 @@ impl Watcher {
             }
             let Some(watch) = self.watches.values().find(|watch| watch.fd as usize == item.ident) else { continue };
             file_event = true;
+            let replaced = item.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0;
             match watch.kind {
                 Kind::System => wake.system = true,
-                Kind::Control => wake.control = true,
+                Kind::User if !replaced => wake.user = true,
+                Kind::Control | Kind::User => wake.control = true,
             }
             // A replaced file keeps the old inode open. Reopen it on the next sync.
-            if item.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0 {
+            if replaced {
                 gone.push(watch.path.clone());
             }
         }
@@ -230,7 +235,7 @@ mod tests {
         let worker = std::thread::spawn(notify);
         let wake = watcher.wait(Duration::from_secs(3));
         worker.join().unwrap();
-        assert_eq!(wake, Wake { system: false, control: true });
+        assert_eq!(wake, Wake { control: true, ..Wake::default() });
     }
 
     #[test]
@@ -292,6 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn user_edits_are_distinct_from_session_edits_and_watch_loss() {
+        let dir = temp_dir("user-events");
+        let user = dir.join("user");
+        fs::create_dir(&user).unwrap();
+        let mut watcher = Watcher::new().unwrap();
+        let paths = [(dir.clone(), Kind::Control), (user.clone(), Kind::User)];
+        assert!(watcher.sync(&paths));
+        fs::write(user.join("sessions.json"), "history").unwrap();
+        assert_eq!(watcher.wait(Duration::from_secs(2)), Wake { user: true, ..Wake::default() });
+        fs::write(user.join("block-hold"), "pause").unwrap();
+        fs::write(dir.join("session.json"), "new").unwrap();
+        let wake = watcher.wait(Duration::from_secs(2));
+        assert!(wake.control && wake.user);
+        fs::remove_dir_all(&user).unwrap();
+        assert!(watcher.wait(Duration::from_secs(2)).control);
+        assert!(!watcher.sync(&paths));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn control_events_are_separate_and_the_timer_fires() {
         let dir = temp_dir("control");
         let mut watcher = Watcher::new().unwrap();
@@ -303,7 +328,7 @@ mod tests {
         });
         let wake = watcher.wait(Duration::from_secs(30));
         writer.join().unwrap();
-        assert_eq!(wake, Wake { system: false, control: true });
+        assert_eq!(wake, Wake { control: true, ..Wake::default() });
         let started = Instant::now();
         assert_eq!(watcher.wait(Duration::from_secs(1)), Wake::default());
         assert!(started.elapsed() >= Duration::from_millis(900) && started.elapsed() < Duration::from_secs(3));

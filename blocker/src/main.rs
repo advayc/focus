@@ -267,10 +267,25 @@ type Refresh = (Blocklist, Result<Plan, String>);
 #[derive(Default)]
 struct DaemonState {
     last_verify: u64,
+    user_files: Option<UserFiles>,
     // The persisted timestamp and the last refresh attempt for that plan.
     // Avoid rewriting the entire session just to advance a timestamp.
     last_refresh: Option<(u64, u64)>,
     pending: Option<mpsc::Receiver<Refresh>>,
+}
+
+/// Keep only the small public status between passes, not the DNS answers and PF rules.
+struct UserFiles {
+    status: PathBuf,
+    uid: u32,
+    expected: String,
+}
+
+impl UserFiles {
+    fn unchanged(&self) -> bool {
+        matches!(fs::symlink_metadata(self.status.with_file_name("block-hold")), Err(e) if e.kind() == ErrorKind::NotFound)
+            && read_user_file(&self.status, self.uid, self.expected.len()).as_deref() == Some(&self.expected)
+    }
 }
 
 impl DaemonState {
@@ -342,7 +357,7 @@ impl Session {
 fn watch_paths(session: &Session) -> Vec<(PathBuf, Kind)> {
     let mut paths = vec![(Path::new(SESSION_PATH).parent().unwrap_or(Path::new("/")).to_path_buf(), Kind::Control)];
     if let Some(folder) = Path::new(&session.status_path).parent() {
-        paths.push((folder.to_path_buf(), Kind::Control));
+        paths.push((folder.to_path_buf(), Kind::User));
     }
     if network_block(session) {
         let mut system = vec![PathBuf::from(HOSTS_FILE), PathBuf::from(PF_CONF), PathBuf::from(ANCHOR_FILE)];
@@ -369,13 +384,25 @@ fn daemon() -> Result<(), String> {
                 now_secs() + RETRY_SECS
             }
         };
-        let woke = watcher.wait(Duration::from_secs(wake_at.saturating_sub(now_secs())));
+        let woke = loop {
+            let wake = watcher.wait(Duration::from_secs(wake_at.saturating_sub(now_secs())));
+            // An archive save or our own status write need not lock and decode the
+            // entire block. Never skip a simultaneous session, DNS or system event.
+            if wake.user && !wake.control && !wake.system
+                && state.user_files.as_ref().is_some_and(UserFiles::unchanged)
+                && now_secs() < wake_at
+            {
+                continue;
+            }
+            break wake;
+        };
         // A control event can coincide with a timer. In that case both need servicing.
-        verify = woke.system || !woke.control || now_secs() >= wake_at;
+        verify = woke.system || !(woke.control || woke.user) || now_secs() >= wake_at;
     }
 }
 
 fn daemon_pass(state: &mut DaemonState, watcher: &mut Watcher, verify: bool) -> Result<Option<u64>, String> {
+    state.user_files = None;
     let _lock = Lock::acquire()?;
     let Some(mut session) = read_session()? else { return Ok(None) };
     let paths = watch_paths(&session);
@@ -430,8 +457,10 @@ fn daemon_pass(state: &mut DaemonState, watcher: &mut Watcher, verify: bool) -> 
         write_session(&session)?;
     }
     state.last_refresh = Some((session.resolved_at, checked));
-    write_status(&session, true)?;
-    if !watching_controls {
+    let expected = write_status(&session, true)?;
+    if watching_controls {
+        state.user_files = Some(UserFiles { status: session.status_path.clone().into(), uid: session.uid, expected });
+    } else {
         // The status write can recreate a deleted user directory.
         watcher.sync(&paths);
     }
@@ -744,13 +773,13 @@ fn status_for(session: &Session, running: bool) -> StatusFile<'_> {
     }
 }
 
-fn write_status(session: &Session, running: bool) -> Result<(), String> {
+fn write_status(session: &Session, running: bool) -> Result<String, String> {
     let status = status_for(session, running);
     let path = Path::new(&session.status_path);
     let text = serde_json::to_string(&status).map_err(|error| error.to_string())?;
     // Unchanged daemon refreshes should not churn the status file or wake the app.
     if read_user_file(path, session.uid, text.len()).as_deref() == Some(text.as_str()) {
-        return Ok(());
+        return Ok(text);
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
@@ -758,7 +787,7 @@ fn write_status(session: &Session, running: bool) -> Result<(), String> {
     atomic_write(path, &text)?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
     let _ = chown(path, Some(session.uid), Some(session.gid));
-    Ok(())
+    Ok(text)
 }
 
 fn read_request(args: &[String]) -> Result<Request, String> {
@@ -934,6 +963,29 @@ mod tests {
     }
 
     #[test]
+    fn history_writes_can_skip_the_plan_but_holds_and_damaged_status_cannot() {
+        let dir = env::temp_dir().join(format!("focus-controls-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("block-status.json");
+        let mut session = sample_session();
+        session.status_path = status.to_string_lossy().into_owned();
+        session.uid = unsafe { libc::getuid() };
+        session.gid = unsafe { libc::getgid() };
+        let expected = write_status(&session, true).unwrap();
+        let files = UserFiles { status: status.clone(), uid: session.uid, expected };
+        fs::write(dir.join("sessions.json"), "history").unwrap();
+        assert!(files.unchanged());
+        fs::write(dir.join("block-hold"), "pause").unwrap();
+        assert!(!files.unchanged());
+        fs::remove_file(dir.join("block-hold")).unwrap();
+        fs::write(&status, "bad").unwrap();
+        assert!(!files.unchanged());
+        fs::remove_file(&status).unwrap();
+        assert!(!files.unchanged());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_stored_plan_round_trips() {
         let mut session = sample_session();
         session.plan = Some(plan(&session.clone().into_list(), &|_| vec!["203.0.113.10".into()]).unwrap());
@@ -949,7 +1001,7 @@ mod tests {
         let mut session = sample_session();
         let paths = watch_paths(&session);
         assert!(paths.contains(&(PathBuf::from("/Library/Application Support/Focus"), Kind::Control)));
-        assert!(paths.contains(&(PathBuf::from("/Users/test/Library/Application Support/Focus Ledger"), Kind::Control)));
+        assert!(paths.contains(&(PathBuf::from("/Users/test/Library/Application Support/Focus Ledger"), Kind::User)));
         for path in ["/etc", "/etc/hosts", "/etc/pf.conf", "/etc/pf.anchors", "/etc/pf.anchors/local.focus"] {
             assert!(paths.contains(&(PathBuf::from(path), Kind::System)), "{path}");
         }
@@ -958,6 +1010,6 @@ mod tests {
         session.apps = vec!["com.example.App".into()];
         assert!(network_block(&session), "a packet filter token still needs cleanup");
         session.pf_token = None;
-        assert!(watch_paths(&session).iter().all(|(_, kind)| *kind == Kind::Control));
+        assert!(watch_paths(&session).iter().all(|(_, kind)| *kind != Kind::System));
     }
 }

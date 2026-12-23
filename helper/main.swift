@@ -44,7 +44,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let pomodoro: PomodoroController
     let isDemo: Bool
     let previewTimer: Bool
-    let windowState = DashboardWindowState()
+    private lazy var windowState = DashboardWindowState()
     var window: NSWindow!
     private var largeWindow = false
     private var spotifyWindow = false
@@ -530,9 +530,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 closedFrame = window.frame
             }
+            if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
+            shortcutMonitor = nil
             windowState.resize = nil
+            windowState.updateChrome = nil
             window.contentView = nil
             self.window = nil
+            store.releaseHistoryCaches()
         }
     }
 }
