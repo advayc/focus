@@ -52,7 +52,8 @@ struct StatisticsSummary {
     let blocks: Int
     let longestBlock: TimeInterval
 
-    init(sessions: [Session], from start: Date, to end: Date, now: Date, calendar: Calendar = .current) {
+    init(sessions: [Session], from start: Date, to end: Date, now: Date, calendar: Calendar = .current,
+         knownActiveDays: Int? = nil) {
         let today = calendar.startOfDay(for: now)
         days = max(1, (calendar.dateComponents([.day], from: calendar.startOfDay(for: start), to: today).day ?? 0) + 1)
         var total: TimeInterval = 0
@@ -61,7 +62,7 @@ struct StatisticsSummary {
         var blocks = 0
         var longest: TimeInterval = 0
         for session in sessions {
-            let stop = session.actualEnd ?? min(now, session.plannedEnd)
+            let stop = session.end(at: now)
             let overlapStart = max(start, session.start)
             let overlapEnd = min(end, stop)
             let seconds = overlapEnd.timeIntervalSince(overlapStart)
@@ -69,6 +70,7 @@ struct StatisticsSummary {
             total += seconds
             blocks += 1
             longest = max(longest, seconds)
+            if knownActiveDays != nil { continue }
             // Most adjacent sessions share a day. Only ask Calendar for new boundaries
             // on a day change, including when a block spans midnight.
             if let lastDay, overlapStart >= lastDay.start, overlapEnd <= lastDay.end { continue }
@@ -81,13 +83,13 @@ struct StatisticsSummary {
             }
         }
         self.total = total
-        self.activeDays = activeDays.count
+        self.activeDays = knownActiveDays ?? activeDays.count
         self.blocks = blocks
         self.longestBlock = longest
     }
 }
 
-/// Build the chart and weekly calendar together. Only a visible week needs sorted session rows.
+/// The chart, sidebar and summary share the sessions in the selected date range.
 struct StatisticsReport {
     struct Period: Identifiable {
         let bucket: StatisticsBucket
@@ -97,7 +99,12 @@ struct StatisticsReport {
         var total: TimeInterval { totals.values.reduce(0, +) }
     }
 
+    let groups: [String]
+    let sessions: [Session]
+    let hasOpenSession: Bool
     let periods: [Period]
+    var first: StatisticsBucket { periods[0].bucket }
+    var last: StatisticsBucket { periods[periods.count - 1].bucket }
     let totals: [String: TimeInterval]
     let summary: StatisticsSummary
 
@@ -107,11 +114,19 @@ struct StatisticsReport {
         var periods = buckets.map { Period(bucket: $0) }
         var totals: [String: TimeInterval] = [:]
         var names = GroupNames(groups)
+        var visible: [Session] = []
+        var hasOpenSession = false
+        var bucketIndex = buckets.count - 1
         for session in sessions {
-            let stop = session.actualEnd ?? min(now, session.plannedEnd)
-            guard stop > start, session.start < end,
-                  var index = buckets.firstIndex(where: { session.start < $0.end }) else { continue }
+            if session.actualEnd == nil { hasOpenSession = true }
+            let stop = session.end(at: now)
+            guard stop > start, session.start < end else { continue }
+            visible.append(session)
             let group = names.resolve(session.name)
+            // Adjacent sessions usually share a bucket. Imported histories can be unordered.
+            while bucketIndex > 0 && session.start < buckets[bucketIndex].start { bucketIndex -= 1 }
+            while session.start >= buckets[bucketIndex].end { bucketIndex += 1 }
+            var index = bucketIndex
             // Use calendar boundaries, including short and long days at daylight saving changes.
             while index < buckets.count && buckets[index].start < stop {
                 let bucket = buckets[index]
@@ -127,16 +142,23 @@ struct StatisticsReport {
         if range == .week {
             for i in periods.indices { periods[i].entries.sort { $0.start < $1.start } }
         }
+        self.groups = groups
+        self.hasOpenSession = hasOpenSession
+        visible.sort { $0.start > $1.start }
+        self.sessions = visible
         self.periods = periods
         self.totals = totals
-        summary = StatisticsSummary(sessions: sessions, from: start, to: end, now: now, calendar: calendar)
+        // Week and month charts already have one bucket per local day.
+        let activeDays = range == .year ? nil : periods.filter { !$0.totals.isEmpty }.count
+        summary = StatisticsSummary(sessions: visible, from: start, to: end, now: now,
+                                    calendar: calendar, knownActiveDays: activeDays)
     }
 
     static func allTimeTotals(sessions: [Session], groups: [String], now: Date) -> [String: TimeInterval] {
         var names = GroupNames(groups)
         var totals: [String: TimeInterval] = [:]
         for session in sessions {
-            let stop = session.actualEnd ?? min(now, session.plannedEnd)
+            let stop = session.end(at: now)
             totals[names.resolve(session.name), default: 0] += max(0, stop.timeIntervalSince(session.start))
         }
         return totals

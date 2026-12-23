@@ -17,6 +17,39 @@ private extension Store {
     }
 }
 
+private func testHistoryUpdates(at archiveURL: URL) throws {
+    let store = Store(archiveURL: archiveURL, startTimer: false)
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/Toronto")!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 11, day: 1))!
+    let now = start.addingTimeInterval(7200)
+    let tomorrow = calendar.date(byAdding: .day, value: 1, to: start)!
+    func week(_ date: Date) -> StatisticsReport {
+        store.statistics(range: .week, now: date, calendar: calendar)
+    }
+
+    let first = Session(name: "Café", start: start, plannedEnd: now, actualEnd: now)
+    let second = Session(name: "CAFE", start: now, plannedEnd: tomorrow, actualEnd: tomorrow)
+    store.sessions = [first, second]
+    precondition(week(now).sessions.map(\.id) == [second.id, first.id])
+    precondition(week(tomorrow).last.start == tomorrow)
+    precondition(week(tomorrow).periods[5].total == 25 * 3600)
+    precondition(store.statistics(range: .year, now: tomorrow, calendar: calendar).periods.count == 12)
+    store.storedGroups = ["CAFE"]
+    precondition(week(now).totals["CAFE"] == 25 * 3600)
+
+    var updates = 0
+    let subscription = store.$sessions.dropFirst().sink { _ in updates += 1 }
+    defer { subscription.cancel() }
+    try store.renameGroup("cafe", to: "Study")
+    precondition(updates == 1 && week(now).totals == ["Study": 25 * 3600])
+    try store.deleteGroup("Study")
+    precondition(updates == 2 && week(now).totals == ["Focus session": 25 * 3600])
+    store.sessions = [Session(name: "Live", start: start, plannedEnd: tomorrow)]
+    precondition(week(now).summary.total == 7200)
+    precondition(week(now.addingTimeInterval(30)).summary.total == 7230)
+}
+
 func runSelfTests() throws {
     try FocusInstall.selfTest()
     FocusShortcuts.selfTest()
@@ -165,6 +198,7 @@ func runSelfTests() throws {
     precondition(FocusCalendarExport.events(sessions: ranged, from: parsedDay, to: parsedDay, now: exportNow, calendar: utc).count == 3)
 
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
+    try testHistoryUpdates(at: path.deletingLastPathComponent().appendingPathComponent("history.json"))
     let s = Store(archiveURL: path, startTimer: false)
     let start = Date(timeIntervalSince1970: 1800000000); let end = start.addingTimeInterval(3600)
     let calendar = Calendar.current

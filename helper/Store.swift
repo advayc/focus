@@ -9,7 +9,12 @@ struct Session: Codable, Identifiable {
     var plannedEnd: Date
     var actualEnd: Date?
     var estimatedStart: Bool = false
+
+    func end(at now: Date) -> Date {
+        actualEnd ?? min(now, plannedEnd)
+    }
 }
+
 struct Archive: Codable {
     var sessions: [Session] = []
     var nextName: String = ""
@@ -49,9 +54,9 @@ func validatedGroupName(_ input: String) throws -> String {
 }
 
 final class Store: ObservableObject {
-    @Published var sessions: [Session] = [] { didSet { cachedGroups = nil } }
+    @Published var sessions: [Session] = [] { didSet { invalidateHistory() } }
     @Published var nextName = ""
-    @Published var storedGroups: [String] = [] { didSet { cachedGroups = nil } }
+    @Published var storedGroups: [String] = [] { didSet { invalidateHistory() } }
     @Published var groupColors: [String: Int] = [:]
     @Published var customColors: [String: String] = [:]
     private var importedGroupFiles: Set<String> = []
@@ -81,6 +86,7 @@ final class Store: ObservableObject {
     private var monitoring = false
     private var archiveHealthy = true
     private var cachedGroups: [String]?
+    private var cachedReport: (range: StatisticsRange, date: Date, calendar: Calendar, locale: Locale, report: StatisticsReport)?
     private var lastStatus: (revision: FileRevision?, block: BlockState?)?
     private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?, paused: Bool, remaining: TimeInterval?)?
     var onSessionStarted: ((UUID) -> Void)?
@@ -444,9 +450,12 @@ final class Store: ObservableObject {
             if status != "Ready for your next block" { status = "Ready for your next block" }
             var ended: Session?
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
-                if block.running, let end = block.end { sessions[i].plannedEnd = end }
-                sessions[i].actualEnd = max(sessions[i].start, min(now, sessions[i].plannedEnd)); save()
-                ended = sessions[i]
+                var completed = sessions[i]
+                if block.running, let end = block.end { completed.plannedEnd = end }
+                completed.actualEnd = max(completed.start, min(now, completed.plannedEnd))
+                sessions[i] = completed
+                save()
+                ended = completed
             }
             if let ended { onSessionEnded?(ended) }
         }
@@ -498,10 +507,10 @@ final class Store: ObservableObject {
         if !sameGroup(name, "Focus session"), !storedGroups.contains(where: { sameGroup($0, name) }) {
             storedGroups.append(name)
         }
-        var closed = current
-        closed.actualEnd = now
-        sessions[index] = closed
-        sessions.insert(Session(name: name, start: now, plannedEnd: newEnd), at: 0)
+        var updated = sessions
+        updated[index].actualEnd = now
+        updated.insert(Session(name: name, start: now, plannedEnd: newEnd), at: 0)
+        sessions = updated
         nextName = sameGroup(name, "Focus session") ? "Focus session" : name
         if !save() {
             sessions = previousSessions
@@ -525,6 +534,27 @@ final class Store: ObservableObject {
             importedGroupFiles = oldImported
         }
     }
+
+    private func invalidateHistory() {
+        cachedGroups = nil
+        cachedReport = nil
+    }
+
+    /// Selection, filtering and resizing can redraw the same report many times.
+    /// Cache just the last completed report. Open sessions still follow the live clock.
+    func statistics(range: StatisticsRange, now: Date, calendar: Calendar = .current) -> StatisticsReport {
+        if let cachedReport, cachedReport.range == range, cachedReport.calendar == calendar,
+           cachedReport.locale == .current, calendar.isDate(cachedReport.date, inSameDayAs: now) {
+            return cachedReport.report
+        }
+        let report = StatisticsReport(sessions: sessions, groups: groups() + ["Focus session"],
+                                      range: range, now: now, calendar: calendar)
+        if !report.hasOpenSession {
+            cachedReport = (range, now, calendar, .current, report)
+        }
+        return report
+    }
+
     func groups() -> [String] {
         if let cachedGroups { return cachedGroups }
         var seen = Set<String>()
@@ -562,6 +592,19 @@ final class Store: ObservableObject {
             throw groupError("Could not save the group. Try again.")
         }
     }
+
+    /// Edit a local copy so SwiftUI receives one history update for the entire group.
+    private func reassignSessions(from oldName: String, to newName: String) {
+        var updated = sessions
+        var changed = false
+        for index in updated.indices where sameGroup(updated[index].name, oldName) {
+            updated[index].name = newName
+            changed = true
+        }
+        if changed { sessions = updated }
+        if sameGroup(nextName, oldName) { nextName = newName }
+    }
+
     func renameGroup(_ oldInput: String, to newInput: String, color: Color? = nil) throws {
         let oldName = try validatedGroupName(oldInput)
         let newName = try validatedGroupName(newInput)
@@ -579,8 +622,7 @@ final class Store: ObservableObject {
         if let hex { customColors[newName] = hex }
         storedGroups.removeAll { sameGroup($0, oldName) }
         storedGroups.append(newName)
-        for index in sessions.indices where sameGroup(sessions[index].name, oldName) { sessions[index].name = newName }
-        if sameGroup(nextName, oldName) { nextName = newName }
+        reassignSessions(from: oldName, to: newName)
         if !save() {
             storedGroups = previousGroups; sessions = previousSessions; nextName = previousNextName; groupColors = previousColors; customColors = previousCustomColors
             throw groupError("Could not save the group. Try again.")
@@ -622,8 +664,7 @@ final class Store: ObservableObject {
         guard groups().contains(where: { sameGroup($0, name) }) else { throw groupError("That group no longer exists.") }
         let previousGroups = storedGroups, previousSessions = sessions, previousNextName = nextName
         storedGroups.removeAll { sameGroup($0, name) }
-        for index in sessions.indices where sameGroup(sessions[index].name, name) { sessions[index].name = "Focus session" }
-        if sameGroup(nextName, name) { nextName = "Focus session" }
+        reassignSessions(from: name, to: "Focus session")
         if !save() {
             storedGroups = previousGroups; sessions = previousSessions; nextName = previousNextName
             throw groupError("Could not delete the group. Try again.")
