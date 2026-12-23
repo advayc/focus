@@ -1,11 +1,10 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { promisify } from "node:util";
 import { blockHold, normalizeName, readSession, uniqueGroups, type Session } from "./model";
 import { fileSignature, waitForFile } from "./watch";
+import { startTracker } from "./tracker";
 
 export const root = path.join(os.homedir(), "Library", "Application Support", "Focus Ledger");
 const archivePath = path.join(root, "sessions.json");
@@ -54,7 +53,7 @@ export async function pausedRemaining(): Promise<number | null> {
   catch { return null; }
 }
 
-export async function groups(history?: Session[]): Promise<string[]> {
+export async function groups(): Promise<string[]> {
   const archive = await readArchive();
   const legacy: string[] = [];
   let files: string[];
@@ -71,7 +70,7 @@ export async function groups(history?: Session[]): Promise<string[]> {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  return uniqueGroups([...archive.groupNames, ...legacy, ...(history ?? archive.sessions).map((session) => session.name)]);
+  return uniqueGroups([...archive.groupNames, ...legacy, ...archive.sessions.map((session) => session.name)]);
 }
 
 export function validateName(input: string): string {
@@ -109,7 +108,8 @@ async function sendCommand(command: Record<string, unknown>): Promise<void> {
 
 export async function addGroup(input: string): Promise<{ name: string; existing: boolean }> {
   const name = validateName(input);
-  const existing = (await groups()).find((item) => normalizeName(item) === normalizeName(name));
+  const key = normalizeName(name);
+  const existing = (await groups()).find((item) => normalizeName(item) === key);
   if (existing) return { name: existing, existing: true };
   await sendCommand({ type: "addGroup", name });
   return { name, existing: false };
@@ -118,9 +118,11 @@ export async function addGroup(input: string): Promise<{ name: string; existing:
 export async function renameGroup(oldInput: string, newInput: string): Promise<void> {
   const oldName = validateName(oldInput);
   const name = validateName(newInput);
-  const available = await groups();
-  if (!available.some((item) => normalizeName(item) === normalizeName(oldName))) throw new Error("That group no longer exists.");
-  if (available.some((item) => normalizeName(item) === normalizeName(name) && normalizeName(item) !== normalizeName(oldName))) throw new Error("A group with that name already exists.");
+  const available = new Set((await groups()).map(normalizeName));
+  const oldKey = normalizeName(oldName);
+  const newKey = normalizeName(name);
+  if (!available.has(oldKey)) throw new Error("That group no longer exists.");
+  if (oldKey !== newKey && available.has(newKey)) throw new Error("A group with that name already exists.");
   await sendCommand({ type: "renameGroup", oldName, name });
 }
 
@@ -130,10 +132,8 @@ export async function renameSession(id: string, input: string): Promise<void> {
 }
 
 export async function openFocus(): Promise<void> {
-  const uid = process.getuid?.();
-  if (uid !== undefined) {
-    await promisify(execFile)("/bin/launchctl", ["kickstart", `gui/${uid}/local.focusledger.tracker`]).catch(() => undefined);
-  }
+  // A copy launched from Finder can handle the command even without a login job.
+  await startTracker().catch(() => undefined);
   try {
     await sendCommand({ type: "show", name: "Focus" });
   } catch (error) {
@@ -150,7 +150,8 @@ export async function deleteGroup(input: string): Promise<void> {
 
 export async function groupColor(name: string): Promise<number> {
   const colors = (await readArchive()).groupColors;
-  const key = Object.keys(colors).find((item) => normalizeName(item) === normalizeName(name));
+  const normalized = normalizeName(name);
+  const key = Object.keys(colors).find((item) => normalizeName(item) === normalized);
   if (key && Number.isInteger(colors[key]) && colors[key] >= 0 && colors[key] < 6) return colors[key];
   return [...Buffer.from(name.toLowerCase())].reduce((sum, byte) => (sum + byte) % 6, 0);
 }

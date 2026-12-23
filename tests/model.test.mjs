@@ -26,6 +26,27 @@ test('counts time across midnight without double counting', () => {
   assert.equal(days.reduce((sum, day) => sum + day.ms, 0), 60 * 60000);
 });
 
+test('a week clips unsorted sessions to local days and ignores dates outside the view', () => {
+  const day = (index) => +new Date(2026, 2, 4 + index);
+  const now = day(6) + 3600000;
+  const block = (id, start, end) => ({ id, name: 'Study', start, plannedEnd: end, actualEnd: end });
+  const sessions = [
+    block('tomorrow', day(7), day(8)),
+    block('full days', day(2), day(5)),
+    block('past', day(-20), day(0)),
+    block('overlap', day(-1), day(0) + 60000),
+    { id: 'live', name: 'STUDY', start: day(6), plannedEnd: day(7) },
+    block('empty', day(3), day(3)),
+  ];
+  const expected = [60000, 0, day(3) - day(2), day(4) - day(3), day(5) - day(4), 0, 3600000];
+  assert.deepEqual(lastSevenDays(sessions, new Date(now)).map(d => d.ms), expected);
+  const at = prepareStatistics(sessions);
+  assert.deepEqual(at(now).days.map(d => d.ms), expected);
+  assert.equal(at(now).totals.length, 1);
+  assert.equal(at(now + 2000).days[6].ms, 3602000);
+  assert.deepEqual(at(now).days.map(d => d.ms), expected);
+});
+
 test('caps active time at now and at the scheduled end', () => {
   const session = { id: 'a', name: 'Math', start: 0, plannedEnd: 60000 };
   assert.equal(elapsed(session, 30000), 30000);

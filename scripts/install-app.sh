@@ -73,7 +73,10 @@ write_agent() {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
 </dict>
 </plist>
 EOF
@@ -141,10 +144,18 @@ if ! launchctl bootstrap "gui/$uid" "$agent_path"; then
   exit 1
 fi
 
+# Terminal installs also need a Finder entry after quitting from the Dock.
+# Keep the managed bundle in place for the updater and leave existing apps alone.
+if [ -z "${FOCUS_DATA_DIR:-}" ] && [ ! -e /Applications/Focus.app ] &&
+   [ ! -e "$HOME/Applications/Focus.app" ] && [ ! -L "$HOME/Applications/Focus.app" ]; then
+  mkdir -p "$HOME/Applications" && ln -s "$app_path" "$HOME/Applications/Focus.app" ||
+    echo "Could not add a shortcut to ~/Applications." >&2
+fi
+
 if [ "${FOCUS_OPEN:-0}" = "1" ]; then
   /bin/sleep 0.4
   /usr/bin/open "$app_path" >/dev/null 2>&1 || true
 fi
 
-echo "Focus is installed and runs at login from the menu bar."
-echo "Open it from the menu bar icon. macOS will ask for an administrator password the first time you start a block."
+echo "Focus is installed and starts at login."
+echo "Open it from the Dock or menu bar. macOS will ask for an administrator password the first time you start a block."

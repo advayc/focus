@@ -1,6 +1,5 @@
 import { Action, ActionPanel, closeMainWindow, Color, Icon, List, showToast, Toast } from "@raycast/api";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { startTracker } from "./lib/tracker";
 import { openFocus } from "./lib/storage";
 import Groups from "./groups";
 import Statistics from "./statistics";
@@ -18,7 +17,7 @@ export default function Focus() {
   }
   async function restartTracker() {
     try {
-      await promisify(execFile)("/bin/launchctl", ["kickstart", `gui/${process.getuid?.()}/local.focusledger.tracker`]);
+      await startTracker();
       await showToast({ style: Toast.Style.Success, title: "Tracker started" });
       await refresh();
     } catch { await showToast({ style: Toast.Style.Failure, title: "Could not start tracker", message: "Run the helper installer from the project folder." }); }

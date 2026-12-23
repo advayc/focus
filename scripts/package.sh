@@ -169,7 +169,7 @@ if [ "$want_zip" -eq 1 ]; then
   if [ "$notarize" -eq 1 ]; then
     cat > "$bundle/How to open.txt" <<'EOF'
 Drag Focus.app to Applications or move it out of this download folder, then open it.
-Focus appears in the menu bar and starts at login.
+Focus appears in the Dock and menu bar and starts at login.
 macOS will ask for administrator permission the first time you start a block.
 EOF
   else
@@ -179,7 +179,7 @@ EOF
 Focus for Mac · macOS 13 or later · $platforms
 
 1. Drag Focus.app into Applications.
-2. Open Focus from Applications. Look for the Focus icon in your menu bar.
+2. Open Focus from Applications. Look for the Focus icon in the Dock or menu bar.
 
 Apple has not notarized this build. If macOS cannot verify the developer,
 check the release at https://github.com/advayc/focus/releases/latest.

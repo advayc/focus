@@ -3,8 +3,8 @@ name: Build
 on:
   push:
     branches: [main]
+  # Include follow-up PRs targeting an in-progress branch.
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -34,7 +34,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Package a native app
+        if: github.event_name == 'push'
         run: ./scripts/package.sh --app-dir "$RUNNER_TEMP/focus-package"
+      - name: Build and verify the DMG and updater ZIP
+        if: github.event_name == 'pull_request'
+        run: |
+          version="$(plutil -extract CFBundleShortVersionString raw helper/Info.plist)"
+          ./scripts/package.sh --universal --zip --app-dir "$RUNNER_TEMP/focus-package"
+          ./scripts/verify-release.sh "$RUNNER_TEMP/focus-package" "v$version"
       - name: Confirm the installer script
         run: |
           if grep -E 'python3|cargo |swiftc|git ' scripts/install-app.sh; then

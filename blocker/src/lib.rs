@@ -213,8 +213,13 @@ pub fn next_wake(now: u64, end: u64, resolved_at: Option<u64>, last_verify: u64)
 
 /// Addresses that appeared in a refresh. Only these need their open connections reset.
 pub fn new_kill_ips(old: &[String], new: &[String]) -> Vec<String> {
-    if old == new {
-        return Vec::new();
+    // DNS answers are sorted per host. An unchanged refresh or a single
+    // replacement doesn't need a hash table for the entire address list.
+    let mut changed = new.iter().enumerate()
+        .filter_map(|(i, address)| (old.get(i) != Some(address)).then_some(address));
+    let Some(first) = changed.next() else { return Vec::new() };
+    if changed.next().is_none() {
+        return if old.contains(first) { Vec::new() } else { vec![first.clone()] };
     }
     let old: HashSet<_> = old.iter().collect();
     new.iter().filter(|address| !old.contains(*address)).cloned().collect()
@@ -387,53 +392,34 @@ pub fn parse_entry(raw: &str) -> Option<Entry> {
 }
 
 fn clean_entry(raw: &str) -> Option<String> {
-    let mut text = raw.trim().to_ascii_lowercase();
-    if text.is_empty() {
-        return None;
-    }
-    if let Some(index) = text.find("://") {
-        text = text[index + 3..].to_string();
-    }
-    if let Some(index) = text.rfind('@') {
-        text = text[index + 1..].to_string();
-    }
-    if let Some(index) = text.find(['?', '#']) {
-        text.truncate(index);
-    }
+    let text = raw.trim();
+    let text = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let text = text.rsplit_once('@').map_or(text, |(_, rest)| rest);
+    let mut text = text.split_once(['?', '#']).map_or(text, |(host, _)| host);
     if let Some(index) = text.find('/') {
         let mask_token = text[index + 1..].split(':').next().unwrap_or("");
         let mask_ok = mask_token.parse::<u16>().ok().is_some_and(|value| (1..=128).contains(&value));
         if !mask_ok {
-            text.truncate(index);
+            text = &text[..index];
         }
     }
+    let mut text = text.to_ascii_lowercase();
     text.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '[' | ']'));
     if text.is_empty() { None } else { Some(text) }
 }
 
 fn parse_simple(text: &str) -> Option<Entry> {
-    let mut parts = text.splitn(2, '/');
-    let mut host = parts.next().unwrap_or("").to_string();
-    let mut port_source = host.clone();
-    let mut mask = 0u16;
-    if let Some(rest) = parts.next() {
-        mask = leading_u16(rest);
-        port_source = rest.to_string();
-    }
-    let mut port = 0u16;
-    let port_parts: Vec<&str> = port_source.split(':').collect();
-    if port_source == host {
-        if let Some((name, port_text)) = host.rsplit_once(':') {
-            port = leading_u16(port_text);
-            host = name.to_string();
-        }
-    } else if port_parts.len() >= 2 {
-        port = leading_u16(port_parts[1]);
-    }
-    if host.is_empty() {
-        host = "*".to_string();
-    }
-    Some(Entry { host, port, mask: mask as u8 })
+    let (host, mask, port) = if let Some(index) = text.find('/') {
+        let (host, suffix) = text.split_at(index);
+        let (mask, port) = mask_and_port(suffix)?;
+        (host, mask, port)
+    } else if let Some((host, port)) = text.rsplit_once(':') {
+        (host, 0, leading_u16(port))
+    } else {
+        (text, 0, 0)
+    };
+    let host = if host.is_empty() { "*" } else { host };
+    Some(Entry { host: host.to_owned(), port, mask })
 }
 
 fn parse_bracket_ipv6(text: &str) -> Option<Entry> {
@@ -465,19 +451,19 @@ fn mask_and_port(rest: &str) -> Option<(u8, u16)> {
     if let Some(port_text) = rest.strip_prefix(':') {
         return Some((0, leading_u16(port_text)));
     }
-    let (mask_text, port_text) = rest.strip_prefix('/')?.split_once(':').map(|(mask, port)| (mask, Some(port))).unwrap_or((rest.trim_start_matches('/'), None));
-    Some((leading_u16(mask_text) as u8, port_text.map(leading_u16).unwrap_or(0)))
+    let suffix = rest.strip_prefix('/')?;
+    let (mask, port) = suffix.split_once(':').unwrap_or((suffix, ""));
+    Some((leading_u16(mask) as u8, leading_u16(port)))
 }
 
 fn leading_u16(text: &str) -> u16 {
-    let digits: String = text.chars().take_while(|character| character.is_ascii_digit()).collect();
-    digits.parse().unwrap_or(0)
+    let end = text.bytes().take_while(u8::is_ascii_digit).count();
+    text[..end].parse().unwrap_or(0)
 }
 
 fn accept(mut entry: Entry) -> Option<Entry> {
-    if entry.host.chars().count() > 253 {
-        entry.host = entry.host.chars().take(253).collect();
-    }
+    // clean_entry keeps only ASCII.
+    entry.host.truncate(253);
     if entry.mask > 128 {
         entry.mask = 0;
     }
@@ -539,8 +525,7 @@ fn expand_entries(entries: &[Entry], common: bool) -> Vec<Entry> {
                 out.push(entry.with_host(bare));
             }
         } else {
-            let www = format!("www.{}", entry.host);
-            out.push(entry.with_host(&www));
+            out.push(Entry { host: format!("www.{}", entry.host), ..*entry });
         }
         if entry.host.ends_with("twitter.com") {
             out.push(entry.with_host("api.twitter.com"));
@@ -1016,6 +1001,26 @@ mod tests {
         let new = vec!["203.0.113.2".to_string(), "203.0.113.3".to_string()];
         assert_eq!(new_kill_ips(&old, &new), vec!["203.0.113.3".to_string()]);
         assert!(new_kill_ips(&new, &new).is_empty());
+        let replaced = vec![old[0].clone(), new[1].clone()];
+        assert_eq!(new_kill_ips(&old, &replaced), [new[1].clone()]);
+        assert!(new_kill_ips(&old, &old[..1]).is_empty());
+        assert!(new_kill_ips(&old, &old[1..]).is_empty());
+        assert_eq!(new_kill_ips(&old[..1], &old), [old[1].clone()]);
+        assert!(new_kill_ips(&old, &[old[1].clone(), old[0].clone()]).is_empty());
+    }
+
+    #[test]
+    fn addresses_and_ports_survive_url_cleanup() {
+        for (input, host, mask, port) in [
+            (" HTTPS://user@Example.COM:8443/watch?v=1 ", "example.com", 0, 8443),
+            ("example.com/stream", "example.com", 0, 0),
+            ("192.0.2.0/24:443", "192.0.2.0", 24, 443),
+            ("[2001:db8::1]/64:80", "2001:db8::1", 64, 80),
+            ("2001:db8::1/64", "2001:db8::1", 64, 0),
+            (":443", "*", 0, 443),
+        ] {
+            assert_eq!(parse_entry(input), Some(Entry { host: host.into(), port, mask }), "{input}");
+        }
     }
 
     #[test]

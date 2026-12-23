@@ -57,14 +57,34 @@ export function countdown(milliseconds: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${rest}`;
 }
 
-export function lastSevenDays(sessions: Session[], now = new Date()): { date: Date; ms: number }[] {
-  const today = new Date(now); today.setHours(0, 0, 0, 0);
-  return Array.from({ length: 7 }, (_, i) => {
-    const start = new Date(today); start.setDate(start.getDate() - (6 - i));
-    const end = new Date(start); end.setDate(end.getDate() + 1);
-    const ms = sessions.reduce((sum, session) => sum + Math.max(0, Math.min(end.getTime(), endOf(session, now.getTime())) - Math.max(start.getTime(), session.start)), 0);
-    return { date: start, ms };
+type Day = { date: Date; ms: number };
+
+/** Use local midnight boundaries so 23- and 25-hour days work across clock changes. */
+function addToWeek(days: Day[], sessions: Session[], now: number, end: number) {
+  const start = days[0].date.getTime();
+  for (const session of sessions) {
+    const stop = endOf(session, now);
+    if (stop <= start || session.start >= end) continue;
+    for (let i = 0; i < days.length; i++) {
+      const from = days[i].date.getTime();
+      if (from >= stop) break;
+      const to = days[i + 1]?.date.getTime() ?? end;
+      if (session.start < to) days[i].ms += Math.min(stop, to) - Math.max(session.start, from);
+    }
+  }
+}
+
+export function lastSevenDays(sessions: Session[], now = new Date()): Day[] {
+  const cursor = new Date(now);
+  cursor.setHours(0, 0, 0, 0);
+  cursor.setDate(cursor.getDate() - 6);
+  const days = Array.from({ length: 7 }, () => {
+    const date = new Date(cursor);
+    cursor.setDate(cursor.getDate() + 1);
+    return { date, ms: 0 };
   });
+  addToWeek(days, sessions, now.getTime(), cursor.getTime());
+  return days;
 }
 
 export function normalizeName(value: string): string {
@@ -74,7 +94,7 @@ export function normalizeName(value: string): string {
 export function uniqueGroups(names: string[]): string[] {
   const unique = new Map<string, string>();
   const defaultName = normalizeName("Focus session");
-  for (const name of names) {
+  for (const name of new Set(names)) {
     const trimmed = name.trim();
     const key = normalizeName(trimmed);
     if (trimmed && key !== defaultName && !unique.has(key)) unique.set(key, trimmed);
@@ -84,15 +104,18 @@ export function uniqueGroups(names: string[]): string[] {
 
 /** Index completed work once per archive. Only open sessions change on a clock tick. */
 export function prepareStatistics(sessions: Session[]) {
-  const groups = new Map<string, { name: string; ms: number; open: Session[] }>();
+  type Group = { name: string; ms: number; open: Session[] };
+  const groups = new Map<string, Group>();
+  const spellings = new Map<string, Group>();
   const open: Session[] = [];
   const completed: Session[] = [];
   for (const session of sessions) {
-    const key = normalizeName(session.name);
-    let group = groups.get(key);
+    let group = spellings.get(session.name);
     if (!group) {
-      group = { name: session.name, ms: 0, open: [] };
+      const key = normalizeName(session.name);
+      group = groups.get(key) ?? { name: session.name, ms: 0, open: [] };
       groups.set(key, group);
+      spellings.set(session.name, group);
     }
     if (session.actualEnd === undefined) {
       open.push(session);
@@ -102,19 +125,13 @@ export function prepareStatistics(sessions: Session[]) {
       group.ms += elapsed(session);
     }
   }
-  let week: ReturnType<typeof lastSevenDays> | undefined;
+  let week: Day[] | undefined;
   return (now: number) => {
     const today = new Date(now);
     today.setHours(0, 0, 0, 0);
     if (!week || week[6].date.getTime() !== today.getTime()) week = lastSevenDays(completed, today);
-    const currentWeek = week;
-    const days = currentWeek.map(({ date, ms }, i) => {
-      const end = currentWeek[i + 1]?.date.getTime() ?? now;
-      for (const session of open) {
-        ms += Math.max(0, Math.min(end, endOf(session, now)) - Math.max(date.getTime(), session.start));
-      }
-      return { date, ms };
-    });
+    const days = week.map(day => ({ ...day }));
+    addToWeek(days, open, now, now);
     const totals = Array.from(groups.values(), (group) => ({
       name: group.name,
       ms: group.open.reduce((sum, session) => sum + elapsed(session, now), group.ms),

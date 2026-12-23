@@ -1,110 +1,5 @@
 import SwiftUI
 
-/// Build the chart and weekly calendar together. Only a visible week needs sorted session rows.
-struct StatisticsReport {
-    struct Period: Identifiable {
-        let bucket: StatisticsBucket
-        var totals: [String: TimeInterval] = [:]
-        var entries: [Session] = []
-        var id: Date { bucket.id }
-        var total: TimeInterval { totals.values.reduce(0, +) }
-    }
-
-    let periods: [Period]
-    let totals: [String: TimeInterval]
-    let summary: StatisticsSummary
-
-    init(sessions: [Session], groups: [String], range: StatisticsRange, now: Date, calendar: Calendar = .current) {
-        let buckets = range.buckets(now: now, calendar: calendar)
-        let start = buckets[0].start, end = buckets[buckets.count - 1].end
-        var periods = buckets.map { Period(bucket: $0) }
-        var totals: [String: TimeInterval] = [:]
-        var names = GroupNames(groups)
-        for session in sessions {
-            let stop = session.actualEnd ?? min(now, session.plannedEnd)
-            guard stop > start, session.start < end,
-                  var index = buckets.firstIndex(where: { session.start < $0.end }) else { continue }
-            let group = names.resolve(session.name)
-            // Use calendar boundaries, including short and long days at daylight saving changes.
-            while index < buckets.count && buckets[index].start < stop {
-                let bucket = buckets[index]
-                if range == .week { periods[index].entries.append(session) }
-                let seconds = min(stop, bucket.end).timeIntervalSince(max(session.start, bucket.start))
-                if seconds > 0 {
-                    periods[index].totals[group, default: 0] += seconds
-                    totals[group, default: 0] += seconds
-                }
-                index += 1
-            }
-        }
-        if range == .week {
-            for i in periods.indices { periods[i].entries.sort { $0.start < $1.start } }
-        }
-        self.periods = periods
-        self.totals = totals
-        summary = StatisticsSummary(sessions: sessions, from: start, to: end, now: now, calendar: calendar)
-    }
-
-    static func allTimeTotals(sessions: [Session], groups: [String], now: Date) -> [String: TimeInterval] {
-        var names = GroupNames(groups)
-        var totals: [String: TimeInterval] = [:]
-        for session in sessions {
-            let stop = session.actualEnd ?? min(now, session.plannedEnd)
-            totals[names.resolve(session.name), default: 0] += max(0, stop.timeIntervalSince(session.start))
-        }
-        return totals
-    }
-
-    static func selfTest() {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "America/Toronto")!
-        let midnight = calendar.date(from: DateComponents(year: 2026, month: 3, day: 8))!
-        let next = calendar.date(byAdding: .day, value: 1, to: midnight)!
-        let now = next.addingTimeInterval(1800)
-        let groups = ["Café", "Focus session"]
-        let across = Session(name: "CAFE", start: midnight.addingTimeInterval(-60),
-                             plannedEnd: next, actualEnd: next)
-        let active = Session(name: "Café", start: next, plannedEnd: now.addingTimeInterval(600))
-        let early = Session(name: "", start: midnight.addingTimeInterval(-180),
-                            plannedEnd: midnight, actualEnd: midnight.addingTimeInterval(-60))
-        let old = Session(name: "cafe", start: .distantPast, plannedEnd: .distantPast,
-                          actualEnd: Date.distantPast.addingTimeInterval(100))
-        let sessions = [active, across, early, old]
-        let week = StatisticsReport(sessions: sessions, groups: groups, range: .week, now: now, calendar: calendar)
-        precondition(week.periods[4].entries.map(\.id) == [early.id, across.id])
-        precondition(week.periods[5].total == 23 * 3600 && week.periods[6].total == 1800)
-        precondition(week.periods[6].entries.map(\.id) == [active.id])
-        precondition(week.totals == ["Café": 23 * 3600 + 1860, "Focus session": 120])
-        precondition(week.summary.activeDays == 3 && week.summary.blocks == 3)
-        precondition(week.summary.total == week.totals.values.reduce(0, +))
-        let all = allTimeTotals(sessions: sessions, groups: groups, now: now)
-        precondition(all["Café"] == week.totals["Café"]! + 100)
-        for range in [StatisticsRange.month, .year] {
-            let report = StatisticsReport(sessions: sessions, groups: groups, range: range, now: now, calendar: calendar)
-            precondition(report.periods.allSatisfy { $0.entries.isEmpty })
-            precondition(report.totals == week.totals && report.summary.activeDays == 3)
-        }
-    }
-
-    /// Resolve case and accent variants once per distinct spelling, preserving the displayed name.
-    private struct GroupNames {
-        let groups: [String]
-        var resolved: [String: String] = [:]
-
-        init(_ groups: [String]) {
-            self.groups = groups
-            for group in groups { resolved[group] = group }
-        }
-
-        mutating func resolve(_ name: String) -> String {
-            if let known = resolved[name] { return known }
-            let group = groups.first { sameGroup($0, name) } ?? "Focus session"
-            resolved[name] = group
-            return group
-        }
-    }
-}
-
 struct FocusHistory: View {
     @ObservedObject var store: Store
     let isDemo: Bool
@@ -127,7 +22,7 @@ struct FocusHistory: View {
     private typealias Period = StatisticsReport.Period
 
     private func end(_ session: Session) -> Date {
-        session.actualEnd ?? min(now, session.plannedEnd)
+        session.end(at: now)
     }
 
     private func name(_ session: Session) -> String {
@@ -139,23 +34,19 @@ struct FocusHistory: View {
     }
 
     var body: some View {
-        let groups = store.groups() + ["Focus session"]
-        let report = StatisticsReport(sessions: store.sessions, groups: groups, range: range, now: now)
-        let periods = report.periods
-        let inspected = periods.first { $0.id == selected }
-        weeklyView(summary: report.summary, first: periods[0].bucket, last: periods[periods.count - 1].bucket,
-                   periods: periods, inspected: inspected, groups: groups, totals: report.totals)
+        historyView(store.statistics(range: range, now: now))
         .onChange(of: range) { _ in selected = nil; selectedWeek = nil; groupFilter = nil; showAllSessions = false }
         .alert("Calendar", isPresented: Binding(get: { calendarError != nil }, set: { if !$0 { calendarError = nil } })) {
             Button("OK") { calendarError = nil }
         } message: { Text(calendarError ?? "") }
     }
 
-    private func weeklyView(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket,
-                            periods: [Period], inspected: Period?, groups: [String], totals: [String: Double]) -> some View {
+    private func historyView(_ report: StatisticsReport) -> some View {
+        let periods = report.periods
+        let groups = report.groups
         let timeline = VStack(alignment: .leading, spacing: 14) {
-            heading(summary: summary, first: first, last: last)
-            if !totals.isEmpty { legend(totals, groups: groups) }
+            heading(summary: report.summary, first: report.first, last: report.last)
+            if !report.totals.isEmpty { legend(report.totals, groups: groups) }
             if range == .week {
                 weekCalendar(periods)
             } else if range == .month {
@@ -172,7 +63,7 @@ struct FocusHistory: View {
                 HStack(spacing: 0) {
                     ScrollView { timeline }
                     Divider()
-                    ScrollView { weeklyDetails(inspected, first: first, last: last, groups: groups) }
+                    ScrollView { sidebar(report) }
                         .frame(width: 310)
                         .background(Color(nsColor: .controlBackgroundColor))
                 }
@@ -182,7 +73,7 @@ struct FocusHistory: View {
                         timeline
                         if showWeeklySidebar {
                             Divider()
-                            weeklyDetails(inspected, first: first, last: last, groups: groups)
+                            sidebar(report)
                                 .background(Color(nsColor: .controlBackgroundColor))
                         }
                     }
@@ -191,7 +82,7 @@ struct FocusHistory: View {
         }
     }
 
-    private func weeklyDetails(_ inspected: Period?, first: StatisticsBucket, last: StatisticsBucket, groups: [String]) -> some View {
+    private func sidebar(_ report: StatisticsReport) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Picker("Sidebar content", selection: $weeklySidebar) {
                 ForEach(WeeklySidebar.allCases, id: \.self) { section in
@@ -202,9 +93,9 @@ struct FocusHistory: View {
             .labelsHidden()
 
             if weeklySidebar == .sessions {
-                sessionList(inspected, first: first, last: last)
+                sessionList(report)
             } else {
-                groupTotals(groups: groups)
+                groupTotals(groups: report.groups)
             }
         }
         .padding(16)
@@ -284,34 +175,6 @@ struct FocusHistory: View {
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)) }
-    }
-
-    private func overviewCard(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket, periods: [Period], groups: [String], totals: [String: Double]) -> some View {
-        panel {
-            VStack(alignment: .leading, spacing: 18) {
-                heading(summary: summary, first: first, last: last)
-                if range == .month {
-                    activityGrid(periods, groups: groups)
-                } else {
-                    barChart(periods, groups: groups)
-                }
-                if !totals.isEmpty { legend(totals, groups: groups) }
-            }
-        }
-    }
-
-    private func panel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            }
     }
 
     private func heading(summary: StatisticsSummary, first: StatisticsBucket, last: StatisticsBucket) -> some View {
@@ -641,20 +504,23 @@ struct FocusHistory: View {
         }
     }
 
-    private func sessionList(_ inspected: Period?, first: StatisticsBucket, last: StatisticsBucket) -> some View {
+    private func sessionList(_ report: StatisticsReport) -> some View {
+        let inspected = report.periods.first { $0.id == selected }
         let selectedWeekEnd = selectedWeek.flatMap { Calendar.current.date(byAdding: .day, value: 7, to: $0) }
-        let start = inspected?.bucket.start ?? selectedWeek ?? first.start
-        let stop = inspected?.bucket.end ?? selectedWeekEnd ?? last.end
+        let start = inspected?.bucket.start ?? selectedWeek ?? report.first.start
+        let stop = inspected?.bucket.end ?? selectedWeekEnd ?? report.last.end
         func matchesGroup(_ session: Session) -> Bool {
             groupFilter.map { sameGroup(name(session), $0) } ?? true
         }
         let sessions: [Session]
-        if range == .week, !showAllSessions, let inspected {
+        if showAllSessions {
+            sessions = store.sessions.filter(matchesGroup).sorted { $0.start > $1.start }
+        } else if range == .week, let inspected {
             sessions = inspected.entries.reversed().filter(matchesGroup)
+        } else if inspected != nil || selectedWeek != nil {
+            sessions = report.sessions.filter { $0.start < stop && end($0) > start && matchesGroup($0) }
         } else {
-            sessions = store.sessions.filter { session in
-                (showAllSessions || (session.start < stop && end(session) > start)) && matchesGroup(session)
-            }.sorted { $0.start > $1.start }
+            sessions = groupFilter == nil ? report.sessions : report.sessions.filter(matchesGroup)
         }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
