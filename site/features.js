@@ -128,6 +128,7 @@ function setupSoundtrack() {
   // Relative amplitudes from the 45-second walkthrough.
   const heights = [5, 5, 28, 23, 20, 18, 23, 26, 28, 29, 28, 21, 23, 23, 24, 22, 26, 30, 30, 28, 29, 30, 27, 26, 29, 26, 29, 23, 30, 25, 34, 26, 36, 32, 11, 22, 31, 29, 20, 10, 20, 29, 36, 37, 33, 34, 43, 46, 33, 35, 39, 37, 23, 33, 35, 35, 30, 33, 34, 33, 30, 33, 31, 9];
   const waveform = sample.querySelector(".waveform svg");
+  let played = 0;
   const bars = heights.map((height, i) => {
     const bar = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     bar.setAttribute("x", i * 4);
@@ -142,8 +143,11 @@ function setupSoundtrack() {
     const position = Math.floor(audio.currentTime);
     seek.value = position;
     seek.setAttribute("aria-valuetext", position + " seconds");
-    time.textContent = "0:" + String(45 - position).padStart(2, "0");
-    bars.forEach((bar, i) => bar.setAttribute("fill", i / bars.length < audio.currentTime / 45 ? "var(--blue)" : "var(--ink)"));
+    time.textContent = "0:" + String(seek.max - position).padStart(2, "0");
+    const progress = Math.max(0, Math.min(1, audio.currentTime / seek.max));
+    const filled = Math.ceil(progress * bars.length);
+    while (played < filled) bars[played++].setAttribute("fill", "var(--blue)");
+    while (played > filled) bars[--played].removeAttribute("fill");
   }
   function playback() {
     if (!audio.paused) film.pause();

@@ -89,7 +89,7 @@ final class Store: ObservableObject {
     private var cachedReport: (range: StatisticsRange, date: Date, calendar: Calendar, locale: Locale, report: StatisticsReport)?
     private var lastStatus: (revision: FileRevision?, block: BlockState?)?
     private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?, paused: Bool, remaining: TimeInterval?)?
-    var onSessionStarted: ((UUID) -> Void)?
+    var onSessionStarted: (() -> Void)?
     var onSessionEnded: ((Session) -> Void)?
     var onBlockedAppsChanged: ((Set<String>, Date?) -> Void)?
 
@@ -112,7 +112,7 @@ final class Store: ObservableObject {
     }
 
     let archiveURL: URL
-    init(archiveURL: URL? = nil, startTimer: Bool = true) {
+    init(archiveURL: URL? = nil) {
         self.archiveURL = archiveURL ?? FocusBlock.supportURL.appendingPathComponent("sessions.json")
         if FileManager.default.fileExists(atPath: self.archiveURL.path) {
             do {
@@ -133,7 +133,6 @@ final class Store: ObservableObject {
             importLegacyGroups()
             seedRememberedGroup()
         }
-        if startTimer { startMonitoring() }
     }
     /// The group preselected for the next block. Empty means no group.
     func rememberedGroup() -> String {
@@ -442,7 +441,7 @@ final class Store: ObservableObject {
                 let session = Session(name: sessionName, start: now, plannedEnd: end, estimatedStart: false)
                 sessions.insert(session, at: 0)
                 save()
-                onSessionStarted?(session.id)
+                onSessionStarted?()
             }
         } else {
             if blockPaused { blockPaused = false }
@@ -460,65 +459,43 @@ final class Store: ObservableObject {
             if let ended { onSessionEnded?(ended) }
         }
     }
+    /// Group edits can affect both history and the next block. Roll the whole edit back on a failed save.
+    private func saveGroupEdit(_ failure: String, _ edit: () -> Void) throws {
+        let before = (sessions, storedGroups, nextName, groupColors, customColors)
+        edit()
+        guard save() else {
+            (sessions, storedGroups, nextName, groupColors, customColors) = before
+            throw groupError(failure)
+        }
+    }
+
     func setSessionGroup(_ id: UUID, to input: String, now: Date = Date()) throws {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { throw groupError("That session no longer exists.") }
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = sameGroup(trimmed, "Focus session") ? "Focus session" : try validatedGroupName(trimmed)
-        let canonical = groups().first { sameGroup($0, name) } ?? name
-        // An open block that has already started keeps the elapsed time on its current group.
-        if sessions[index].actualEnd == nil, !sameGroup(sessions[index].name, canonical), now > sessions[index].start {
-            try splitActiveSession(at: index, to: canonical, now: now)
-            return
-        }
-        let previousSessions = sessions
-        let previousGroups = storedGroups
-        let previousNextName = nextName
-        // Keep groups that were previously represented only by this session.
-        storedGroups = groups()
-        if !sameGroup(canonical, "Focus session"), !storedGroups.contains(where: { sameGroup($0, canonical) }) {
-            storedGroups.append(canonical)
-        }
-        sessions[index].name = canonical
-        if sessions[index].actualEnd == nil {
-            nextName = sameGroup(canonical, "Focus session") ? "Focus session" : canonical
-        }
-        if !save() {
-            sessions = previousSessions
-            storedGroups = previousGroups
-            nextName = previousNextName
-            throw groupError("Could not save the session. Try again.")
+        var names = groups()
+        let existing = names.first { sameGroup($0, name) }
+        let canonical = existing ?? name
+        if existing == nil && name != "Focus session" { names.append(name) }
+
+        try saveGroupEdit("Could not save the session. Try again.") {
+            // Preserve groups that were previously represented only by this session.
+            if storedGroups != names { storedGroups = names }
+            let current = sessions[index]
+            if current.actualEnd == nil { nextName = canonical }
+            if current.actualEnd == nil, !sameGroup(current.name, canonical), now > current.start {
+                // Keep elapsed time on the original group, including when the block is paused.
+                let end = blockPaused ? now.addingTimeInterval(max(0, blockPausedRemaining)) : max(current.plannedEnd, now)
+                var updated = sessions
+                updated[index].actualEnd = now
+                updated.insert(Session(name: canonical, start: now, plannedEnd: end), at: 0)
+                sessions = updated
+            } else if current.name != canonical {
+                sessions[index].name = canonical
+            }
         }
     }
 
-    /// Ends the open session at `now` and continues the same block under `name`.
-    /// Time already spent stays with the original group. The time left belongs to `name`.
-    private func splitActiveSession(at index: Int, to name: String, now: Date) throws {
-        let current = sessions[index]
-        let newEnd: Date
-        if blockPaused {
-            newEnd = now.addingTimeInterval(max(0, blockPausedRemaining))
-        } else {
-            newEnd = max(current.plannedEnd, now)
-        }
-        let previousSessions = sessions
-        let previousGroups = storedGroups
-        let previousNextName = nextName
-        storedGroups = groups()
-        if !sameGroup(name, "Focus session"), !storedGroups.contains(where: { sameGroup($0, name) }) {
-            storedGroups.append(name)
-        }
-        var updated = sessions
-        updated[index].actualEnd = now
-        updated.insert(Session(name: name, start: now, plannedEnd: newEnd), at: 0)
-        sessions = updated
-        nextName = sameGroup(name, "Focus session") ? "Focus session" : name
-        if !save() {
-            sessions = previousSessions
-            storedGroups = previousGroups
-            nextName = previousNextName
-            throw groupError("Could not save the session. Try again.")
-        }
-    }
     var groupDirectory: URL { archiveURL.deletingLastPathComponent().appendingPathComponent("groups", isDirectory: true) }
     func importLegacyGroups() {
         let urls = (try? FileManager.default.contentsOfDirectory(at: groupDirectory, includingPropertiesForKeys: nil)) ?? []
@@ -576,20 +553,19 @@ final class Store: ObservableObject {
             return
         }
         let hex = try color.map(Self.colorHex)
-        let previousGroups = storedGroups
-        let previousColors = customColors
-        let previousNextName = nextName
-        storedGroups.append(name)
-        if let hex {
-            customColors[name] = hex
-            nextName = name
+        try saveGroupEdit("Could not save the group. Try again.") {
+            storedGroups.append(name)
+            removeGroupColors(name)
+            if let hex {
+                customColors[name] = hex
+                nextName = name
+            }
         }
-        if !save() {
-            storedGroups = previousGroups
-            customColors = previousColors
-            nextName = previousNextName
-            throw groupError("Could not save the group. Try again.")
-        }
+    }
+
+    private func removeGroupColors(_ name: String) {
+        for key in groupColors.keys where sameGroup(key, name) { groupColors.removeValue(forKey: key) }
+        for key in customColors.keys where sameGroup(key, name) { customColors.removeValue(forKey: key) }
     }
 
     /// Edit a local copy so SwiftUI receives one history update for the entire group.
@@ -608,23 +584,18 @@ final class Store: ObservableObject {
         let oldName = try validatedGroupName(oldInput)
         let newName = try validatedGroupName(newInput)
         let existing = groups()
-        guard existing.contains(where: { sameGroup($0, oldName) }) else { throw groupError("That group no longer exists.") }
+        guard let original = existing.first(where: { sameGroup($0, oldName) }) else { throw groupError("That group no longer exists.") }
         guard !existing.contains(where: { sameGroup($0, newName) && !sameGroup($0, oldName) }) else { throw groupError("A group with that name already exists.") }
-        let hex = try color.map(Self.colorHex)
-        let previousGroups = storedGroups
-        let previousSessions = sessions
-        let previousNextName = nextName
-        let previousColors = groupColors
-        let previousCustomColors = customColors
-        if let key = customColors.keys.first(where: { sameGroup($0, oldName) }), let color = customColors.removeValue(forKey: key) { customColors[newName] = color }
-        if let key = groupColors.keys.first(where: { sameGroup($0, oldName) }), let color = groupColors.removeValue(forKey: key) { groupColors[newName] = color }
-        if let hex { customColors[newName] = hex }
-        storedGroups.removeAll { sameGroup($0, oldName) }
-        storedGroups.append(newName)
-        reassignSessions(from: oldName, to: newName)
-        if !save() {
-            storedGroups = previousGroups; sessions = previousSessions; nextName = previousNextName; groupColors = previousColors; customColors = previousCustomColors
-            throw groupError("Could not save the group. Try again.")
+        let hex = try color.map(Self.colorHex) ?? customColors.first { sameGroup($0.key, original) }?.value
+        let index = colorIndex(original)
+        try saveGroupEdit("Could not save the group. Try again.") {
+            removeGroupColors(original)
+            if !sameGroup(original, newName) { removeGroupColors(newName) }
+            if let hex { customColors[newName] = hex }
+            else { groupColors[newName] = index }
+            storedGroups.removeAll { sameGroup($0, original) }
+            storedGroups.append(newName)
+            reassignSessions(from: original, to: newName)
         }
     }
     static let palette: [Color] = [.blue, .green, .orange, .purple, .pink, .teal]
@@ -642,31 +613,20 @@ final class Store: ObservableObject {
         guard let value = NSColor(color).usingColorSpace(.sRGB) else { throw groupError("Could not use that color.") }
         return String(format: "%02X%02X%02X", Int((value.redComponent * 255).rounded()), Int((value.greenComponent * 255).rounded()), Int((value.blueComponent * 255).rounded()))
     }
-    func setCustomColor(_ name: String, color: Color) throws {
-        let hex = try Self.colorHex(color)
-        let previous = customColors
-        if let key = customColors.keys.first(where: { sameGroup($0, name) }) { customColors.removeValue(forKey: key) }
-        customColors[name] = hex
-        if !save() { customColors = previous; throw groupError("Could not save the color.") }
-    }
     func setColor(_ name: String, index: Int) throws {
         guard (0..<Self.palette.count).contains(index) else { throw groupError("Choose a color.") }
-        let previous = groupColors
-        let previousCustom = customColors
-        if let key = customColors.keys.first(where: { sameGroup($0, name) }) { customColors.removeValue(forKey: key) }
-        if let key = groupColors.keys.first(where: { sameGroup($0, name) }) { groupColors.removeValue(forKey: key) }
-        groupColors[name] = index
-        if !save() { groupColors = previous; customColors = previousCustom; throw groupError("Could not save the color.") }
+        try saveGroupEdit("Could not save the color.") {
+            removeGroupColors(name)
+            groupColors[name] = index
+        }
     }
     func deleteGroup(_ input: String) throws {
         let name = try validatedGroupName(input)
         guard groups().contains(where: { sameGroup($0, name) }) else { throw groupError("That group no longer exists.") }
-        let previousGroups = storedGroups, previousSessions = sessions, previousNextName = nextName
-        storedGroups.removeAll { sameGroup($0, name) }
-        reassignSessions(from: name, to: "Focus session")
-        if !save() {
-            storedGroups = previousGroups; sessions = previousSessions; nextName = previousNextName
-            throw groupError("Could not delete the group. Try again.")
+        try saveGroupEdit("Could not delete the group. Try again.") {
+            storedGroups.removeAll { sameGroup($0, name) }
+            removeGroupColors(name)
+            reassignSessions(from: name, to: "Focus session")
         }
     }
     var commandDirectory: URL { archiveURL.deletingLastPathComponent().appendingPathComponent("commands", isDirectory: true) }

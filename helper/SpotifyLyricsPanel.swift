@@ -5,13 +5,6 @@ private enum LyricsPayload: Equatable {
     case message(String)
     case plain([String])
     case synced([SyncedLyricLine])
-
-    var hasLyrics: Bool {
-        switch self {
-        case .plain, .synced: return true
-        default: return false
-        }
-    }
 }
 
 enum LyricsTiming {
@@ -32,7 +25,6 @@ enum LyricsTiming {
 }
 
 struct SpotifyLyricsPanel: View {
-    let track: SpotifyTrack?
     let playback: SpotifyPlayback?
     let active: Bool
     let isDemo: Bool
@@ -92,13 +84,13 @@ struct SpotifyLyricsPanel: View {
                 .padding(.top, 10)
                 .layoutPriority(1)
         }
-        .task(id: active || isDemo ? trackKey : "") {
+        .task(id: active || isDemo ? trackKey : nil) {
             if active || isDemo { await loadLyrics() }
         }
     }
 
     private var trackKey: String {
-        guard let track else { return "" }
+        guard let track = playback?.track else { return "" }
         return [track.uri, track.title, track.artist, track.album, String(Int(track.duration.rounded()))].joined(separator: "|")
     }
 
@@ -194,23 +186,18 @@ struct SpotifyLyricsPanel: View {
             ])
             return
         }
-        guard let track else {
-            displayedTrackKey = ""
-            activeLine = nil
-            hoveredLine = nil
-            sourceName = ""
-            payload = .message("No track is playing.")
-            return
-        }
         displayedTrackKey = ""
         activeLine = nil
         hoveredLine = nil
-        payload = .loading
         sourceName = ""
+        guard let track = playback?.track else {
+            payload = .message("No track is playing.")
+            return
+        }
+        payload = .loading
         let loadingTrackKey = trackKey
         let document = await LyricsCatalog.lookup(title: track.title, artist: track.artist, album: track.album, duration: track.duration)
         guard !Task.isCancelled, trackKey == loadingTrackKey else { return }
-        guard LyricsHold.shouldReplace(existingHasLyrics: payload.hasLyrics, with: document) else { return }
         displayedTrackKey = trackKey
         switch document?.body {
         case .synced(let lines):

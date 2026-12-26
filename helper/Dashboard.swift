@@ -211,7 +211,6 @@ struct Dashboard: View {
     @ObservedObject var windowState: DashboardWindowState
     let isDemo: Bool
     let previewTimer: Bool
-    var snapshot = false
     @AppStorage("expandedFocusMode") private var expanded = true
     @AppStorage("showSpotify") private var showSpotify = true
     @AppStorage("musicSource") private var musicSource = "auto"
@@ -232,7 +231,6 @@ struct Dashboard: View {
     @State private var groupEditor: GroupEditorRequest?
     @State private var scheduleBlock = false
     @State private var exportSessions = false
-    @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @AppStorage("timerMode") private var timerMode = "block"
     @AppStorage(PomodoroSettings.Key.display) private var pomodoroDisplay = PomodoroDisplay.digits
     @AppStorage("showBlockTimer") private var showBlockTimer = true
@@ -262,13 +260,12 @@ struct Dashboard: View {
 
     private var useRegularSpotifyWindow: Bool { page == .timer && !largeTimer && showSpotify && !isDemo }
 
-    init(store: Store, pomodoro: PomodoroController, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool, snapshot: Bool = false) {
+    init(store: Store, pomodoro: PomodoroController, windowState: DashboardWindowState, isDemo: Bool, previewTimer: Bool) {
         self.store = store
         self.pomodoro = pomodoro
         self.windowState = windowState
         self.isDemo = isDemo
         self.previewTimer = previewTimer
-        self.snapshot = snapshot
         let arguments = CommandLine.arguments
         let settingsPreview = arguments.contains("--preview-settings") || arguments.contains("--export-settings")
         let blocklistPreview = arguments.contains("--preview-blocklist") || arguments.contains("--export-blocklist")
@@ -364,13 +361,10 @@ struct Dashboard: View {
             }
         }
         .onAppear {
-            if !snapshot {
-                updateWindowSize()
-                updateWindowChrome()
-            }
+            updateWindowSize()
+            updateWindowChrome()
         }
-        .onChange(of: page) { _ in if !snapshot { updateWindowChrome() } }
-        .onChange(of: range) { _ in if !snapshot { updateWindowChrome() } }
+        .onChange(of: page) { _ in updateWindowChrome() }
         .onChange(of: useLargeWindow) { _ in updateWindowSize() }
         .onChange(of: useRegularSpotifyWindow) { _ in updateWindowSize() }
         .onChange(of: spotifyPosition) { _ in updateWindowSize() }

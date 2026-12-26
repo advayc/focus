@@ -8,14 +8,14 @@ struct FocusCalendarEvent {
     let start: Date
     let end: Date
 
-    private static var stampFormatter: DateFormatter {
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
         return formatter
-    }
+    }()
 
     private var escapedTitle: String {
         title.replacingOccurrences(of: "\\", with: "\\\\")
@@ -26,49 +26,33 @@ struct FocusCalendarEvent {
             .replacingOccurrences(of: ";", with: "\\;")
     }
 
-    var eventLines: [String] {
-        let formatter = Self.stampFormatter
-        return [
-            "BEGIN:VEVENT", "UID:\(id.uuidString)@local.focusledger",
-            "DTSTAMP:\(formatter.string(from: Date()))",
-            "DTSTART:\(formatter.string(from: start))",
-            "DTEND:\(formatter.string(from: end))", "SUMMARY:\(escapedTitle)",
-            "END:VEVENT",
-        ]
-    }
-
-    var ics: String { Self.calendar(events: [self]) }
-
     static func calendar(events: [FocusCalendarEvent]) -> String {
-        let lines = [
+        let stamp = stampFormatter.string(from: Date())
+        var lines = [
             "BEGIN:VCALENDAR", "VERSION:2.0", "CALSCALE:GREGORIAN",
             "PRODID:-//Focus//Focus Calendar//EN", "X-WR-CALNAME:Focus",
         ]
-            + events.flatMap(\.eventLines)
-            + ["END:VCALENDAR", ""]
+        for event in events {
+            lines += [
+                "BEGIN:VEVENT", "UID:\(event.id.uuidString)@local.focusledger",
+                "DTSTAMP:\(stamp)",
+                "DTSTART:\(stampFormatter.string(from: event.start))",
+                "DTEND:\(stampFormatter.string(from: event.end))",
+                "SUMMARY:\(event.escapedTitle)", "END:VEVENT",
+            ]
+        }
+        lines += ["END:VCALENDAR", ""]
         return lines.map { line in
+            guard line.utf8.count > 75 else { return line }
             var folded = ""
             var byteCount = 0
             for scalar in line.unicodeScalars {
-                let value = String(scalar)
-                if byteCount + value.utf8.count > 75 { folded += "\r\n "; byteCount = 1 }
-                folded += value
-                byteCount += value.utf8.count
+                if byteCount + scalar.utf8.count > 75 { folded += "\r\n "; byteCount = 1 }
+                folded.unicodeScalars.append(scalar)
+                byteCount += scalar.utf8.count
             }
             return folded
         }.joined(separator: "\r\n")
-    }
-
-    @MainActor static func open(_ events: [FocusCalendarEvent], filename: String = UUID().uuidString) async -> String? {
-        switch await send(events, to: .apple, filename: filename) {
-        case .cancelled: return nil
-        case .message(let text): return text
-        case nil: return nil
-        }
-    }
-
-    @MainActor func openInCalendar() async -> String? {
-        await Self.open([self], filename: id.uuidString)
     }
 
     static func googleURL(for event: FocusCalendarEvent) -> URL? {
@@ -86,15 +70,7 @@ struct FocusCalendarEvent {
         URL(string: "https://calendar.google.com/calendar/u/0/r/settings/export")!
     }
 
-    static func notionWebURL() -> URL {
-        URL(string: "https://calendar.notion.so")!
-    }
-
     static func notionCalendarIdentifiers() -> [String] { ["com.cron.electron", "notion.id.cron"] }
-
-    static func isCalendarFile(_ path: String) -> Bool {
-        ["ics", "vcs"].contains(URL(fileURLWithPath: path).pathExtension.lowercased())
-    }
 
     static func notionCalendarApp() -> URL? {
         let workspace = NSWorkspace.shared
@@ -114,15 +90,23 @@ struct FocusCalendarEvent {
         }
     }
 
-    @MainActor static func send(_ events: [FocusCalendarEvent], to destination: CalendarDestination, filename: String = UUID().uuidString) async -> CalendarSendResult? {
+    @MainActor static func send(_ events: [FocusCalendarEvent], to destination: CalendarDestination, filename: String) async -> CalendarSendResult? {
+        guard !events.isEmpty else { return .message("No study sessions fall in that date range.") }
+        guard events.allSatisfy({ $0.end > $0.start }) else { return .message("Choose blocks with a positive duration.") }
         switch destination {
         case .apple:
-            return await open(
-                events,
-                filename: filename,
-                application: NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal"),
-                missing: "Apple Calendar could not be found."
-            )
+            guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") else {
+                return .message("Apple Calendar could not be found.")
+            }
+            do {
+                let file = try writeTemporaryICS(events, filename: filename)
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                _ = try await NSWorkspace.shared.open([file], withApplicationAt: app, configuration: configuration)
+                return nil
+            } catch {
+                return .message("Could not open Calendar. \(error.localizedDescription)")
+            }
         case .google:
             if events.count == 1, let url = googleURL(for: events[0]) {
                 NSWorkspace.shared.open(url)
@@ -138,24 +122,7 @@ struct FocusCalendarEvent {
         }
     }
 
-    @MainActor private static func open(_ events: [FocusCalendarEvent], filename: String, application: URL?, missing: String) async -> CalendarSendResult? {
-        guard !events.isEmpty else { return .message("No study sessions fall in that date range.") }
-        guard events.allSatisfy({ $0.end > $0.start }) else { return .message("Choose blocks with a positive duration.") }
-        guard let application else { return .message(missing) }
-        do {
-            let file = try writeTemporaryICS(events, filename: filename)
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            _ = try await NSWorkspace.shared.open([file], withApplicationAt: application, configuration: configuration)
-            return nil
-        } catch {
-            return .message("Could not open Calendar. \(error.localizedDescription)")
-        }
-    }
-
     @MainActor private static func openInNotionCalendar(_ events: [FocusCalendarEvent], filename: String) async -> CalendarSendResult? {
-        guard !events.isEmpty else { return .message("No study sessions fall in that date range.") }
-        guard events.allSatisfy({ $0.end > $0.start }) else { return .message("Choose blocks with a positive duration.") }
         guard let application = notionCalendarApp() else {
             return .message("Notion Calendar is not installed. Download it from notion.com/product/calendar, or save an ICS file and open that file with Notion Calendar.")
         }
@@ -216,7 +183,6 @@ struct FocusCalendarEvent {
     }
 
     @MainActor private static func saveICS(_ events: [FocusCalendarEvent], filename: String) async -> CalendarSendResult? {
-        guard !events.isEmpty else { return .message("No study sessions fall in that date range.") }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [UTType(filenameExtension: "ics") ?? .data]
@@ -316,7 +282,7 @@ enum FocusDateRange {
         calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: inclusiveEnd)) ?? inclusiveEnd
     }
 
-    static func click(_ day: Date, start: Date, end: Date, anchor: Date?, calendar: Calendar = .current) -> Pick {
+    static func click(_ day: Date, anchor: Date?, calendar: Calendar = .current) -> Pick {
         let day = calendar.startOfDay(for: day)
         if let anchor {
             if day < anchor { return Pick(start: day, end: anchor, anchor: nil) }
@@ -326,52 +292,40 @@ enum FocusDateRange {
     }
 }
 
-enum FocusCalendarExport {
-    static func groupName(for session: Session) -> String {
-        let title = session.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return title.isEmpty || sameGroup(title, "Focus session") ? "Focus session" : title
-    }
+/// One pass supplies both the group picker and the export for this range.
+struct FocusCalendarExport {
+    let groups: [String]
+    let allGroupsSelected: Bool
+    let events: [FocusCalendarEvent]
 
-    static func matches(_ session: Session, groups: [String]?) -> Bool {
-        guard let groups else { return true }
-        let name = groupName(for: session)
-        return groups.contains { sameGroup($0, name) }
-    }
-
-    static func span(for session: Session, from: Date, to: Date, now: Date, calendar: Calendar) -> (start: Date, end: Date)? {
-        let stop = session.actualEnd ?? min(now, session.plannedEnd)
-        let rangeStart = calendar.startOfDay(for: min(from, to))
-        let rangeEnd = FocusDateRange.exclusiveEnd(max(from, to), calendar: calendar)
-        guard stop > session.start, session.start < rangeEnd, stop > rangeStart else { return nil }
-        return (session.start, stop)
-    }
-
-    static func groups(sessions: [Session], from: Date, to: Date, now: Date, calendar: Calendar = .current) -> [String] {
+    init(sessions: [Session], from: Date, to: Date, now: Date, calendar: Calendar = .current,
+         selectedGroups: Set<String>? = nil) {
+        let start = calendar.startOfDay(for: min(from, to))
+        let end = FocusDateRange.exclusiveEnd(max(from, to), calendar: calendar)
         var names: [String] = []
+        var choices: [String: (title: String, included: Bool)] = [:]
+        var matches: [FocusCalendarEvent] = []
         for session in sessions {
-            guard span(for: session, from: from, to: to, now: now, calendar: calendar) != nil else { continue }
-            let name = groupName(for: session)
-            if !names.contains(where: { sameGroup($0, name) }) { names.append(name) }
+            let stop = session.end(at: now)
+            guard stop > session.start, session.start < end, stop > start else { continue }
+            if choices[session.name] == nil {
+                let trimmed = session.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = trimmed.isEmpty || sameGroup(trimmed, "Focus session") ? "Focus session" : trimmed
+                if !names.contains(where: { sameGroup($0, name) }) { names.append(name) }
+                let included = selectedGroups?.contains { sameGroup($0, name) } ?? true
+                choices[session.name] = (name == "Focus session" ? "Study session" : name, included)
+            }
+            guard let choice = choices[session.name], choice.included else { continue }
+            // Overlapping sessions retain their full duration across midnight.
+            matches.append(FocusCalendarEvent(id: session.id, title: choice.title, start: session.start, end: stop))
         }
-        return names.sorted { first, second in
-            if sameGroup(first, "Focus session") { return false }
-            if sameGroup(second, "Focus session") { return true }
+        groups = names.sorted { first, second in
+            if first == "Focus session" { return false }
+            if second == "Focus session" { return true }
             return first.localizedCaseInsensitiveCompare(second) == .orderedAscending
         }
-    }
-
-    static func events(sessions: [Session], from: Date, to: Date, now: Date, calendar: Calendar = .current, groups: [String]? = nil) -> [FocusCalendarEvent] {
-        sessions.compactMap { session in
-            guard let span = span(for: session, from: from, to: to, now: now, calendar: calendar) else { return nil }
-            guard matches(session, groups: groups) else { return nil }
-            let name = groupName(for: session)
-            return FocusCalendarEvent(
-                id: session.id,
-                title: name == "Focus session" ? "Study session" : name,
-                start: span.start,
-                end: span.end
-            )
-        }.sorted { $0.start < $1.start }
+        allGroupsSelected = choices.values.allSatisfy(\.included)
+        events = matches.sorted { $0.start < $1.start }
     }
 }
 
@@ -410,9 +364,12 @@ struct CalendarPlanSheet: View {
                     let event = FocusCalendarEvent(id: eventID, title: name, start: start, end: start.addingTimeInterval(Double(minutes) * 60))
                     opening = true
                     Task {
-                        error = await event.openInCalendar()
+                        switch await FocusCalendarEvent.send([event], to: .apple, filename: event.id.uuidString) {
+                        case .message(let message): error = message
+                        case .cancelled: break
+                        case nil: dismiss()
+                        }
                         opening = false
-                        if error == nil { dismiss() }
                     }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -471,23 +428,6 @@ struct CalendarExportSheet: View {
 
     private var calendar: Calendar { .current }
 
-    private var availableGroups: [String] {
-        FocusCalendarExport.groups(sessions: store.sessions, from: start, to: end, now: now, calendar: calendar)
-    }
-
-    private var allGroupsSelected: Bool {
-        guard let selectedGroups else { return true }
-        return availableGroups.allSatisfy { group in selectedGroups.contains { sameGroup($0, group) } }
-    }
-
-    private var exportGroups: [String]? {
-        allGroupsSelected ? nil : selectedGroups.map { Array($0) }
-    }
-
-    private var events: [FocusCalendarEvent] {
-        FocusCalendarExport.events(sessions: store.sessions, from: start, to: end, now: now, calendar: calendar, groups: exportGroups)
-    }
-
     private var previewStart: Date {
         if let anchor, let hovered { return min(anchor, hovered) }
         return min(start, end)
@@ -513,7 +453,7 @@ struct CalendarExportSheet: View {
            calendar.isDate(end, inSameDayAs: today) {
             return .thisMonth
         }
-        if let earliest = store.sessions.map(\.start).min().map({ calendar.startOfDay(for: $0) }),
+        if let earliest = store.sessions.lazy.map(\.start).min().map({ calendar.startOfDay(for: $0) }),
            calendar.isDate(start, inSameDayAs: earliest),
            calendar.isDate(end, inSameDayAs: today) {
             return .all
@@ -522,6 +462,9 @@ struct CalendarExportSheet: View {
     }
 
     var body: some View {
+        let export = FocusCalendarExport(sessions: store.sessions, from: start, to: end, now: now,
+                                         calendar: calendar, selectedGroups: selectedGroups)
+        let presetSelection = activePreset
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Export to Calendar").font(.title2.weight(.semibold))
@@ -537,16 +480,16 @@ struct CalendarExportSheet: View {
                         apply(preset)
                     } label: {
                         Text(preset.rawValue)
-                            .font(.system(size: 12, weight: activePreset == preset ? .semibold : .medium))
+                            .font(.system(size: 12, weight: presetSelection == preset ? .semibold : .medium))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(activePreset == preset ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.06))
+                                    .fill(presetSelection == preset ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.06))
                             )
                             .overlay(
                                 Capsule(style: .continuous)
-                                    .strokeBorder(activePreset == preset ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08))
+                                    .strokeBorder(presetSelection == preset ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08))
                             )
                     }
                     .buttonStyle(.plain)
@@ -568,21 +511,21 @@ struct CalendarExportSheet: View {
                 monthPanel(calendar.date(byAdding: .month, value: 1, to: visibleMonth) ?? visibleMonth)
             }
 
-            if !availableGroups.isEmpty {
+            if !export.groups.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Groups")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            if availableGroups.count > 1 {
-                                groupChip("All groups", selected: allGroupsSelected, color: nil) {
+                            if export.groups.count > 1 {
+                                groupChip("All groups", selected: export.allGroupsSelected, color: nil) {
                                     selectedGroups = nil
                                 }
                             }
-                            ForEach(availableGroups, id: \.self) { group in
-                                groupChip(group, selected: allGroupsSelected || isSelected(group), color: groupColor(group)) {
-                                    toggleGroup(group)
+                            ForEach(export.groups, id: \.self) { group in
+                                groupChip(group, selected: export.allGroupsSelected || isSelected(group), color: groupColor(group)) {
+                                    toggleGroup(group, in: export)
                                 }
                             }
                         }
@@ -595,7 +538,7 @@ struct CalendarExportSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(rangeCaption)
                         .font(.callout.weight(.medium))
-                    Text(exportCaption)
+                    Text(exportCaption(export))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -615,7 +558,7 @@ struct CalendarExportSheet: View {
                     Button(confirmTitle) {
                         opening = true
                         Task {
-                            switch await FocusCalendarEvent.send(events, to: destination, filename: "focus-export-\(UUID().uuidString)") {
+                            switch await FocusCalendarEvent.send(export.events, to: destination, filename: "focus-export-\(UUID().uuidString)") {
                             case .cancelled:
                                 break
                             case .message(let text):
@@ -627,7 +570,7 @@ struct CalendarExportSheet: View {
                         }
                     }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(opening || events.isEmpty)
+                    .disabled(opening || export.events.isEmpty)
                     .buttonHover()
                 }
             }
@@ -666,19 +609,22 @@ struct CalendarExportSheet: View {
         return first + " – " + previewEnd.formatted(date: .abbreviated, time: .omitted)
     }
 
-    private var exportCaption: String {
-        let noun = events.count == 1 ? "session" : "sessions"
-        if events.isEmpty {
-            let unfiltered = FocusCalendarExport.events(sessions: store.sessions, from: start, to: end, now: now, calendar: calendar)
-            return unfiltered.isEmpty ? "No sessions in this range." : "No sessions in the selected groups."
+    private func exportCaption(_ export: FocusCalendarExport) -> String {
+        let count = export.events.count
+        if count == 0 {
+            return export.groups.isEmpty ? "No sessions in this range." : "No sessions in the selected groups."
         }
-        if !allGroupsSelected, let name = selectedGroups, name.count == 1, let group = name.first, !sameGroup(group, "Focus session") {
-            return "\(events.count) \(group) \(noun) will be exported."
+        let noun = count == 1 ? "session" : "sessions"
+        let group: String?
+        if export.allGroupsSelected {
+            group = export.groups.count == 1 ? export.groups.first : nil
+        } else {
+            group = selectedGroups?.count == 1 ? selectedGroups?.first : nil
         }
-        if availableGroups.count == 1, let group = availableGroups.first, !sameGroup(group, "Focus session") {
-            return "\(events.count) \(group) \(noun) will be exported."
+        if let group, !sameGroup(group, "Focus session") {
+            return "\(count) \(group) \(noun) will be exported."
         }
-        return "\(events.count) \(noun) will be exported."
+        return "\(count) \(noun) will be exported."
     }
 
     private func isSelected(_ group: String) -> Bool {
@@ -689,8 +635,8 @@ struct CalendarExportSheet: View {
         sameGroup(group, "Focus session") ? .secondary : store.displayColor(group)
     }
 
-    private func toggleGroup(_ group: String) {
-        if allGroupsSelected {
+    private func toggleGroup(_ group: String, in export: FocusCalendarExport) {
+        if export.allGroupsSelected {
             selectedGroups = Set([group])
             return
         }
@@ -700,7 +646,7 @@ struct CalendarExportSheet: View {
         } else {
             next.insert(group)
         }
-        if next.isEmpty || availableGroups.allSatisfy({ candidate in next.contains { sameGroup($0, candidate) } }) {
+        if next.isEmpty || export.groups.allSatisfy({ candidate in next.contains { sameGroup($0, candidate) } }) {
             selectedGroups = nil
         } else {
             selectedGroups = next
@@ -824,7 +770,7 @@ struct CalendarExportSheet: View {
             start = calendar.dateInterval(of: .month, for: today)?.start ?? today
             end = today
         case .all:
-            start = store.sessions.map(\.start).min().map { calendar.startOfDay(for: $0) } ?? calendar.date(byAdding: .day, value: -6, to: today) ?? today
+            start = store.sessions.lazy.map(\.start).min().map { calendar.startOfDay(for: $0) } ?? calendar.date(byAdding: .day, value: -6, to: today) ?? today
             end = today
         }
         anchor = nil
@@ -834,7 +780,7 @@ struct CalendarExportSheet: View {
     }
 
     private func select(_ day: Date) {
-        let picked = FocusDateRange.click(day, start: start, end: end, anchor: anchor, calendar: calendar)
+        let picked = FocusDateRange.click(day, anchor: anchor, calendar: calendar)
         start = picked.start
         end = picked.end
         anchor = picked.anchor

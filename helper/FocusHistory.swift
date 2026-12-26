@@ -17,7 +17,6 @@ struct FocusHistory: View {
     @State private var weeklySidebar = WeeklySidebar.sessions
 
     private enum WeeklySidebar: String, CaseIterable { case sessions = "Sessions", groups = "Groups" }
-    @Environment(\.dashboardZoom) private var dashboardZoom
 
     private typealias Period = StatisticsReport.Period
 

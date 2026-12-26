@@ -58,20 +58,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var showWindowObserver: NSObjectProtocol?
     private var reopenObserver: NSObjectProtocol?
     private var screensAsleep = false
-    private var subjectPromptOpen = false
     override init() {
         let arguments = CommandLine.arguments
         let timerDemo = arguments.contains("--preview-timer") || arguments.contains("--export-timer")
         let pomodoroDemo = arguments.contains("--preview-pomodoro") || arguments.contains("--export-pomodoro")
-        let settingsDemo = arguments.contains("--preview-settings") || arguments.contains("--export-settings")
-        let blocklistDemo = arguments.contains("--preview-blocklist") || arguments.contains("--export-blocklist")
-        let demo = timerDemo || pomodoroDemo || settingsDemo || blocklistDemo
-            || arguments.contains("--demo") || arguments.contains("--export-demo")
+        let demo = FocusInstall.isPreview(arguments)
         isDemo = demo
         previewTimer = timerDemo || pomodoroDemo
         if demo {
             let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
-            let exampleStore = Store(archiveURL: archive, startTimer: false)
+            let exampleStore = Store(archiveURL: archive)
             let calendar = Calendar.current
             let startOfToday = calendar.startOfDay(for: Date())
             let minutes = [65, 120, 90, 0, 150, 110, 0]
@@ -89,7 +85,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             store = exampleStore
         } else {
-            store = Store(startTimer: false)
+            store = Store()
         }
         pomodoro = PomodoroController(store: store, persists: !demo)
         super.init()
@@ -223,13 +219,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             store.startMonitoring()
             // A block restored at login should keep Focus in the menu bar.
-            store.onSessionStarted = { [weak self] _ in
+            store.onSessionStarted = { [weak self] in
                 NotificationCenter.default.post(name: Notification.Name("SelfControlTrackerSessionStarted"), object: nil)
                 self?.showWindow()
             }
             store.onSessionEnded = { [weak self] session in
                 guard let self, !self.pomodoro.cycle.isActive else { return }
-                SessionFinish.announce(title: SessionFinish.hudTitle(sessionName: session.name), playSound: true)
+                SessionFinish.announce(title: SessionFinish.hudTitle(sessionName: session.name))
             }
             pomodoro.onAlert = { [weak self] in self?.showWindow() }
             pomodoro.activate()
@@ -240,10 +236,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 catch { return false }
             }
         }
-        if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.askForSubject(UUID()) } }
+        if CommandLine.arguments.contains("--preview-prompt") { DispatchQueue.main.async { self.previewSubjectPrompt() } }
         if CommandLine.arguments.contains("--preview-finish") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                SessionFinish.announce(title: "Session finished", playSound: true)
+                SessionFinish.announce(title: "Session finished")
             }
         }
         if !CommandLine.arguments.contains("--background") { showWindow() }
@@ -255,7 +251,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             writeDemoFrames(directory: directory, count: count, interval: interval)
         }
         if let argument = CommandLine.arguments.firstIndex(where: {
-            $0 == "--export-demo" || $0 == "--export-timer" || $0 == "--export-pomodoro" || $0 == "--export-settings"
+            $0 == "--export-demo" || $0 == "--export-timer" || $0 == "--export-pomodoro" || $0 == "--export-settings" || $0 == "--export-blocklist"
         }), argument + 1 < CommandLine.arguments.count {
             if window == nil { createDashboard() }
             let destination = URL(fileURLWithPath: CommandLine.arguments[argument + 1])
@@ -280,10 +276,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
-    func askForSubject(_ id: UUID) {
-        guard !subjectPromptOpen else { return }
-        subjectPromptOpen = true
-        defer { subjectPromptOpen = false }
+    private func previewSubjectPrompt() {
         let alert = NSAlert(); alert.messageText = "What are you focusing on?"; alert.informativeText = "Enter a subject or group for this block."
         alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Skip")
         let box = NSComboBox(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
@@ -291,13 +284,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let names = store.groups()
         box.addItems(withObjectValues: names); alert.accessoryView = box
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            let name = box.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty {
-                do { try store.setSessionGroup(id, to: name) }
-                catch { NSAlert(error: error).runModal() }
-            }
-        }
+        alert.runModal()
     }
     @objc func showWindow() {
         if window == nil { createDashboard() }
@@ -546,7 +533,7 @@ if CommandLine.arguments.contains("--self-test") {
 } else {
     FocusInstall.adoptPersistentInstall()
     let arguments = CommandLine.arguments
-    let isPreview = arguments.contains { $0 == "--demo" || $0.hasPrefix("--preview-") || $0.hasPrefix("--export-") }
+    let isPreview = FocusInstall.isPreview(arguments)
     var instanceLock: Int32 = -1
     if !isPreview {
         let support = FocusBlock.supportURL

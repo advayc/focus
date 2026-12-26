@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build Focus.app, and optionally a GitHub-release zip, from this checkout.
-# Usage: package.sh [--universal] [--app-dir DIR] [--zip] [--notarize]
+# Use --standalone for an app managed by an external package manager.
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
@@ -8,15 +8,17 @@ universal=0
 app_dir=""
 want_zip=0
 notarize=0
+standalone=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --universal) universal=1; shift ;;
-    --app-dir) app_dir="${2:-}"; shift 2 ;;
+    --app-dir) app_dir="${2:?--app-dir requires a directory}"; shift 2 ;;
+    --standalone) standalone=1; shift ;;
     --zip) want_zip=1; shift ;;
     --notarize) notarize=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--universal] [--app-dir DIR] [--zip] [--notarize]" >&2
+      echo "Usage: $0 [--universal] [--app-dir DIR] [--standalone | --zip | --notarize]" >&2
       exit 0
       ;;
     *)
@@ -29,6 +31,11 @@ done
 if [ -z "$app_dir" ]; then
   app_dir="$project_dir/dist"
   want_zip=1
+fi
+
+if [ "$standalone" -eq 1 ] && { [ "$want_zip" -eq 1 ] || [ "$notarize" -eq 1 ]; }; then
+  echo "Use --standalone with --app-dir only. Release downloads need their installer." >&2
+  exit 1
 fi
 
 if [ "$notarize" -eq 1 ]; then
@@ -126,8 +133,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 /bin/cp "$project_dir/helper/Info.plist" "$app/Contents/Info.plist"
 /bin/cp "$project_dir/helper/SelfControlIcon.icns" "$app/Contents/Resources/SelfControlIcon.icns"
 /bin/cp "$project_dir/helper/Blocked.wav" "$app/Contents/Resources/Blocked.wav"
-/bin/cp "$project_dir/scripts/install-app.sh" "$app/Contents/Resources/install-app.sh"
-chmod 755 "$app/Contents/Resources/install-app.sh"
+if [ "$standalone" -eq 0 ]; then
+  /bin/cp "$project_dir/scripts/install-app.sh" "$app/Contents/Resources/install-app.sh"
+  chmod 755 "$app/Contents/Resources/install-app.sh"
+fi
 /bin/cp "$stage/bin/Focus" "$app/Contents/MacOS/Focus"
 /bin/cp "$stage/bin/focus-block" "$app/Contents/MacOS/focus-block"
 chmod 755 "$app/Contents/MacOS/Focus" "$app/Contents/MacOS/focus-block"

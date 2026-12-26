@@ -46,11 +46,6 @@ struct AlbumPalette: Equatable {
 }
 
 enum AlbumTint {
-    static func palette(from image: NSImage) -> AlbumPalette? {
-        guard let cover = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        return palette(from: cover)
-    }
-
     static func palette(from image: CGImage) -> AlbumPalette? {
         let side = 28
         // Convert the whole thumbnail to sRGB once instead of allocating an NSColor for every pixel.
@@ -210,21 +205,25 @@ struct SpotifyPanel: View {
         return controller.playback
     }
 
-    private var activity: Int { !active || isDemo ? 0 : connected ? 2 : 1 }
+    private enum Activity { case inactive, ready, monitoring }
+    private var activity: Activity {
+        guard active, !isDemo else { return .inactive }
+        return connected ? .monitoring : .ready
+    }
 
     private var refreshInterval: TimeInterval? {
-        SpotifyController.refreshInterval(monitoring: activity == 2, available: controller.playerAvailable,
+        SpotifyController.refreshInterval(monitoring: activity == .monitoring, available: controller.playerAvailable,
                                           playing: controller.playback?.playing == true)
     }
 
     private var volumeSource: FocusMusicPlayer? {
-        activity == 2 && controller.playerAvailable && controller.playback != nil ? controller.source : nil
+        activity == .monitoring && controller.playerAvailable && controller.playback != nil ? controller.source : nil
     }
 
     private func load() async {
         controller.preference = sourcePreference
-        controller.setActive(active && !isDemo)
-        guard activity == 2, !controller.playerAvailable else { return }
+        controller.setActive(activity != .inactive)
+        guard activity == .monitoring, !controller.playerAvailable else { return }
         await controller.refresh(selectPlayer: true)
     }
 
@@ -237,13 +236,17 @@ struct SpotifyPanel: View {
         }
     }
 
-    private func applyMusicNotice(_ notification: Notification) {
-        guard active, connected, !isDemo else { return }
-        if let notice = MusicDesktop.notice(from: notification.userInfo) {
-            controller.apply(notice, from: .music)
-        } else {
-            controller.requestRefresh()
-        }
+    private func playbackChanged(_ notification: Notification, from player: FocusMusicPlayer) {
+        guard activity == .monitoring, sourcePreference == .auto || controller.source == player else { return }
+        let info = notification.userInfo
+        let notice = player == .spotify ? SpotifyDesktop.notice(from: info) : MusicDesktop.notice(from: info)
+        if let notice { controller.apply(notice, from: player) }
+        else if controller.source == player { controller.requestRefresh() }
+    }
+
+    private var lyricsPanel: some View {
+        SpotifyLyricsPanel(playback: playback, active: active && controller.playerAvailable,
+                           isDemo: isDemo, seek: { controller.perform(.seek($0)) })
     }
 
     var body: some View {
@@ -252,26 +255,20 @@ struct SpotifyPanel: View {
                 HStack(alignment: .top, spacing: 16) {
                     panelContent
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    SpotifyLyricsPanel(
-                        track: playback?.track,
-                        playback: playback,
-                        active: active && controller.playerAvailable,
-                        isDemo: isDemo,
-                        seek: { controller.perform(.seek($0)) }
-                    )
-                    .padding(18)
-                    .frame(minWidth: 160, idealWidth: 320, maxWidth: 380)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .background {
-                        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        shape.fill(.ultraThinMaterial)
-                            .background { shape.fill(Color.primary.opacity(0.035)) }
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+                    lyricsPanel
+                        .padding(18)
+                        .frame(minWidth: 160, idealWidth: 320, maxWidth: 380)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .background {
+                            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            shape.fill(.ultraThinMaterial)
+                                .background { shape.fill(Color.primary.opacity(0.035)) }
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .trailing)))
                 }
             } else {
                 panelContent
@@ -307,32 +304,22 @@ struct SpotifyPanel: View {
         .onChange(of: musicSource) { value in
             let next = FocusMusicSource(rawValue: value) ?? .auto
             controller.preference = next
-            guard activity == 2 else { return }
+            guard activity == .monitoring else { return }
             if (next == .spotify && controller.source != .spotify) || (next == .music && controller.source != .music) {
                 Task { _ = await controller.connect() }
             } else if next == .auto {
                 Task { await controller.refresh(selectPlayer: true) }
             }
         }
-        .onChange(of: playback?.track?.uri) { _ in
-            if playback?.track != nil, lyricsPlacement == .trailing && centerLyricsPreferred {
-                showLyrics = true
-            }
-        }
-        .onChange(of: lyricsPlacement) { placement in
-            if placement == .trailing && centerLyricsPreferred && playback?.track != nil {
-                showLyrics = true
-            }
-        }
+        .onChange(of: playback?.track?.uri) { _ in showPreferredLyrics() }
+        .onChange(of: lyricsPlacement) { _ in showPreferredLyrics() }
         .onAppear {
             controller.preference = sourcePreference
             if isDemo { showLyrics = true }
-            if lyricsPlacement == .trailing && centerLyricsPreferred && playback?.track != nil {
-                showLyrics = true
-            }
+            showPreferredLyrics()
         }
         .background {
-            if activity == 2 { playbackEvents }
+            if activity == .monitoring { playbackEvents }
         }
         .sheet(isPresented: $showQueue) { SpotifyQueueSheet(controller: controller, isDemo: isDemo) }
         .sheet(isPresented: $showSpotifyAccount) {
@@ -347,6 +334,10 @@ struct SpotifyPanel: View {
 
     private func openQueue() {
         if SpotifyAPI.isSignedIn { showQueue = true } else { showSpotifyAccount = true }
+    }
+
+    private func showPreferredLyrics() {
+        if lyricsPlacement == .trailing && centerLyricsPreferred && playback?.track != nil { showLyrics = true }
     }
 
     private func toggleLyrics() {
@@ -371,19 +362,13 @@ struct SpotifyPanel: View {
 
     private var playbackEvents: some View {
         Color.clear
-            .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { notification in
-                if let notice = SpotifyDesktop.notice(from: notification.userInfo) {
-                    controller.apply(notice, from: .spotify)
-                } else {
-                    controller.requestRefresh()
-                }
-            }
-            .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.changes)) { applyMusicNotice($0) }
-            .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.iTunesChanges)) { applyMusicNotice($0) }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: SpotifyDesktop.changes)) { playbackChanged($0, from: .spotify) }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.changes)) { playbackChanged($0, from: .music) }
+            .onReceive(DistributedNotificationCenter.default().publisher(for: MusicDesktop.iTunesChanges)) { playbackChanged($0, from: .music) }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { notification in
                 let id = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
                 guard id == controller.source.identifier ||
-                    (sourcePreference == .auto && (id == SpotifyDesktop.identifier || id == MusicDesktop.identifier)) else { return }
+                    (sourcePreference == .auto && (id == FocusMusicPlayer.spotify.identifier || id == FocusMusicPlayer.music.identifier)) else { return }
                 Task { await controller.refresh(selectPlayer: true) }
             }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { notification in
@@ -478,15 +463,9 @@ struct SpotifyPanel: View {
                 }
             }
             if showLyrics, lyricsPlacement == .below {
-                SpotifyLyricsPanel(
-                    track: playback?.track,
-                    playback: playback,
-                    active: active && controller.playerAvailable,
-                    isDemo: isDemo,
-                    seek: { controller.perform(.seek($0)) }
-                )
-                .layoutPriority(-1)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                lyricsPanel
+                    .layoutPriority(-1)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
             if let message = controller.message {
                 Text(message).foregroundStyle(.red).font(.caption)
@@ -500,7 +479,7 @@ struct SpotifyPanel: View {
         .padding(18)
         .background {
             let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-            if canvas.tinted && albumTintEnabled {
+            if canvas.tinted {
                 shape.fill(LinearGradient(colors: [canvas.top, canvas.bottom], startPoint: .top, endPoint: .bottom))
             } else {
                 shape.fill(.ultraThinMaterial)
@@ -509,9 +488,9 @@ struct SpotifyPanel: View {
         }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(canvas.tinted && albumTintEnabled ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+                .strokeBorder(canvas.tinted ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
         }
-        .environment(\.colorScheme, canvas.tinted && albumTintEnabled ? .dark : colorScheme)
+        .environment(\.colorScheme, canvas.tinted ? .dark : colorScheme)
     }
 
     private var artworkURL: URL? {
@@ -740,7 +719,7 @@ struct SpotifyPanel: View {
                     controller.perform(.seek(target))
                 }
             )
-            .tint(canvas.tinted && albumTintEnabled ? canvas.accent : focusActionTint)
+            .tint(canvas.tinted ? canvas.accent : focusActionTint)
             .frame(minWidth: 24)
             .layoutPriority(-1)
             .accessibilityLabel("Track position")

@@ -392,18 +392,25 @@ pub fn parse_entry(raw: &str) -> Option<Entry> {
 }
 
 fn clean_entry(raw: &str) -> Option<String> {
-    let text = raw.trim();
-    let text = text.split_once("://").map_or(text, |(_, rest)| rest);
-    let text = text.rsplit_once('@').map_or(text, |(_, rest)| rest);
-    let mut text = text.split_once(['?', '#']).map_or(text, |(host, _)| host);
-    if let Some(index) = text.find('/') {
-        let mask_token = text[index + 1..].split(':').next().unwrap_or("");
-        let mask_ok = mask_token.parse::<u16>().ok().is_some_and(|value| (1..=128).contains(&value));
-        if !mask_ok {
-            text = &text[..index];
+    // Only the authority may contain credentials. A profile path or query
+    // can contain '@', and a numeric URL path is not a network mask.
+    let text = raw.trim().split(['?', '#']).next()?;
+    let url = text
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'));
+    let address = url.map_or(text, |(_, rest)| rest);
+    let (authority, path) = address.split_once('/').unwrap_or((address, ""));
+    let host = authority.rsplit('@').next()?;
+    let mut text = host.to_ascii_lowercase();
+    if url.is_none() && !path.is_empty() && is_ip(host.trim_matches(['[', ']'])) {
+        let (bits, port) = path.split_once(':').unwrap_or((path, ""));
+        if matches!(bits.parse::<u8>(), Ok(1..=128))
+            && (port.is_empty() || port.parse::<u16>().is_ok())
+        {
+            text.push('/');
+            text.push_str(path);
         }
     }
-    let mut text = text.to_ascii_lowercase();
     text.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '[' | ']'));
     if text.is_empty() { None } else { Some(text) }
 }
@@ -611,8 +618,9 @@ fn render_rules(specs: &[Spec], allowlist: bool, allow_local: bool) -> String {
         rules.push_str("block return out proto udp from any to any\n");
         if allow_local {
             for network in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"] {
-                rules.push_str(&pass_line("tcp", network));
-                rules.push_str(&pass_line("udp", network));
+                for proto in ["tcp", "udp"] {
+                    writeln!(rules, "pass out proto {proto} from any to {network}").unwrap();
+                }
             }
         }
     }
@@ -631,18 +639,14 @@ fn render_rules(specs: &[Spec], allowlist: bool, allow_local: bool) -> String {
     }
     if allowlist {
         for (proto, port) in [("tcp", 53), ("udp", 53), ("udp", 123), ("tcp", 67), ("udp", 67), ("tcp", 68), ("udp", 68), ("udp", 5353), ("tcp", 5353)] {
-            rules.push_str(&format!("pass out proto {proto} from any to any port {port}\n"));
+            writeln!(rules, "pass out proto {proto} from any to any port {port}").unwrap();
         }
     }
     rules
 }
 
-fn pass_line(proto: &str, dest: &str) -> String {
-    format!("pass out proto {proto} from any to {dest}\n")
-}
-
 pub fn render_hosts(original: &str, domains: &[String]) -> String {
-    let mut base = strip_block(original);
+    let mut base = strip_block(original, HOSTS_HEADER, HOSTS_FOOTER);
     if !base.ends_with('\n') && !base.is_empty() {
         base.push('\n');
     }
@@ -658,90 +662,78 @@ pub fn render_hosts(original: &str, domains: &[String]) -> String {
 }
 
 pub fn hosts_block_present(text: &str) -> bool {
-    text.contains(HOSTS_HEADER)
+    text.lines().any(|line| line == HOSTS_HEADER)
 }
 
-fn strip_block(original: &str) -> String {
-    let Some(start) = original.find(HOSTS_HEADER) else {
+fn split_marker<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == marker {
+            return Some((&text[..offset], &text[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn strip_block(original: &str, header: &str, footer: &str) -> String {
+    let Some((prefix, body)) = split_marker(original, header) else {
         return original.to_string();
     };
-    let mut delete_from = start;
-    if delete_from > 0 && original.as_bytes()[delete_from - 1] == b'\n' {
-        delete_from -= 1;
-    }
-    let after_header = start + HOSTS_HEADER.len();
-    let end = if let Some(relative) = original[after_header..].find(HOSTS_FOOTER) {
-        let mut stop = after_header + relative + HOSTS_FOOTER.len();
-        if original.as_bytes().get(stop) == Some(&b'\n') {
-            stop += 1;
-        }
-        stop
+    // Remove our blank separator, never the previous line's own newline.
+    let prefix = if prefix == "\n" || prefix.ends_with("\n\n") {
+        &prefix[..prefix.len() - 1]
+    } else if prefix == "\r\n" || prefix.ends_with("\n\r\n") {
+        &prefix[..prefix.len() - 2]
     } else {
-        let rest = &original[after_header..];
-        let mut consumed = after_header;
-        for line in rest.split_inclusive('\n') {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("0.0.0.0") || trimmed.starts_with("::") {
-                consumed += line.len();
+        prefix
+    };
+    let suffix = if let Some((_, rest)) = split_marker(body, footer) {
+        rest
+    } else {
+        // A truncated stanza ends at the first line we didn't generate.
+        let mut rest = body;
+        for line in body.split_inclusive('\n') {
+            let text = line.trim_end_matches(['\r', '\n']);
+            let belongs = if header == HOSTS_HEADER {
+                text.starts_with("0.0.0.0\t") || text.starts_with("::\t")
             } else {
+                text == PF_ANCHOR || text == pf_load_anchor()
+            };
+            if !belongs {
                 break;
             }
+            rest = &rest[line.len()..];
         }
-        consumed
+        rest
     };
-    let mut text = String::new();
-    text.push_str(&original[..delete_from]);
-    text.push_str(&original[end.min(original.len())..]);
-    text
+    [prefix, suffix].concat()
+}
+
+const PF_ANCHOR: &str = "anchor \"local.focus\"";
+
+fn pf_load_anchor() -> String {
+    format!("load {PF_ANCHOR} from \"{ANCHOR_FILE}\"")
 }
 
 pub fn splice_pf_conf(original: &str, enable: bool) -> Result<String, String> {
     if original.trim().is_empty() {
         return Err("pf.conf is empty, so Focus left it unchanged.".into());
     }
-    let mut base = strip_pf(original);
+    let mut base = strip_block(original, PF_HEADER, PF_FOOTER);
     if !base.ends_with('\n') {
         base.push('\n');
     }
     if !enable {
         return Ok(base);
     }
-    base.push('\n');
-    base.push_str(PF_HEADER);
-    base.push('\n');
-    base.push_str("anchor \"local.focus\"\n");
-    base.push_str("load anchor \"local.focus\" from \"/etc/pf.anchors/local.focus\"\n");
-    base.push_str(PF_FOOTER);
-    base.push('\n');
+    writeln!(base, "\n{PF_HEADER}\n{PF_ANCHOR}").unwrap();
+    writeln!(base, "{}\n{PF_FOOTER}", pf_load_anchor()).unwrap();
     Ok(base)
 }
 
 pub fn pf_anchor_present(text: &str) -> bool {
-    text.contains(PF_HEADER)
-}
-
-fn strip_pf(original: &str) -> String {
-    let Some(start) = original.find(PF_HEADER) else {
-        return original.to_string();
-    };
-    let mut delete_from = start;
-    if delete_from > 0 && original.as_bytes()[delete_from - 1] == b'\n' {
-        delete_from -= 1;
-    }
-    let after = start + PF_HEADER.len();
-    let end = if let Some(relative) = original[after..].find(PF_FOOTER) {
-        let mut stop = after + relative + PF_FOOTER.len();
-        if original.as_bytes().get(stop) == Some(&b'\n') {
-            stop += 1;
-        }
-        stop
-    } else {
-        after
-    };
-    let mut text = String::new();
-    text.push_str(&original[..delete_from]);
-    text.push_str(&original[end.min(original.len())..]);
-    text
+    text.lines().any(|line| line == PF_HEADER)
 }
 
 /// Preserve the first occurrence and rule order. Borrow the keys for the first
@@ -1012,7 +1004,30 @@ mod tests {
     #[test]
     fn addresses_and_ports_survive_url_cleanup() {
         for (input, host, mask, port) in [
-            (" HTTPS://user@Example.COM:8443/watch?v=1 ", "example.com", 0, 8443),
+            (
+                " HTTPS://user@Example.COM:8443/watch?v=1 ",
+                "example.com",
+                0,
+                8443,
+            ),
+            (
+                "https://example.test/@profile?email=a@b.test",
+                "example.test",
+                0,
+                0,
+            ),
+            ("https://example.test/24", "example.test", 0, 0),
+            ("example.test/1", "example.test", 0, 0),
+            ("example.test:8443/24", "example.test", 0, 8443),
+            ("user@example.test/1", "example.test", 0, 0),
+            ("https://192.0.2.0/24", "192.0.2.0", 0, 0),
+            ("example.test/@person", "example.test", 0, 0),
+            (
+                "example.test?redirect=https://other.test/",
+                "example.test",
+                0,
+                0,
+            ),
             ("example.com/stream", "example.com", 0, 0),
             ("192.0.2.0/24:443", "192.0.2.0", 24, 443),
             ("[2001:db8::1]/64:80", "2001:db8::1", 64, 80),
@@ -1021,6 +1036,47 @@ mod tests {
         ] {
             assert_eq!(parse_entry(input), Some(Entry { host: host.into(), port, mask }), "{input}");
         }
+    }
+
+    #[test]
+    fn removing_a_block_preserves_adjacent_lines_and_loopback_entries() {
+        let hosts = format!("127.0.0.1\tlocalhost\n{HOSTS_HEADER}\n0.0.0.0\texample.test\n::\texample.test\n::1\tlocalhost\n# note\n");
+        assert_eq!(
+            render_hosts(&hosts, &[]),
+            "127.0.0.1\tlocalhost\n::1\tlocalhost\n# note\n"
+        );
+        let pf =
+            format!("set skip on lo0\n{PF_HEADER}\nanchor \"local.focus\"\n{PF_FOOTER}\n# note\n");
+        assert_eq!(
+            splice_pf_conf(&pf, false).unwrap(),
+            "set skip on lo0\n# note\n"
+        );
+        let enabled = splice_pf_conf(&pf, true).unwrap();
+        assert_eq!(splice_pf_conf(&enabled, true).unwrap(), enabled);
+    }
+
+    #[test]
+    fn only_exact_marker_lines_belong_to_focus() {
+        let hosts = "# BEGIN FOCUS BLOCKLIST CONFIGURATION\n0.0.0.0\tmy-site.example\n# END FOCUS BLOCKLIST CONFIGURATION\n";
+        assert!(!hosts_block_present(hosts));
+        assert_eq!(render_hosts(hosts, &[]), hosts);
+        let pf = "# BEGIN FOCUS ANCHORS\nanchor \"example\"\n# END FOCUS ANCHORS\n";
+        assert!(!pf_anchor_present(pf));
+        assert_eq!(splice_pf_conf(pf, false).unwrap(), pf);
+        let crlf = render_hosts("::1\tlocalhost\n", &["example.test".into()]).replace('\n', "\r\n");
+        assert!(hosts_block_present(&crlf));
+        assert_eq!(render_hosts(&crlf, &[]), "::1\tlocalhost\r\n");
+    }
+
+    #[test]
+    fn truncated_anchor_does_not_consume_an_unrelated_rule() {
+        let original = "set skip on lo0\n";
+        let enabled = splice_pf_conf(original, true).unwrap();
+        let broken = enabled.replace(PF_FOOTER, "anchor \"user-rule\"");
+        assert_eq!(
+            splice_pf_conf(&broken, false).unwrap(),
+            "set skip on lo0\nanchor \"user-rule\"\n"
+        );
     }
 
     #[test]
