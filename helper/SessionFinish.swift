@@ -24,12 +24,8 @@ enum SessionFinish {
         )
     }
 
-    static func playSound() {
+    static func announce(title: String) {
         alarm.play()
-    }
-
-    static func announce(title: String, playSound: Bool) {
-        if playSound { alarm.play() }
         showHUD(title: title)
     }
 

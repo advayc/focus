@@ -1,34 +1,27 @@
 import { Action, ActionPanel, confirmAlert, Alert, Form, Icon, List, showToast, Toast, useNavigation } from "@raycast/api";
 import { useCallback, useEffect, useState } from "react";
-import { addGroup, groups, renameGroup, deleteGroup, groupColor, setGroupColor } from "./lib/storage";
+import { deleteGroup, groups, saveGroup } from "./lib/storage";
 
 export function GroupForm({ original, onSaved }: { original?: string; onSaved: () => void }) {
   const { pop } = useNavigation();
-  const [color, setColor] = useState("0");
-  useEffect(() => { if (original) void groupColor(original).then((value) => setColor(String(value))); }, [original]);
-  async function submit(values: { name: string }) {
+  async function submit({ name, color }: { name: string; color: string }) {
     const toast = await showToast({ style: Toast.Style.Animated, title: original ? "Renaming group" : "Creating group" });
     try {
-      if (original) {
-        await renameGroup(original, values.name);
-        toast.title = "Group renamed";
-      } else {
-        const result = await addGroup(values.name);
-        toast.title = result.existing ? "Group already exists" : "Group created";
-        toast.message = result.name;
-      }
-      await setGroupColor(values.name.trim(), Number(color));
+      const result = await saveGroup(name, original, color === "keep" ? undefined : Number(color));
+      toast.title = result.existing ? "Group already exists" : original ? "Group saved" : "Group created";
+      toast.message = result.name;
       toast.style = Toast.Style.Success;
       onSaved(); pop();
     } catch (error) {
       toast.style = Toast.Style.Failure;
-      toast.title = original ? "Could not rename group" : "Could not create group";
+      toast.title = "Could not save group";
       toast.message = error instanceof Error ? error.message : undefined;
     }
   }
-  return <Form actions={<ActionPanel><Action.SubmitForm title={original ? "Save Group Name" : "Save Group"} onSubmit={submit} /></ActionPanel>}>
+  return <Form actions={<ActionPanel><Action.SubmitForm title="Save Group" onSubmit={submit} /></ActionPanel>}>
     <Form.TextField id="name" title="Subject / Group" defaultValue={original} placeholder="e.g. Mathematics" />
-    <Form.Dropdown id="color" title="Color" value={color} onChange={setColor}>
+    <Form.Dropdown id="color" title="Color" defaultValue={original ? "keep" : "0"}>
+      {original && <Form.Dropdown.Item value="keep" title="Keep current color" />}
       {["Blue", "Green", "Orange", "Purple", "Pink", "Teal"].map((name, index) => <Form.Dropdown.Item key={name} value={String(index)} title={name} />)}
     </Form.Dropdown>
     <Form.Description text={original ? "Renaming a group also updates its existing sessions." : "This group will be offered when you start a block."} />

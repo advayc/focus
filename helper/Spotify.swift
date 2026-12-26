@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import ImageIO
 import SwiftUI
 
@@ -30,11 +29,7 @@ struct SpotifyPlayback: Hashable {
 }
 
 enum SpotifyDesktop {
-    static let identifier = "com.spotify.client"
     static let changes = Notification.Name("com.spotify.client.PlaybackStateChanged")
-    static var running: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty }
-    static var installed: Bool { NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) != nil }
-
     enum Command {
         case toggle, stop, next, previous, seek(Double)
     }
@@ -45,30 +40,14 @@ enum SpotifyDesktop {
         var position: Double?
     }
 
-    struct ScriptError: LocalizedError {
-        let code: Int
-
-        var errorDescription: String? {
-            switch code {
-            case -1743:
-                return "Allow Spotify access under System Settings → Privacy & Security → Automation, then retry."
-            case -600, -609:
-                return "Open Spotify, then retry."
-            case -1712:
-                return "Spotify didn’t respond. If macOS is asking for access, choose Allow, then retry."
-            default:
-                return "Spotify didn’t respond. Check the desktop app and retry."
-            }
-        }
-    }
-
     /// Spotify posts this as soon as the track or transport changes. It is the fast path for the title.
     static func notice(from userInfo: [AnyHashable: Any]?) -> Notice? {
         guard let state = (userInfo?["Player State"] as? String)?.lowercased(),
               state == "playing" || state == "paused" || state == "stopped" else { return nil }
         guard state != "stopped" else { return Notice(state: state, track: nil, position: 0) }
+        let position = seconds(userInfo?["Playback Position"]) ?? seconds(userInfo?["Position"])
         let title = userInfo?["Name"] as? String ?? ""
-        guard !title.isEmpty else { return Notice(state: state, track: nil, position: seconds(userInfo?["Playback Position"]) ?? seconds(userInfo?["Position"])) }
+        guard !title.isEmpty else { return Notice(state: state, track: nil, position: position) }
         let track = SpotifyTrack(
             title: title,
             artist: userInfo?["Artist"] as? String ?? "",
@@ -77,11 +56,11 @@ enum SpotifyDesktop {
             artwork: nil,
             duration: trackLength(userInfo?["Duration"])
         )
-        return Notice(state: state, track: track, position: seconds(userInfo?["Playback Position"]) ?? seconds(userInfo?["Position"]))
+        return Notice(state: state, track: track, position: position)
     }
 
     static func merge(current: SpotifyPlayback?, notice: Notice, now: Date = .now) -> SpotifyPlayback {
-        let sameTrack = same(current?.track, notice.track)
+        let sameTrack = Self.sameTrack(current?.track, notice.track)
         let position = notice.position ?? (sameTrack ? current?.position(at: now) ?? 0 : 0)
         var track = notice.track
         if track?.artwork == nil, sameTrack, let artwork = current?.track?.artwork {
@@ -90,7 +69,7 @@ enum SpotifyDesktop {
         return SpotifyPlayback(state: notice.state, track: track, position: position, captured: now)
     }
 
-    private static func same(_ current: SpotifyTrack?, _ next: SpotifyTrack?) -> Bool {
+    static func sameTrack(_ current: SpotifyTrack?, _ next: SpotifyTrack?) -> Bool {
         guard let current, let next else { return false }
         if !current.uri.isEmpty && !next.uri.isEmpty { return current.uri == next.uri }
         return current.title == next.title && current.artist == next.artist
@@ -103,257 +82,8 @@ enum SpotifyDesktop {
     }
 
     private static func seconds(_ value: Any?) -> Double? {
-        let raw: Double?
-        switch value {
-        case let number as NSNumber: raw = number.doubleValue
-        case let number as Double: raw = number
-        case let number as Int: raw = Double(number)
-        default: raw = nil
-        }
-        guard let raw, raw.isFinite, raw >= 0 else { return nil }
+        guard let raw = (value as? NSNumber)?.doubleValue, raw.isFinite, raw >= 0 else { return nil }
         return raw
-    }
-
-    static func parseSnapshot(_ output: String) -> SpotifyPlayback? {
-        guard output.first == "{", output.last == "}" else { return nil }
-        var items: [String] = []
-        var value = ""
-        var quoted = false
-        var escaped = false
-        var stringValue = false
-        for character in output.dropFirst().dropLast() {
-            if escaped {
-                value.append(character)
-                escaped = false
-            } else if quoted && character == "\\" {
-                escaped = true
-            } else if character == "\"" {
-                quoted.toggle()
-                stringValue = true
-            } else if character == "," && !quoted {
-                items.append(stringValue ? value : value.trimmingCharacters(in: .whitespaces))
-                value = ""
-                stringValue = false
-            } else if quoted || (!stringValue && (character != " " || !value.isEmpty)) {
-                value.append(character)
-            }
-        }
-        items.append(stringValue ? value : value.trimmingCharacters(in: .whitespaces))
-        guard !quoted, items.count == 8, let rawDuration = Double(items[6]), let position = Double(items[7]),
-              rawDuration.isFinite, rawDuration >= 0, position.isFinite else { return nil }
-        // Spotify's current desktop dictionary labels this field seconds, but the player returns milliseconds.
-        let artwork = URL(string: items[5]).flatMap { $0.scheme == "https" ? $0 : nil }
-        let track = items[1].isEmpty ? nil : SpotifyTrack(
-            title: items[1], artist: items[2], album: items[3], uri: items[4], artwork: artwork, duration: rawDuration / 1000
-        )
-        return SpotifyPlayback(state: items[0], track: track, position: position, captured: .now)
-    }
-
-    @MainActor static func open(_ url: URL? = nil, activate: Bool = true) async -> String? {
-        let workspace = NSWorkspace.shared
-        guard let app = workspace.urlForApplication(withBundleIdentifier: identifier) else {
-            return "Install Spotify for Mac to use music controls."
-        }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = activate
-        do {
-            if let url { _ = try await workspace.open([url], withApplicationAt: app, configuration: config) }
-            else { _ = try await workspace.openApplication(at: app, configuration: config) }
-            return nil
-        } catch {
-            return "Could not open Spotify. \(error.localizedDescription)"
-        }
-    }
-}
-
-/// Talks to the Spotify desktop app with Apple Events on one queue.
-/// A fresh osascript process was most of the old delay; a warm event is a few milliseconds.
-final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "local.focusledger.spotify")
-    private var specs: (state: NSAppleEventDescriptor, position: NSAppleEventDescriptor, name: NSAppleEventDescriptor, artist: NSAppleEventDescriptor, album: NSAppleEventDescriptor, duration: NSAppleEventDescriptor, uri: NSAppleEventDescriptor, art: NSAppleEventDescriptor)?
-    /// The last complete track read. Only touched on `queue`.
-    private var lastTrack: SpotifyTrack?
-
-    func read(timeout: TimeInterval = 1.2) async throws -> SpotifyPlayback {
-        try await enqueue { try self.readSync(timeout: timeout) }
-    }
-
-    func send(_ command: SpotifyDesktop.Command, timeout: TimeInterval = 1.2) async throws {
-        try await enqueue { try self.perform(command, timeout: timeout) }
-    }
-
-    func volume() async throws -> Double {
-        try await enqueue { try self.scalar(self.get(self.specifier("pVol"), timeout: 1.2)) }
-    }
-
-    func setVolume(_ value: Double) async throws {
-        try await enqueue {
-            let event = try self.event(AEEventClass(kAECoreSuite), AEEventID(kAESetData))
-            event.setParam(try self.specifier("pVol"), forKeyword: keyDirectObject)
-            event.setParam(NSAppleEventDescriptor(int32: Int32(value.rounded())), forKeyword: keyAEData)
-            _ = try self.send(event, timeout: 1.2)
-        }
-    }
-
-    private func enqueue<T>(_ work: @escaping () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do { continuation.resume(returning: try work()) }
-                catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
-
-    private func prepare() throws {
-        if specs != nil { return }
-        let track = try specifier("pTrk")
-        specs = (
-            try specifier("pPlS"),
-            try specifier("pPos"),
-            try specifier("pnam", container: track),
-            try specifier("pArt", container: track),
-            try specifier("pAlb", container: track),
-            try specifier("pDur", container: track),
-            try specifier("spur", container: track),
-            try specifier("aUrl", container: track)
-        )
-    }
-
-    private func readSync(timeout: TimeInterval) throws -> SpotifyPlayback {
-        try prepare()
-        guard let specs else { throw SpotifyDesktop.ScriptError(code: -1712) }
-        let state = playerState(try get(specs.state, timeout: timeout))
-        if state == "stopped" { return SpotifyPlayback(state: state, track: nil, position: 0, captured: .now) }
-        let position = max(0, scalar(try get(specs.position, timeout: timeout)))
-        // The track URI identifies the song. While it stays the same, the five other track
-        // reads would return the same values, so a refresh costs three events instead of eight.
-        let uri = (try? string(specs.uri, timeout: timeout)) ?? ""
-        if !uri.isEmpty, let lastTrack, lastTrack.uri == uri {
-            return SpotifyPlayback(state: state, track: lastTrack, position: position, captured: .now)
-        }
-        let title = (try? string(specs.name, timeout: timeout)) ?? ""
-        guard !title.isEmpty else {
-            lastTrack = nil
-            return SpotifyPlayback(state: state, track: nil, position: position, captured: .now)
-        }
-        let duration = (try? get(specs.duration, timeout: timeout)).map { SpotifyDesktop.trackLength(scalar($0)) } ?? 0
-        let artwork = URL(string: (try? string(specs.art, timeout: timeout)) ?? "").flatMap { $0.scheme == "https" ? $0 : nil }
-        let track = SpotifyTrack(
-            title: title,
-            artist: (try? string(specs.artist, timeout: timeout)) ?? "",
-            album: (try? string(specs.album, timeout: timeout)) ?? "",
-            uri: uri,
-            artwork: artwork,
-            duration: duration
-        )
-        // Spotify can report the artwork a moment after a track starts. Cache only complete reads.
-        lastTrack = artwork == nil || duration == 0 ? nil : track
-        return SpotifyPlayback(state: state, track: track, position: position, captured: .now)
-    }
-
-    private func perform(_ command: SpotifyDesktop.Command, timeout: TimeInterval) throws {
-        try prepare()
-        switch command {
-        case .toggle: try emit("PlPs", timeout: timeout)
-        case .next: try emit("Next", timeout: timeout)
-        case .previous: try emit("Prev", timeout: timeout)
-        case .stop:
-            try emit("Paus", timeout: timeout)
-            try setPosition(0, timeout: timeout)
-        case .seek(let seconds): try setPosition(max(0, seconds), timeout: timeout)
-        }
-    }
-
-    private func emit(_ identifier: String, timeout: TimeInterval) throws {
-        _ = try send(try event(four("spfy"), four(identifier)), timeout: timeout)
-    }
-
-    private func setPosition(_ seconds: Double, timeout: TimeInterval) throws {
-        guard let specs else { throw SpotifyDesktop.ScriptError(code: -1712) }
-        let event = try event(AEEventClass(kAECoreSuite), AEEventID(kAESetData))
-        event.setParam(specs.position, forKeyword: keyDirectObject)
-        event.setParam(NSAppleEventDescriptor(double: seconds), forKeyword: keyAEData)
-        _ = try send(event, timeout: timeout)
-    }
-
-    private func get(_ object: NSAppleEventDescriptor, timeout: TimeInterval) throws -> NSAppleEventDescriptor {
-        let event = try event(AEEventClass(kAECoreSuite), AEEventID(kAEGetData))
-        event.setParam(object, forKeyword: keyDirectObject)
-        let reply = try send(event, timeout: timeout)
-        guard let direct = reply.paramDescriptor(forKeyword: keyDirectObject) else { throw SpotifyDesktop.ScriptError(code: -1712) }
-        return direct
-    }
-
-    private func string(_ object: NSAppleEventDescriptor, timeout: TimeInterval) throws -> String {
-        try get(object, timeout: timeout).stringValue ?? ""
-    }
-
-    private func send(_ event: NSAppleEventDescriptor, timeout: TimeInterval) throws -> NSAppleEventDescriptor {
-        do {
-            let options: NSAppleEventDescriptor.SendOptions = [.waitForReply, .neverInteract]
-            let reply = try event.sendEvent(options: options, timeout: timeout)
-            if let code = reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value, code != 0 {
-                throw SpotifyDesktop.ScriptError(code: Int(code))
-            }
-            return reply
-        } catch let error as SpotifyDesktop.ScriptError {
-            throw error
-        } catch {
-            throw SpotifyDesktop.ScriptError(code: (error as NSError).code)
-        }
-    }
-
-    /// Targeting the running process avoids launching Spotify as a side effect of an event.
-    private func event(_ klass: AEEventClass, _ identifier: AEEventID) throws -> NSAppleEventDescriptor {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: SpotifyDesktop.identifier).first,
-              app.processIdentifier > 0 else { throw SpotifyDesktop.ScriptError(code: -600) }
-        return NSAppleEventDescriptor(
-            eventClass: klass,
-            eventID: identifier,
-            targetDescriptor: NSAppleEventDescriptor(processIdentifier: app.processIdentifier),
-            returnID: AEReturnID(kAutoGenerateReturnID),
-            transactionID: AETransactionID(kAnyTransactionID)
-        )
-    }
-
-    private func specifier(_ code: String, container: NSAppleEventDescriptor? = nil) throws -> NSAppleEventDescriptor {
-        var key = AEDesc()
-        var raw = four(code)
-        guard AECreateDesc(typeType, &raw, MemoryLayout<OSType>.size, &key) == noErr else { throw SpotifyDesktop.ScriptError(code: -1712) }
-        var containerDesc = AEDesc()
-        if let container, let source = container.aeDesc {
-            guard AEDuplicateDesc(source, &containerDesc) == noErr else { throw SpotifyDesktop.ScriptError(code: -1712) }
-        } else if AECreateDesc(typeNull, nil, 0, &containerDesc) != noErr {
-            throw SpotifyDesktop.ScriptError(code: -1712)
-        }
-        var result = AEDesc()
-        let err = CreateObjSpecifier(typeProperty, &containerDesc, DescType(formPropertyID), &key, true, &result)
-        guard err == noErr else { throw SpotifyDesktop.ScriptError(code: Int(err)) }
-        return NSAppleEventDescriptor(aeDescNoCopy: &result)
-    }
-
-    private func playerState(_ descriptor: NSAppleEventDescriptor) -> String {
-        switch descriptor.enumCodeValue {
-        case four("kPSP"): return "playing"
-        case four("kPSp"): return "paused"
-        case four("kPSS"): return "stopped"
-        default: break
-        }
-        switch descriptor.stringValue {
-        case "kPSP", "playing", "Playing": return "playing"
-        case "kPSp", "paused", "Paused": return "paused"
-        default: return "stopped"
-        }
-    }
-
-    private func scalar(_ descriptor: NSAppleEventDescriptor) -> Double {
-        if let text = descriptor.stringValue, let value = Double(text), value.isFinite { return value }
-        if descriptor.doubleValue.isFinite, descriptor.doubleValue != 0 { return descriptor.doubleValue }
-        return Double(descriptor.int32Value)
-    }
-
-    private func four(_ text: String) -> OSType {
-        text.utf8.prefix(4).reduce(OSType(0)) { ($0 << 8) | OSType($1) }
     }
 }
 
@@ -364,8 +94,8 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     @Published private(set) var source: FocusMusicPlayer = .spotify
     @Published var message: String?
     var preference: FocusMusicSource = .auto
-    private let spotify = SpotifyBridge()
-    private let music = MusicBridge()
+    private let spotify = FocusPlaybackBridge(.spotify)
+    private let music = FocusPlaybackBridge(.music)
     private var enabled = false
     private var epoch = 0
     private var commandsInFlight = Set<Int>()
@@ -378,7 +108,6 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     private var refreshTask: Task<Void, Never>?
 
     private var bridge: FocusPlaybackBridge { source == .music ? music : spotify }
-    private var sourceRunning: Bool { source == .music ? MusicDesktop.running : SpotifyDesktop.running }
 
     private var lastPlayer: FocusMusicPlayer {
         get {
@@ -486,10 +215,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
         case .spotify: player = .spotify
         case .auto: player = source
         }
-        switch player {
-        case .music: return await MusicDesktop.open(activate: activate)
-        case .spotify: return await SpotifyDesktop.open(activate: activate)
-        }
+        return await player.open(activate: activate)
     }
 
     func connect() async -> Bool {
@@ -504,14 +230,14 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
             adopt(snapshot)
             return true
         }
-        if !sourceRunning { message = await openPlayer(activate: false) }
+        if !source.running { message = await openPlayer(activate: false) }
         guard enabled, !Task.isCancelled else { return false }
-        if !sourceRunning, preference == .auto, source != .music, MusicDesktop.installed {
+        if !source.running, preference == .auto, source != .music, FocusMusicPlayer.music.installed {
             select(.music)
             lastPlayer = source
-            message = await MusicDesktop.open(activate: false)
+            message = await FocusMusicPlayer.music.open(activate: false)
         }
-        guard sourceRunning else {
+        guard source.running else {
             if message == nil { message = "Open \(source.title), then retry." }
             return false
         }
@@ -523,7 +249,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
                 adopt(snapshot)
                 return true
             } catch {
-                guard sourceRunning, attempt < 11 else {
+                guard source.running, attempt < 11 else {
                     message = error.localizedDescription
                     return false
                 }
@@ -543,8 +269,8 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     private func resolveSource() async -> (player: FocusMusicPlayer, snapshot: SpotifyPlayback?) {
         if preference == .spotify { return (.spotify, nil) }
         if preference == .music { return (.music, nil) }
-        let spotifyRunning = SpotifyDesktop.running
-        let musicRunning = MusicDesktop.running
+        let spotifyRunning = FocusMusicPlayer.spotify.running
+        let musicRunning = FocusMusicPlayer.music.running
         // Probe both players only when they are competing, and reuse the chosen snapshot.
         var spotifySnapshot: SpotifyPlayback?
         var musicSnapshot: SpotifyPlayback?
@@ -556,7 +282,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
         }
         let player = preference.player(spotifyPlaying: spotifySnapshot?.playing == true, musicPlaying: musicSnapshot?.playing == true,
                                        spotifyRunning: spotifyRunning, musicRunning: musicRunning, last: lastPlayer,
-                                       spotifyInstalled: !spotifyRunning && !musicRunning && SpotifyDesktop.installed)
+                                       spotifyInstalled: !spotifyRunning && !musicRunning && FocusMusicPlayer.spotify.installed)
         return (player, player == .music ? musicSnapshot : spotifySnapshot)
     }
 
@@ -627,9 +353,9 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
         }
     }
 
-    func apply(_ notice: SpotifyDesktop.Notice, from player: FocusMusicPlayer? = nil) {
+    func apply(_ notice: SpotifyDesktop.Notice, from player: FocusMusicPlayer) {
         guard enabled else { return }
-        if let player, player != source {
+        if player != source {
             guard preference == .auto, notice.state == "playing" else { return }
             select(player)
             lastPlayer = player
@@ -652,7 +378,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
             adopt(snap)
         } catch {
             guard token == epoch, enabled, !Task.isCancelled else { return }
-            let running = sourceRunning
+            let running = source.running
             if playerAvailable != running { playerAvailable = running }
             if !running, playback != nil { playback = nil }
             if playback == nil, message != error.localizedDescription { message = error.localizedDescription }
@@ -666,7 +392,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     }
 
     private func absorbArtwork(_ snap: SpotifyPlayback) {
-        guard let current = playback, current.track?.artwork == nil, let art = snap.track?.artwork, sameTrack(current.track, snap.track) else { return }
+        guard let current = playback, current.track?.artwork == nil, let art = snap.track?.artwork, SpotifyDesktop.sameTrack(current.track, snap.track) else { return }
         playback = SpotifyPlayback(state: current.state, track: current.track?.withArtwork(art), position: current.position, captured: current.captured)
         rememberArtwork(playback)
     }
@@ -692,7 +418,7 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
     private func adopt(_ snap: SpotifyPlayback, tolerance: TimeInterval = 0.75) {
         if !playerAvailable { playerAvailable = true }
         var snap = decorate(snap)
-        if let current = playback, current.playing, snap.playing, sameTrack(current.track, snap.track) {
+        if let current = playback, current.playing, snap.playing, SpotifyDesktop.sameTrack(current.track, snap.track) {
             let local = current.position(at: .now)
             if abs(local - snap.position) < tolerance {
                 snap = SpotifyPlayback(state: snap.state, track: snap.track, position: current.position, captured: current.captured)
@@ -719,12 +445,6 @@ final class SpotifyBridge: FocusPlaybackBridge, @unchecked Sendable {
         if let uri = snap?.track?.uri, let art = snap?.track?.artwork, !uri.isEmpty {
             artwork.setObject(art as NSURL, forKey: uri as NSString)
         }
-    }
-
-    private func sameTrack(_ current: SpotifyTrack?, _ next: SpotifyTrack?) -> Bool {
-        guard let current, let next else { return false }
-        if !current.uri.isEmpty && !next.uri.isEmpty { return current.uri == next.uri }
-        return current.title == next.title && current.artist == next.artist
     }
 }
 

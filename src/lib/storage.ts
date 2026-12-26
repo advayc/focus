@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { blockHold, normalizeName, readSession, uniqueGroups, type Session } from "./model";
+import { blockHold, groupEdits, readSession, uniqueGroups, validateName, type Session } from "./model";
 import { fileSignature, waitForFile } from "./watch";
 import { startTracker } from "./tracker";
 
@@ -10,7 +10,7 @@ export const root = path.join(os.homedir(), "Library", "Application Support", "F
 const archivePath = path.join(root, "sessions.json");
 const groupPath = path.join(root, "groups");
 const commandPath = path.join(root, "commands");
-type Archive = { sessions: Session[]; groupNames: string[]; importedGroupFiles: Set<string>; groupColors: Record<string, number> };
+type Archive = { sessions: Session[]; groupNames: string[]; importedGroupFiles: Set<string> };
 /** The last parsed archive. A matching signature means the file hasn't changed since. */
 let cached: { signature: string; archive: Archive } | undefined;
 
@@ -23,12 +23,12 @@ async function readArchive(): Promise<Archive> {
     data = await fs.readFile(archivePath, "utf8");
   }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sessions: [], groupNames: [], importedGroupFiles: new Set(), groupColors: {} };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sessions: [], groupNames: [], importedGroupFiles: new Set() };
     throw error;
   }
   const parsed: unknown = JSON.parse(data);
   if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { sessions?: unknown }).sessions)) throw new Error("The session history is not in the expected format.");
-  const archive = parsed as { sessions: unknown[]; groupNames?: unknown; importedGroupFiles?: unknown; groupColors?: Record<string, number> };
+  const archive = parsed as { sessions: unknown[]; groupNames?: unknown; importedGroupFiles?: unknown };
   const result = archive.sessions.map(readSession);
   if (result.some((session) => session === null)) throw new Error("A session in the history is not in the expected format.");
   if (archive.groupNames !== undefined && (!Array.isArray(archive.groupNames) || archive.groupNames.some((name) => typeof name !== "string"))) throw new Error("The group list is not in the expected format.");
@@ -37,7 +37,6 @@ async function readArchive(): Promise<Archive> {
     sessions: (result as Session[]).sort((a, b) => b.start - a.start),
     groupNames: (archive.groupNames ?? []) as string[],
     importedGroupFiles: new Set((archive.importedGroupFiles ?? []) as string[]),
-    groupColors: archive.groupColors ?? {},
   };
   cached = { signature, archive: loaded };
   return loaded;
@@ -73,14 +72,6 @@ export async function groups(): Promise<string[]> {
   return uniqueGroups([...archive.groupNames, ...legacy, ...archive.sessions.map((session) => session.name)]);
 }
 
-export function validateName(input: string): string {
-  const name = input.trim();
-  if (!name) throw new Error("Enter a subject or group.");
-  if (name.length > 120 || /[\r\n\u0000-\u001f]/.test(name)) throw new Error("Use a single line of at most 120 characters.");
-  if (normalizeName(name) === normalizeName("Focus session")) throw new Error("Choose a name other than the default ‘Focus session’.");
-  return name;
-}
-
 async function sendCommand(command: Record<string, unknown>): Promise<void> {
   await fs.mkdir(commandPath, { recursive: true });
   const id = randomUUID();
@@ -106,24 +97,10 @@ async function sendCommand(command: Record<string, unknown>): Promise<void> {
   throw new Error("The tracker has not responded. The change is queued and will apply when it is running.");
 }
 
-export async function addGroup(input: string): Promise<{ name: string; existing: boolean }> {
-  const name = validateName(input);
-  const key = normalizeName(name);
-  const existing = (await groups()).find((item) => normalizeName(item) === key);
-  if (existing) return { name: existing, existing: true };
-  await sendCommand({ type: "addGroup", name });
-  return { name, existing: false };
-}
-
-export async function renameGroup(oldInput: string, newInput: string): Promise<void> {
-  const oldName = validateName(oldInput);
-  const name = validateName(newInput);
-  const available = new Set((await groups()).map(normalizeName));
-  const oldKey = normalizeName(oldName);
-  const newKey = normalizeName(name);
-  if (!available.has(oldKey)) throw new Error("That group no longer exists.");
-  if (oldKey !== newKey && available.has(newKey)) throw new Error("A group with that name already exists.");
-  await sendCommand({ type: "renameGroup", oldName, name });
+export async function saveGroup(input: string, original?: string, colorIndex?: number) {
+  const { name, existing, commands } = groupEdits(await groups(), input, original, colorIndex);
+  for (const command of commands) await sendCommand(command);
+  return { name, existing };
 }
 
 export async function renameSession(id: string, input: string): Promise<void> {
@@ -146,15 +123,4 @@ export async function openFocus(): Promise<void> {
 
 export async function deleteGroup(input: string): Promise<void> {
   await sendCommand({ type: "deleteGroup", name: validateName(input) });
-}
-
-export async function groupColor(name: string): Promise<number> {
-  const colors = (await readArchive()).groupColors;
-  const normalized = normalizeName(name);
-  const key = Object.keys(colors).find((item) => normalizeName(item) === normalized);
-  if (key && Number.isInteger(colors[key]) && colors[key] >= 0 && colors[key] < 6) return colors[key];
-  return [...Buffer.from(name.toLowerCase())].reduce((sum, byte) => (sum + byte) % 6, 0);
-}
-export async function setGroupColor(name: string, colorIndex: number): Promise<void> {
-  await sendCommand({ type: "setGroupColor", name: validateName(name), colorIndex });
 }

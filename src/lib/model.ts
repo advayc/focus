@@ -26,12 +26,12 @@ export function readSession(raw: unknown): Session | null {
   };
 }
 
-export function endOf(session: Session, now = Date.now()): number {
+function endOf(session: Session, now: number): number {
   return Math.max(session.start, session.actualEnd ?? Math.min(now, session.plannedEnd));
 }
 
 export function elapsed(session: Session, now = session.actualEnd ?? Date.now()): number {
-  return Math.max(0, endOf(session, now) - session.start);
+  return endOf(session, now) - session.start;
 }
 
 export function duration(milliseconds: number): string {
@@ -91,15 +91,46 @@ export function normalizeName(value: string): string {
   return value.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
 }
 
+const defaultName = normalizeName("Focus session");
+
+export function validateName(input: string): string {
+  const name = input.trim();
+  if (!name) throw new Error("Enter a subject or group.");
+  if (name.length > 120 || /[\u0000-\u001f]/.test(name)) throw new Error("Use a single line of at most 120 characters.");
+  if (normalizeName(name) === defaultName) throw new Error("Choose a name other than the default ‘Focus session’.");
+  return name;
+}
+
+/** Sending setGroupColor replaces the Mac app's custom color, even on a rename. */
+export function groupEdits(names: string[], input: string, original?: string, colorIndex?: number) {
+  const name = validateName(input);
+  const key = normalizeName(name);
+  const existing = names.find((item) => normalizeName(item) === key);
+  const commands = [];
+  if (original !== undefined) {
+    const oldName = validateName(original);
+    const oldKey = normalizeName(oldName);
+    if (!names.some((item) => normalizeName(item) === oldKey)) throw new Error("That group no longer exists.");
+    if (oldKey !== key && existing) throw new Error("A group with that name already exists.");
+    if (name !== oldName) commands.push({ type: "renameGroup", oldName, name });
+  } else {
+    if (existing) return { name: existing, existing: true, commands: [] };
+    commands.push({ type: "addGroup", name });
+  }
+  if (colorIndex !== undefined) commands.push({ type: "setGroupColor", name, colorIndex });
+  return { name, existing: false, commands };
+}
+
 export function uniqueGroups(names: string[]): string[] {
   const unique = new Map<string, string>();
-  const defaultName = normalizeName("Focus session");
   for (const name of new Set(names)) {
     const trimmed = name.trim();
     const key = normalizeName(trimmed);
     if (trimmed && key !== defaultName && !unique.has(key)) unique.set(key, trimmed);
   }
-  return [...unique.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  const result = [...unique.values()];
+  if (result.length > 1) result.sort(new Intl.Collator(undefined, { sensitivity: "base" }).compare);
+  return result;
 }
 
 /** Index completed work once per archive. Only open sessions change on a clock tick. */
@@ -138,8 +169,4 @@ export function prepareStatistics(sessions: Session[]) {
     })).sort((a, b) => b.ms - a.ms || a.name.localeCompare(b.name));
     return { days, totals };
   };
-}
-
-export function groupTotals(sessions: Session[], now = Date.now()): { name: string; ms: number }[] {
-  return prepareStatistics(sessions)(now).totals;
 }

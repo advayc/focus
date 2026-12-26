@@ -23,15 +23,6 @@ struct LyricDocument: Equatable, Sendable {
     let body: Body
 }
 
-enum LyricsHold {
-    /// A completed lookup belongs to the track that started it and always replaces the panel state.
-    static func shouldReplace(existingHasLyrics: Bool, with document: LyricDocument?) -> Bool {
-        _ = existingHasLyrics
-        _ = document
-        return true
-    }
-}
-
 enum LyricsCatalog {
     static func lookup(title: String, artist: String, album: String, duration: Double) async -> LyricDocument? {
         guard !Task.isCancelled else { return nil }

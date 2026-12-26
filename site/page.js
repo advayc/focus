@@ -15,6 +15,7 @@ function setupPlayer() {
   const buttons = [...chapters.querySelectorAll("button")];
   const hover = matchMedia("(hover: hover)");
   let idleTimer;
+  let activeChapter;
 
   function showControls() {
     player.classList.remove("idle");
@@ -41,17 +42,20 @@ function setupPlayer() {
   }
 
   function updateTime() {
-    if (Number.isFinite(video.duration)) seek.max = video.duration;
+    if (Number.isFinite(video.duration) && Number(seek.max) !== video.duration) {
+      seek.max = video.duration;
+      clock.lastElementChild.textContent = " / " + format(seek.max);
+    }
     seek.value = video.currentTime;
     seek.style.setProperty("--fill", video.currentTime / seek.max * 100 + "%");
     const time = format(video.currentTime);
     clock.firstElementChild.textContent = time;
-    clock.lastElementChild.textContent = " / " + format(seek.max);
     seek.setAttribute("aria-valuetext", time + " of " + format(seek.max));
-    const active = chapterAt(video.currentTime);
-    for (const button of buttons) {
-      if (button === active && !video.ended) button.setAttribute("aria-current", "true");
-      else button.removeAttribute("aria-current");
+    const chapter = video.ended ? undefined : chapterAt(video.currentTime);
+    if (chapter !== activeChapter) {
+      activeChapter?.removeAttribute("aria-current");
+      chapter?.setAttribute("aria-current", "true");
+      activeChapter = chapter;
     }
   }
 

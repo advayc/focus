@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { blockHold, readSession, countdown, duration, elapsed, groupTotals, lastSevenDays, prepareStatistics, uniqueGroups } from '../src/lib/model.ts';
+import { blockHold, readSession, countdown, duration, elapsed, groupEdits, lastSevenDays, prepareStatistics, uniqueGroups } from '../src/lib/model.ts';
 
 test('reads a paused block without trusting a client duration', () => {
   assert.equal(blockHold({ running: true, paused: true, remaining: 90 }), 90000);
@@ -64,7 +64,30 @@ test('normalizes groups and combines existing subject totals', () => {
     { id: 'a', name: 'Math', start: 0, plannedEnd: 60000, actualEnd: 60000 },
     { id: 'b', name: 'math', start: 100000, plannedEnd: 130000, actualEnd: 130000 },
   ];
-  assert.deepEqual(groupTotals(sessions), [{ name: 'Math', ms: 90000 }]);
+  assert.deepEqual(prepareStatistics(sessions)(130000).totals, [{ name: 'Math', ms: 90000 }]);
+});
+
+test('a rename keeps the Mac color and duplicate creation never recolors an existing group', () => {
+  const names = ['Café', 'Math'];
+  assert.deepEqual(groupEdits(names, ' Study ', 'Café').commands, [
+    { type: 'renameGroup', oldName: 'Café', name: 'Study' },
+  ]);
+  assert.deepEqual(groupEdits(names, 'CAFE', undefined, 0), { name: 'Café', existing: true, commands: [] });
+  assert.deepEqual(groupEdits(names, 'Math', 'Math').commands, []);
+  assert.throws(() => groupEdits(names, 'Math', 'Café'), /already exists/);
+  assert.throws(() => groupEdits(names, 'Math', 'Gone'), /no longer exists/);
+});
+
+test('an explicit palette selection uses the saved group name', () => {
+  assert.deepEqual(groupEdits([], ' Study ', undefined, 0).commands, [
+    { type: 'addGroup', name: 'Study' }, { type: 'setGroupColor', name: 'Study', colorIndex: 0 },
+  ]);
+  assert.deepEqual(groupEdits(['Math'], 'Math', 'Math', 3).commands, [
+    { type: 'setGroupColor', name: 'Math', colorIndex: 3 },
+  ]);
+  assert.deepEqual(groupEdits(['Math'], 'MATH', 'Math', 5).commands, [
+    { type: 'renameGroup', oldName: 'Math', name: 'MATH' }, { type: 'setGroupColor', name: 'MATH', colorIndex: 5 },
+  ]);
 });
 
 test('indexed statistics update only live time and roll the week forward at local midnight', () => {

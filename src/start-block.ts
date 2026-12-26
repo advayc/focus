@@ -1,7 +1,7 @@
 import { closeMainWindow, showToast, Toast } from "@raycast/api";
 import { openFocus } from "./lib/storage";
 
-export default async function Command() {
+export default async function showFocus() {
   try {
     await openFocus();
     await closeMainWindow();

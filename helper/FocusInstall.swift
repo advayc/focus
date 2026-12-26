@@ -5,6 +5,10 @@ enum FocusInstall {
         FocusBlock.supportURL.appendingPathComponent("Focus.app")
     }
 
+    static func isPreview(_ arguments: [String]) -> Bool {
+        arguments.contains { $0 == "--demo" || $0.hasPrefix("--preview-") || $0.hasPrefix("--export-") }
+    }
+
     static func shouldAdopt(
         running: URL = Bundle.main.bundleURL,
         arguments: [String] = CommandLine.arguments,
@@ -12,7 +16,7 @@ enum FocusInstall {
     ) -> Bool {
         if environment["FOCUS_SKIP_INSTALL"] == "1" { return false }
         if arguments.contains("--self-test") { return false }
-        if arguments.contains(where: { $0 == "--demo" || $0.hasPrefix("--preview-") || $0.hasPrefix("--export-") }) { return false }
+        if isPreview(arguments) { return false }
         return running.resolvingSymlinksInPath().standardizedFileURL
             != installedApp.resolvingSymlinksInPath().standardizedFileURL
     }

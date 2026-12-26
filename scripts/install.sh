@@ -53,43 +53,27 @@ download() {
   /usr/bin/curl -fL --retry 3 --retry-delay 1 -A "$UA" --progress-bar -o "$out" "$url"
 }
 
-resolve_install_app() {
-  if [ -n "${FOCUS_INSTALL_APP:-}" ] && [ -f "$FOCUS_INSTALL_APP" ]; then
-    printf '%s' "$FOCUS_INSTALL_APP"
-    return
-  fi
-  if [ -n "$local_dir" ] && [ -f "$local_dir/install-app.sh" ]; then
-    printf '%s' "$local_dir/install-app.sh"
-    return
-  fi
-  return 1
-}
-
 install_app() {
-  local app="$1"
-  local script
-  if script="$(resolve_install_app)"; then
-    /bin/bash "$script" "$app"
-    return
+  local app="$1" script
+  if [ -n "${FOCUS_INSTALL_APP:-}" ] && [ -f "$FOCUS_INSTALL_APP" ]; then
+    script="$FOCUS_INSTALL_APP"
+  elif [ -n "$local_dir" ] && [ -f "$local_dir/install-app.sh" ]; then
+    script="$local_dir/install-app.sh"
+  else
+    script="$work/install-app.sh"
+    download "$RAW_INSTALL_APP" "$script"
   fi
-  local tmp
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/focus-install-app.XXXXXX")"
-  download "$RAW_INSTALL_APP" "$tmp/install-app.sh"
-  chmod 755 "$tmp/install-app.sh"
-  /bin/bash "$tmp/install-app.sh" "$app"
-  rm -rf "$tmp"
+  /bin/bash "$script" "$app"
 }
 
 install_zip() {
   local zip="$1"
-  local extract
-  extract="$(mktemp -d "${TMPDIR:-/tmp}/focus-unzip.XXXXXX")"
+  local extract="$work/extracted"
   /usr/bin/ditto -x -k "$zip" "$extract"
   local app
   app="$(/usr/bin/find "$extract" -name Focus.app -type d -prune | /usr/bin/head -n 1)"
   if [ -z "$app" ]; then
     echo "The download did not contain Focus.app." >&2
-    rm -rf "$extract"
     exit 1
   fi
   local bundled="$extract/install-app.sh"
@@ -98,7 +82,6 @@ install_zip() {
   else
     install_app "$app"
   fi
-  rm -rf "$extract"
 }
 
 verify_zip() {
@@ -130,23 +113,17 @@ install_prebuilt() {
     install_zip "$FOCUS_ZIP"
     return
   fi
-  local work
-  work="$(mktemp -d "${TMPDIR:-/tmp}/focus-download.XXXXXX")"
   if ! download "$RELEASE_ZIP" "$work/Focus.zip"; then
-    rm -rf "$work"
     echo "Could not download a prebuilt Focus app from GitHub." >&2
     echo "See https://github.com/${REPO}/releases" >&2
     exit 1
   fi
-  if download "$RELEASE_SHA_URL" "$work/Focus.zip.sha256"; then
-    verify_zip "$work/Focus.zip" "$work/Focus.zip.sha256"
-  else
-    rm -rf "$work"
+  if ! download "$RELEASE_SHA_URL" "$work/Focus.zip.sha256"; then
     echo "Could not download the Focus checksum; not installing an unverified file." >&2
     exit 1
   fi
+  verify_zip "$work/Focus.zip" "$work/Focus.zip.sha256"
   install_zip "$work/Focus.zip"
-  rm -rf "$work"
 }
 
 install_from_source() {
@@ -168,17 +145,15 @@ install_from_source() {
       exit 1
     fi
   fi
-  local checkout project
+  local project
   if [ -n "$local_dir" ] && [ -f "$local_dir/../helper/main.swift" ]; then
     project="$(cd "$local_dir/.." && pwd)"
     echo "Building Focus from $project"
-    /bin/bash "$project/scripts/install-helper.sh"
-    return
+  else
+    project="$work/source"
+    git clone --depth 1 "https://github.com/${REPO}.git" "$project"
   fi
-  checkout="$(mktemp -d "${TMPDIR:-/tmp}/focus-src.XXXXXX")"
-  git clone --depth 1 "https://github.com/${REPO}.git" "$checkout"
-  /bin/bash "$checkout/scripts/install-helper.sh"
-  rm -rf "$checkout"
+  /bin/bash "$project/scripts/install-helper.sh"
 }
 
 need_macos
@@ -211,6 +186,9 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/focus-install.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
 
 case "$mode" in
   app) install_app "$app_path" ;;

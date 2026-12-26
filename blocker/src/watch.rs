@@ -29,9 +29,8 @@ pub struct Wake {
 }
 
 struct Watch {
-    path: PathBuf,
     kind: Kind,
-    fd: i32,
+    fd: OwnedFd,
 }
 
 pub struct Watcher {
@@ -79,16 +78,12 @@ impl Watcher {
     /// should be in the list so that their creation wakes the daemon.
     /// Returns true when every control directory is being watched.
     pub fn sync(&mut self, wanted: &[(PathBuf, Kind)]) -> bool {
-        let keep: HashMap<&Path, Kind> = wanted.iter().map(|(path, kind)| (path.as_path(), *kind)).collect();
-        let stale: Vec<PathBuf> = self
-            .watches
+        let keep: HashMap<&Path, Kind> = wanted
             .iter()
-            .filter(|(path, watch)| keep.get(path.as_path()) != Some(&watch.kind))
-            .map(|(path, _)| path.clone())
+            .map(|(path, kind)| (path.as_path(), *kind))
             .collect();
-        for path in stale {
-            self.drop_watch(&path);
-        }
+        self.watches
+            .retain(|path, watch| keep.get(path.as_path()) == Some(&watch.kind));
         for (path, kind) in wanted {
             if self.watches.contains_key(path) {
                 continue;
@@ -98,11 +93,17 @@ impl Watcher {
             if fd < 0 {
                 continue;
             }
-            let change = event(fd as usize, libc::EVFILT_VNODE, libc::EV_ADD | libc::EV_CLEAR, VNODE_FLAGS, 0);
+            // Dropping the descriptor also removes its kevent, including on setup failure.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let change = event(
+                fd.as_raw_fd() as usize,
+                libc::EVFILT_VNODE,
+                libc::EV_ADD | libc::EV_CLEAR,
+                VNODE_FLAGS,
+                0,
+            );
             if self.apply(&[change]) {
-                self.watches.insert(path.clone(), Watch { path: path.clone(), kind: *kind, fd });
-            } else {
-                unsafe { libc::close(fd) };
+                self.watches.insert(path.clone(), Watch { kind: *kind, fd });
             }
         }
         wanted.iter().all(|(path, kind)| *kind == Kind::System || self.watches.contains_key(path))
@@ -166,7 +167,13 @@ impl Watcher {
             if item.filter != libc::EVFILT_VNODE {
                 continue;
             }
-            let Some(watch) = self.watches.values().find(|watch| watch.fd as usize == item.ident) else { continue };
+            let Some((path, watch)) = self
+                .watches
+                .iter()
+                .find(|(_, watch)| watch.fd.as_raw_fd() as usize == item.ident)
+            else {
+                continue;
+            };
             file_event = true;
             let replaced = item.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0;
             match watch.kind {
@@ -176,20 +183,13 @@ impl Watcher {
             }
             // A replaced file keeps the old inode open. Reopen it on the next sync.
             if replaced {
-                gone.push(watch.path.clone());
+                gone.push(path.clone());
             }
         }
         for path in gone {
-            self.drop_watch(&path);
+            self.watches.remove(&path);
         }
         file_event
-    }
-
-    fn drop_watch(&mut self, path: &Path) {
-        if let Some(watch) = self.watches.remove(path) {
-            // Closing the descriptor removes its kevent.
-            unsafe { libc::close(watch.fd) };
-        }
     }
 
     fn apply(&self, changes: &[libc::kevent]) -> bool {
@@ -197,14 +197,6 @@ impl Watcher {
             libc::kevent(self.kq.as_raw_fd(), changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null())
         };
         result >= 0
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        for watch in self.watches.values() {
-            unsafe { libc::close(watch.fd) };
-        }
     }
 }
 

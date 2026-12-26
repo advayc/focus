@@ -126,10 +126,7 @@ fn main() {
     let result = match command.as_str() {
         "self-test" => run_self_test(),
         "rules" => print_rules(&args.collect::<Vec<_>>()),
-        "start" => privileged("start", &args.collect::<Vec<_>>()),
-        "extend" => privileged("extend", &args.collect::<Vec<_>>()),
-        "clear" => privileged("clear", &args.collect::<Vec<_>>()),
-        "daemon" => privileged("daemon", &Vec::new()),
+        "start" | "extend" | "clear" | "daemon" => privileged(&command, &args.collect::<Vec<_>>()),
         "status" => print_status(),
         _ => Err("Usage: focus-block self-test | rules --blocklist FILE | start --request FILE | extend --request FILE | clear [--emergency] | daemon | status".into()),
     };
@@ -166,14 +163,14 @@ fn print_status() -> Result<(), String> {
 }
 
 fn privileged(command: &str, args: &[String]) -> Result<(), String> {
-    if unsafe { geteuid() } != 0 {
+    if unsafe { libc::geteuid() } != 0 {
         return Err("Focus needs an administrator to change the block. Approve the password prompt and try again.".into());
     }
     // The daemon stays running and takes the lock only while it changes something.
     if command == "daemon" {
         return daemon();
     }
-    let _lock = Lock::acquire()?;
+    let _lock = acquire_lock()?;
     match command {
         "start" => start(args),
         "extend" => extend(args),
@@ -240,23 +237,19 @@ fn start(args: &[String]) -> Result<(), String> {
 fn extend(args: &[String]) -> Result<(), String> {
     let request = read_request(args)?;
     let mut session = read_session()?.ok_or("There is no block to extend.")?;
-    let hold = session.hold();
     if session.paused {
         let add = request.add.ok_or("Choose how many minutes to add.")?;
-        let next = hold.extend(add)?;
-        session.paused_remaining = next.remaining;
-        write_session(&session)?;
-        write_status(&session, true)?;
-        return Ok(());
+        session.apply_hold(session.hold().extend(add)?);
+    } else {
+        let end = request.end.ok_or("Choose how many minutes to add.")?;
+        if session.end <= now_secs() {
+            return Err("This block has ended. Start a new block.".into());
+        }
+        if end <= session.end {
+            return Err("Extensions have to move the end later.".into());
+        }
+        session.end = end;
     }
-    let end = request.end.ok_or("Choose how many minutes to add.")?;
-    if session.end <= now_secs() {
-        return Err("This block has ended. Start a new block.".into());
-    }
-    if end <= session.end {
-        return Err("Extensions have to move the end later.".into());
-    }
-    session.end = end;
     write_session(&session)?;
     write_status(&session, true)?;
     Ok(())
@@ -403,7 +396,7 @@ fn daemon() -> Result<(), String> {
 
 fn daemon_pass(state: &mut DaemonState, watcher: &mut Watcher, verify: bool) -> Result<Option<u64>, String> {
     state.user_files = None;
-    let _lock = Lock::acquire()?;
+    let _lock = acquire_lock()?;
     let Some(mut session) = read_session()? else { return Ok(None) };
     let paths = watch_paths(&session);
     let watching_controls = watcher.sync(&paths);
@@ -486,7 +479,7 @@ fn needs_network_cleanup(session: Option<&Session>, emergency: bool) -> bool {
 fn clear(emergency: bool) -> Result<(), String> {
     let session = read_session()?;
     if let Some(session) = &session {
-        if !emergency && (session.paused || session.end > now_secs()) {
+        if !emergency && session.hold().still_blocking(now_secs()) {
             return Err(format!(
                 "This block stays on until it ends. Recovery, if the timer itself is wrong: sudo {} clear --emergency",
                 LIBEXEC
@@ -822,39 +815,25 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0)
 }
 
-struct Lock {
-    file: fs::File,
-}
-
-impl Lock {
-    fn acquire() -> Result<Self, String> {
-        if let Some(parent) = Path::new(SESSION_PATH).parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-        }
-        let path = Path::new(SESSION_PATH).with_extension("lock");
-        let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).map_err(|error| format!("Could not lock the block: {error}"))?;
-        let result = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-        if result != 0 {
-            return Err("Another block change is already running.".into());
-        }
-        Ok(Self { file })
+/// The returned file holds the lock until it goes out of scope.
+fn acquire_lock() -> Result<fs::File, String> {
+    let path = Path::new(SESSION_PATH).with_extension("lock");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("Could not lock the block: {error}"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err("Another block change is already running.".into());
     }
+    Ok(file)
 }
-
-const LOCK_EX: i32 = 2;
-const LOCK_UN: i32 = 8;
-
-unsafe extern "C" {
-    fn geteuid() -> u32;
-    fn flock(fd: i32, operation: i32) -> i32;
-}
-
 
 #[cfg(test)]
 mod tests {

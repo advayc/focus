@@ -1,6 +1,6 @@
-import { Action, ActionPanel, closeMainWindow, Color, Icon, List, showToast, Toast } from "@raycast/api";
+import { Action, ActionPanel, Color, Icon, List, showToast, Toast } from "@raycast/api";
 import { startTracker } from "./lib/tracker";
-import { openFocus } from "./lib/storage";
+import showFocus from "./start-block";
 import Groups from "./groups";
 import Statistics from "./statistics";
 import { countdown } from "./lib/model";
@@ -11,10 +11,6 @@ export default function Focus() {
   const paused = heldRemaining !== null;
   const remaining = heldRemaining ?? (current ? current.plannedEnd - now : 0);
   const color = remaining <= 60000 ? Color.Red : remaining <= 300000 ? Color.Orange : Color.Green;
-  async function showFocus() {
-    try { await openFocus(); await closeMainWindow(); }
-    catch (err) { await showToast({ style: Toast.Style.Failure, title: "Could not open Focus", message: err instanceof Error ? err.message : undefined }); }
-  }
   async function restartTracker() {
     try {
       await startTracker();

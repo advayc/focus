@@ -48,8 +48,6 @@ p { color: var(--muted); margin: 14px 0 20px; }
 .watch, .command button {
   -webkit-backdrop-filter: blur(14px) saturate(150%);
   backdrop-filter: blur(14px) saturate(150%);
-}
-.watch, .command button {
   background: linear-gradient(#ffffffad, #ffffff45);
   box-shadow: var(--glass-edge);
 }
