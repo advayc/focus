@@ -22,7 +22,7 @@ You can also [download Focus for Mac](https://github.com/advayc/focus/releases/l
 
 ## Development
 
-Run commands from the repository root. The Mac build needs Apple's command-line tools and Rust. The Raycast extension uses Node.js 22 or later.
+Run commands from the repository root. The Mac build needs Apple's command-line tools and Rust. The Raycast extension needs Node.js 22.22.2 or later.
 
 | Component | Source | Build or test |
 | --- | --- | --- |

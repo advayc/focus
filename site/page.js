@@ -79,6 +79,7 @@ function setupPlayer() {
   }
 
   function playFrom(seconds) {
+    if (video.error || video.networkState === video.NETWORK_NO_SOURCE) video.load();
     if (seconds !== undefined) video.currentTime = seconds;
     video.play().catch(error => {
       if (error.name === "AbortError") return;
@@ -139,6 +140,7 @@ function setupPlayer() {
     if (!player.classList.contains("idle")) showControls();
   });
   video.addEventListener("play", updatePlayback);
+  video.addEventListener("playing", () => { player.querySelector(".player-error").hidden = true; });
   video.addEventListener("pause", updatePlayback);
   video.addEventListener("ended", updatePlayback);
   video.addEventListener("error", showError);

@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import ImageIO
 import Darwin
 
 func menuBarIcon() -> NSImage {
@@ -61,27 +60,27 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     override init() {
         let arguments = CommandLine.arguments
         let timerDemo = arguments.contains("--preview-timer") || arguments.contains("--export-timer")
-        let pomodoroDemo = arguments.contains("--preview-pomodoro") || arguments.contains("--export-pomodoro")
         let demo = FocusInstall.isPreview(arguments)
         isDemo = demo
-        previewTimer = timerDemo || pomodoroDemo
+        previewTimer = timerDemo || Dashboard.previewPomodoro
         if demo {
             let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
             let exampleStore = Store(archiveURL: archive)
-            let calendar = Calendar.current
-            let startOfToday = calendar.startOfDay(for: Date())
-            let minutes = [65, 120, 90, 0, 150, 110, 0]
-            let subjects = ["Mathematics", "Biology", "Literature", "", "Mathematics", "Biology", ""]
-            for index in minutes.indices where minutes[index] > 0 {
-                let day = calendar.date(byAdding: .day, value: index - 6, to: startOfToday)!
-                let start = calendar.date(byAdding: .hour, value: 9, to: day)!
-                let end = start.addingTimeInterval(TimeInterval(minutes[index] * 60))
-                exampleStore.sessions.insert(Session(name: subjects[index], start: start, plannedEnd: end, actualEnd: end), at: 0)
-            }
             if timerDemo {
                 let now = Date()
                 exampleStore.sessions = [Session(name: "Example", start: now.addingTimeInterval(-510), plannedEnd: now.addingTimeInterval(1590))]
                 exampleStore.running = true
+            } else {
+                let calendar = Calendar.current
+                let startOfToday = calendar.startOfDay(for: Date())
+                let minutes = [65, 120, 90, 0, 150, 110, 0]
+                let subjects = ["Mathematics", "Biology", "Literature", "", "Mathematics", "Biology", ""]
+                for index in minutes.indices where minutes[index] > 0 {
+                    let day = calendar.date(byAdding: .day, value: index - 6, to: startOfToday)!
+                    let start = calendar.date(byAdding: .hour, value: 9, to: day)!
+                    let end = start.addingTimeInterval(TimeInterval(minutes[index] * 60))
+                    exampleStore.sessions.insert(Session(name: subjects[index], start: start, plannedEnd: end, actualEnd: end), at: 0)
+                }
             }
             store = exampleStore
         } else {
@@ -320,17 +319,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     private func resizeWindow(large: Bool, showsSpotify: Bool, position: String, centerLyrics: Bool) {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
-        let showsSpotify = showsSpotify && !large
-        let sideLyrics = showsSpotify && position == "center" && centerLyrics
         let targetCentered = showsSpotify && position == "center"
+        let sideLyrics = targetCentered && centerLyrics
         let targetStacked = showsSpotify && (position == "center" || position == "bottom")
         let currentlyCentered = spotifyWindow && spotifyWindowPosition == "center"
         let currentlyStacked = spotifyWindow && (spotifyWindowPosition == "center" || spotifyWindowPosition == "bottom")
         guard large != largeWindow || showsSpotify != spotifyWindow
                 || targetCentered != currentlyCentered || targetStacked != currentlyStacked
                 || sideLyrics != spotifySideLyrics else { return }
+        if !largeWindow && !spotifyWindow { compactFrame = window.frame }
         if large {
-            if !largeWindow && !spotifyWindow { compactFrame = window.frame }
             largeWindow = true
             spotifyWindow = false
             spotifySideLyrics = false
@@ -338,7 +336,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let margin: CGFloat = isDemo ? 44 : 28
             placeDesignedFrame(available.insetBy(dx: margin, dy: margin))
         } else if showsSpotify {
-            if !largeWindow && !spotifyWindow { compactFrame = window.frame }
             largeWindow = false
             spotifyWindow = true
             spotifyWindowPosition = position
@@ -460,8 +457,6 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.draw(content, in: CGRect(x: 0, y: 0, width: content.width, height: content.height))
         let titleY = CGFloat(content.height)
-        ctx.setFillColor(CGColor(gray: 0.14, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: titleY, width: CGFloat(width), height: CGFloat(bar)))
         ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.08))
         ctx.setLineWidth(1)
         ctx.move(to: CGPoint(x: 0, y: titleY))

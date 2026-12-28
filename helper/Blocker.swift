@@ -35,6 +35,8 @@ struct FocusBlockError: LocalizedError {
     init(_ message: String) { self.message = message }
 }
 
+func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
 enum FocusBlock {
     static let touchIDKey = "focusUseTouchID"
 
@@ -66,12 +68,12 @@ enum FocusBlock {
     static let blocklistURL = supportURL.appendingPathComponent("blocklist.json")
     static let statusURL = supportURL.appendingPathComponent("block-status.json")
 
-    static func executable() -> URL? {
+    private static func executable() throws -> URL {
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/focus-block")
         if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
         let installed = URL(fileURLWithPath: "/usr/local/libexec/focus-block")
         if FileManager.default.isExecutableFile(atPath: installed.path) { return installed }
-        return nil
+        throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.")
     }
 
     static func load() -> FocusBlocklist {
@@ -135,7 +137,6 @@ enum FocusBlock {
         })
     }
 
-    /// Starts a block that ends at `end`. Breaks use this so the block matches the break clock.
     @MainActor static func start(until end: Date) async throws {
         let saved = savedBlocklist()
         let list = saved ?? legacyBlocklist()
@@ -150,7 +151,7 @@ enum FocusBlock {
 
     /// Lifts a block before its end. Only a break that owns the block may call this.
     @MainActor static func clearEarly() async throws {
-        try await runPrivileged(["clear", "--emergency"])
+        try await runPrivileged(executable(), ["clear", "--emergency"])
     }
 
     @MainActor static func extend(by minutes: Int) async throws {
@@ -183,16 +184,15 @@ enum FocusBlock {
     }
 
     @MainActor private static func run(command: String, end: Int, add: Int? = nil) async throws {
-        guard executable() != nil else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
+        let binary = try executable()
         try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
         let request = FocusRequest(blocklist: blocklistURL.path, end: end, status: statusURL.path, uid: Int(getuid()), gid: Int(getgid()), add: add)
         let url = supportURL.appendingPathComponent("block-request.json")
         try JSONEncoder().encode(request).write(to: url, options: .atomic)
-        try await runPrivileged([command, "--request", url.path])
+        try await runPrivileged(binary, [command, "--request", url.path])
     }
 
-    @MainActor private static func runPrivileged(_ arguments: [String]) async throws {
-        guard let binary = executable() else { throw FocusBlockError("Focus is missing its blocker. Reinstall from github.com/advayc/focus.") }
+    @MainActor private static func runPrivileged(_ binary: URL, _ arguments: [String]) async throws {
         let wantsTouchID = UserDefaults.standard.object(forKey: touchIDKey) as? Bool ?? true
         if wantsTouchID, touchIDConfigured,
            LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) {
@@ -227,6 +227,7 @@ enum FocusBlock {
                 process.standardOutput = errors
                 process.standardError = errors
 
+                let authorizationError = FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password.")
                 let lock = NSLock()
                 var resumed = false
                 func resumeOnce(_ error: Error? = nil) {
@@ -242,17 +243,17 @@ enum FocusBlock {
                     let watchdog = DispatchWorkItem {
                         if process.isRunning {
                             process.terminate()
-                            resumeOnce(FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password."))
+                            resumeOnce(authorizationError)
                         }
                     }
                     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 45, execute: watchdog)
+                    let output = errors.fileHandleForReading.readDataToEndOfFile()
                     process.waitUntilExit()
                     watchdog.cancel()
-                    let output = errors.fileHandleForReading.readDataToEndOfFile()
                     guard process.terminationStatus == 0 else {
                         let message = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                         if message.contains("sudo: a password is required") || message.contains("sudo: no password was provided") {
-                            resumeOnce(FocusBlockError("Touch ID authorization didn’t complete. Try again or turn off Touch ID in Focus Settings to use your administrator password."))
+                            resumeOnce(authorizationError)
                             return
                         }
                         resumeOnce(FocusBlockError(message.isEmpty ? "The administrator command did not complete." : message)); return
@@ -265,7 +266,6 @@ enum FocusBlock {
         }
     }
 
-    private static func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
     private static func appleQuote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
 }
 
@@ -366,7 +366,7 @@ struct BlocklistEditor: View {
                     sectionCard {
                         sectionHeader("Apps", count: apps.count, symbol: "macwindow")
                         if apps.isEmpty {
-                            emptyLine("Messages, Safari, and anything else that should close with the block.")
+                            emptyLine("Add apps such as Messages or Safari to cover their windows during a block.")
                         } else {
                             LazyVStack(spacing: 2) {
                                 ForEach(apps, id: \.self) { app in
@@ -389,7 +389,7 @@ struct BlocklistEditor: View {
                         Toggle("Block everything except these websites", isOn: $allowlist)
                         if allowlist {
                             Toggle("Keep local network access", isOn: $allowLocalNetworks)
-                            Text("Allowlist mode also interrupts other network connections when the block starts. DNS, DHCP, and local access stay available.")
+                            Text("Allowlist mode also interrupts other network connections when the block starts. DNS and DHCP stay available.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -530,15 +530,9 @@ struct BlocklistEditor: View {
     }
 
     private func load() {
-        if isDemo {
-            sites = ["instagram.com", "x.com", "reddit.com", "youtube.com", "tiktok.com", "netflix.com"]
-            apps = []
-            allowlist = false
-            commonSubdomains = true
-            allowLocalNetworks = true
-            return
-        }
-        let list = FocusBlock.load()
+        let list = isDemo
+            ? FocusBlocklist(entries: ["instagram.com", "x.com", "reddit.com", "youtube.com", "tiktok.com", "netflix.com"])
+            : FocusBlock.load()
         sites = FocusBlocklistInput.unique(list.entries)
         apps = list.apps
         allowlist = list.allowlist
@@ -548,12 +542,8 @@ struct BlocklistEditor: View {
 
     private func save() {
         if isDemo { return }
-        var list = FocusBlocklist()
-        list.entries = FocusBlocklistInput.unique(sites)
-        list.apps = apps
-        list.allowlist = allowlist
-        list.commonSubdomains = commonSubdomains
-        list.allowLocalNetworks = allowLocalNetworks
+        let list = FocusBlocklist(entries: sites, apps: apps, allowlist: allowlist,
+                                  allowLocalNetworks: allowLocalNetworks, commonSubdomains: commonSubdomains)
         if list.allowlist && list.entries.isEmpty {
             error = "An allowlist needs at least one website."
             return

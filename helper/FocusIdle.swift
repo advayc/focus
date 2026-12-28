@@ -12,8 +12,8 @@ enum FocusIdle {
     static let artworkCacheLimit = 16
     static let lyricsCacheLimit = 24
 
-    static func timerTolerance(until fire: Date, cap: TimeInterval = 2.5) -> TimeInterval {
-        min(cap, max(0.5, fire.timeIntervalSinceNow * 0.02))
+    static func timerTolerance(until fire: Date) -> TimeInterval {
+        min(2.5, max(0.5, fire.timeIntervalSinceNow * 0.02))
     }
 
     static func selfTest() {
@@ -23,8 +23,8 @@ enum FocusIdle {
         precondition(playbackRefreshPlaying >= 15)
         precondition(statusRetryInterval >= 5)
         precondition(artworkCacheLimit <= 32)
-        precondition(abs(timerTolerance(until: Date().addingTimeInterval(60 * 25), cap: 2.5) - 2.5) < 0.001)
-        precondition(abs(timerTolerance(until: Date().addingTimeInterval(5), cap: 2.5) - 0.5) < 0.001)
+        precondition(abs(timerTolerance(until: Date().addingTimeInterval(60 * 25)) - 2.5) < 0.001)
+        precondition(abs(timerTolerance(until: Date().addingTimeInterval(5)) - 0.5) < 0.001)
     }
 }
 

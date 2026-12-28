@@ -4,7 +4,7 @@ import SwiftUI
 struct BlockStartControls: View {
     @ObservedObject var store: Store
     @Binding var minutes: Double
-    var disabled = false
+    let disabled: Bool
     var dialEditingAvailable = false
     @State private var editing = false
     @State private var draft = ""
@@ -136,7 +136,7 @@ struct BlockGroupPicker: View {
     private var groupChoices: [String] {
         let current = store.rememberedGroup()
         var names = store.groups()
-        if !current.isEmpty && !names.contains(where: { $0 == current }) {
+        if !current.isEmpty && !names.contains(current) {
             names.insert(current, at: 0)
         }
         return names
@@ -208,21 +208,14 @@ struct BlockGroupPicker: View {
 }
 
 struct BlockTimeControls<AdditionalActions: View>: View {
-    var disabled: Bool
-    let extend: (Int) -> Void
-    let custom: () -> Void
-    var paused = false
-    var pause: (() -> Void)?
+    @ObservedObject var store: Store
+    let disabled: Bool
     let additionalActions: () -> AdditionalActions
 
-    init(disabled: Bool = false, extend: @escaping (Int) -> Void, custom: @escaping () -> Void,
-         paused: Bool = false, pause: (() -> Void)? = nil,
+    init(store: Store, disabled: Bool,
          @ViewBuilder additionalActions: @escaping () -> AdditionalActions = { EmptyView() }) {
+        self.store = store
         self.disabled = disabled
-        self.extend = extend
-        self.custom = custom
-        self.paused = paused
-        self.pause = pause
         self.additionalActions = additionalActions
     }
 
@@ -261,11 +254,10 @@ struct BlockTimeControls<AdditionalActions: View>: View {
     }
 
     @ViewBuilder private var pauseButton: some View {
-        if let pause {
-            Button(paused ? "Resume" : "Pause", action: pause)
+        if !disabled {
+            Button(store.blockPaused ? "Resume" : "Pause") { store.toggleBlockPause() }
                 .controlSize(.small)
-                .disabled(disabled)
-                .help(paused
+                .help(store.blockPaused
                       ? "Continue the countdown."
                       : "Freeze the countdown while you step away. The block stays on.")
                 .buttonHover()
@@ -273,7 +265,7 @@ struct BlockTimeControls<AdditionalActions: View>: View {
     }
 
     private var customButton: some View {
-        Button("Custom…", action: custom)
+        Button("Custom…") { promptExtendBlock(store) }
             .controlSize(.small)
             .disabled(disabled)
             .help("Add a different number of minutes to this block.")
@@ -281,7 +273,7 @@ struct BlockTimeControls<AdditionalActions: View>: View {
     }
 
     private func extendButton(_ minutes: Int) -> some View {
-        Button("+\(minutes) min") { extend(minutes) }
+        Button("+\(minutes) min") { store.extendBlock(by: minutes) }
             .controlSize(.small)
             .disabled(disabled)
             .help("Add \(minutes) minutes to this block.")
@@ -295,8 +287,8 @@ struct FocusSplitDivider: View {
     let timerIsLeft: Bool
     @Binding var split: Double
     @State private var hovered = false
-    @State private var dragging = false
     @State private var dragStartSplit: Double?
+    private var dragging: Bool { dragStartSplit != nil }
 
     var body: some View {
         Rectangle()
@@ -336,13 +328,11 @@ struct FocusSplitDivider: View {
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
                         if dragStartSplit == nil { dragStartSplit = split }
-                        dragging = true
                         let movement = timerIsLeft ? value.translation.width : -value.translation.width
                         let timerWidth = max(300, width * ((dragStartSplit ?? split) / 100)) + movement
                         split = min(70, max(30, Double(timerWidth / width * 100))).rounded()
                     }
                     .onEnded { _ in
-                        dragging = false
                         dragStartSplit = nil
                     }
             )
@@ -354,7 +344,7 @@ struct FocusMode: View {
     @ObservedObject var store: Store
     @ObservedObject var pomodoro: PomodoroController
     @Binding var minutes: Double
-    let timerMode: String
+    let showsPomodoro: Bool
     let musicEnabled: Bool
     let windowActive: Bool
     let isDemo: Bool
@@ -392,16 +382,13 @@ struct FocusMode: View {
         }
     }
 
-    @ViewBuilder private func splitLayout(width: CGFloat, height: CGFloat) -> some View {
-        // `width` is already inside the side margin. Panes have to stay inside it.
-        let available = max(0, width)
+    @ViewBuilder private func splitLayout(width available: CGFloat, height: CGFloat) -> some View {
         if spotifyPosition == "bottom" {
             verticalTimerAndSpotify(
                 height: height,
                 diameter: scaledDial(min(280, max(208, height * 0.34)), width: available),
                 panelWidth: scaledPanelWidth(760, available: available),
                 lyricsPlacement: .below,
-                timerPosition: timerPosition,
                 spacing: bottomSpotifyGap
             )
         } else if spotifyPosition == "center" {
@@ -413,7 +400,6 @@ struct FocusMode: View {
                 diameter: diameter,
                 panelWidth: panelWidth,
                 lyricsPlacement: sideLyrics ? .trailing : .below,
-                timerPosition: timerPosition,
                 spacing: spotifyGap
             )
         } else {
@@ -422,7 +408,7 @@ struct FocusMode: View {
             HStack(spacing: 0) {
                 if spotifyPosition == "left" {
                     spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
-                    splitDivider(width: available, timerIsLeft: false)
+                    FocusSplitDivider(width: available, timerIsLeft: false, split: $spotifySplit)
                     timerSection(diameter: diameter)
                         .frame(width: widths.timer)
                         .frame(maxHeight: .infinity)
@@ -432,7 +418,7 @@ struct FocusMode: View {
                         .frame(width: widths.timer)
                         .frame(maxHeight: .infinity)
                         .clipped()
-                    splitDivider(width: available, timerIsLeft: true)
+                    FocusSplitDivider(width: available, timerIsLeft: true, split: $spotifySplit)
                     spotifyPanel(width: widths.spotify, lyricsPlacement: .below)
                 }
             }
@@ -450,8 +436,7 @@ struct FocusMode: View {
     }
 
     private func verticalTimerAndSpotify(height: CGFloat, diameter: CGFloat, panelWidth: CGFloat,
-                                         lyricsPlacement: SpotifyLyricsPlacement,
-                                         timerPosition: Double, spacing: CGFloat) -> some View {
+                                         lyricsPlacement: SpotifyLyricsPlacement, spacing: CGFloat) -> some View {
         ScrollView {
             CenteredFocusLayout(viewportHeight: height, dialDiameter: diameter,
                                 timerPosition: timerPosition, spacing: spacing) {
@@ -466,7 +451,7 @@ struct FocusMode: View {
 
     private func spotifyPanel(width: CGFloat, lyricsPlacement: SpotifyLyricsPlacement) -> some View {
         // Top pin: a centered clip hid the Queue / Lyrics bar once lyrics opened.
-        CappedTopHeight(fallbackMaxHeight: heightLimit) {
+        CappedTopHeight(fallbackMaxHeight: 560) {
             SpotifyPanel(active: windowActive, isDemo: isDemo, lyricsPlacement: lyricsPlacement)
         }
         .frame(width: max(0, width), alignment: .topLeading)
@@ -484,15 +469,9 @@ struct FocusMode: View {
         return (timer.rounded(.down), (usable - timer).rounded(.down))
     }
 
-    private var heightLimit: CGFloat { 560 }
-
-    private func splitDivider(width: CGFloat, timerIsLeft: Bool) -> some View {
-        FocusSplitDivider(width: width, timerIsLeft: timerIsLeft, split: $spotifySplit)
-    }
-
     private func timerSection(diameter: CGFloat) -> some View {
         VStack(spacing: 16) {
-            if pomodoro.cycle.phase == .focus || pomodoro.cycle.phase.isBreak || (!store.running && (timerMode == "pomodoro" || pomodoro.cycle.isActive)) {
+            if showsPomodoro {
                 PomodoroPanel(store: store, pomodoro: pomodoro, disabled: isDemo,
                               large: true, diameter: diameter, windowActive: windowActive)
             } else if let session = activeSession {
@@ -502,14 +481,12 @@ struct FocusMode: View {
                 }
                 SessionGroupButton(store: store, session: session)
                     .frame(maxWidth: 380)
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) },
-                                  paused: store.blockPaused, pause: isDemo ? nil : { store.toggleBlockPause() })
+                BlockTimeControls(store: store, disabled: isDemo)
             } else {
                 let group = store.rememberedGroup()
                 FocusDial(store: store, session: nil, minutes: $minutes, now: .now, diameter: diameter,
                           groupName: group.isEmpty ? nil : group,
-                          groupColor: group.isEmpty ? .secondary : store.displayColor(group),
-                          picksGroup: true)
+                          groupColor: group.isEmpty ? .secondary : store.displayColor(group))
                 BlockStartControls(store: store, minutes: $minutes, disabled: isDemo || store.running, dialEditingAvailable: true)
             }
             if let error = store.readError {
@@ -603,7 +580,6 @@ struct FocusDial: View {
     let diameter: CGFloat
     let groupName: String?
     let groupColor: Color
-    var picksGroup = false
 
     @AppStorage(FocusThemeCatalog.dialColorKey) private var dialColor = "007AFF"
     @State private var showDialSettings = false
@@ -627,10 +603,7 @@ struct FocusDial: View {
         return name
     }
     private var caption: String {
-        if session == nil {
-            if editing { return "Minutes, 1h30m, or h:mm:ss" }
-            return groupLabel ?? "Ready to focus"
-        }
+        if session == nil { return "Minutes, 1h30m, or h:mm:ss" }
         if store.blockPaused { return "Paused" }
         return groupLabel ?? "No group"
     }
@@ -659,20 +632,14 @@ struct FocusDial: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard session == nil else { return }
-                            beginEdit()
-                        }
+                        .onTapGesture(perform: beginEdit)
                         .accessibilityLabel(session == nil ? "Block length" : caption)
                         .accessibilityValue(session == nil ? "\(Int(minutes)) minutes" : time + " remaining")
                         .accessibilityAddTraits(session == nil ? .isButton : [])
                         .accessibilityHint(session == nil ? "Double tap to edit duration" : "")
-                        .accessibilityAction {
-                            guard session == nil else { return }
-                            beginEdit()
-                        }
+                        .accessibilityAction { beginEdit() }
                 }
-                if showsGroupPicker {
+                if session == nil && !editing {
                     BlockGroupPicker(store: store, style: .caption)
                         .disabled(store.startingBlock)
                 } else {
@@ -722,11 +689,8 @@ struct FocusDial: View {
         }
     }
 
-    private var showsGroupPicker: Bool {
-        picksGroup && session == nil && !editing
-    }
-
     private func beginEdit() {
+        guard session == nil else { return }
         draft = Self.editText(for: minutes)
         editing = true
         DispatchQueue.main.async { fieldFocused = true }
@@ -763,14 +727,12 @@ struct FocusDial: View {
     /// Minutes from a duration field, before a block or Pomodoro range clamp.
     static func rawMinutes(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return nil }
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
 
         // Support "90m", "1h", "1h30", "1h30m".
         let value: Double
-        if compact.contains("h") {
-            guard let hIndex = compact.firstIndex(of: "h"),
-                  let hours = Double(compact[..<hIndex]) else { return nil }
+        if let hIndex = compact.firstIndex(of: "h") {
+            guard let hours = Double(compact[..<hIndex]) else { return nil }
             var rest = String(compact[compact.index(after: hIndex)...])
             if rest.hasSuffix("m") { rest.removeLast() }
             let mins = rest.isEmpty ? 0 : Double(rest)
@@ -779,7 +741,7 @@ struct FocusDial: View {
         } else if compact.contains(":") {
             let parts = compact.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
             let numbers = parts.compactMap(Double.init)
-            guard numbers.count == parts.count, !numbers.isEmpty else { return nil }
+            guard numbers.count == parts.count else { return nil }
             switch numbers.count {
             case 2:
                 // mm:ss as shown on the dial for durations under an hour

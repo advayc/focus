@@ -15,10 +15,10 @@ enum SessionFinish {
         return "\(name) finished"
     }
 
-    static func hudFrame(in visible: NSRect, size: NSSize, lift: CGFloat = 72) -> NSRect {
+    static func hudFrame(in visible: NSRect, size: NSSize) -> NSRect {
         NSRect(
             x: visible.midX - size.width / 2,
-            y: visible.minY + lift,
+            y: visible.minY + 72,
             width: size.width,
             height: size.height
         )
@@ -40,10 +40,8 @@ enum SessionFinish {
         state.appeared = true
         let panel = panel ?? FinishPanel(state: state)
         self.panel = panel
-        panel.layoutHUD()
-        panel.setFrame(hudFrame(in: screen.visibleFrame, size: panel.hudSize), display: true)
+        panel.setFrame(hudFrame(in: screen.visibleFrame, size: panel.measureHUD()), display: true)
         state.appeared = false
-        panel.alphaValue = 1
         panel.orderFrontRegardless()
         DispatchQueue.main.async {
             withAnimation(.easeOut(duration: 0.2)) {
@@ -91,8 +89,8 @@ enum SessionFinish {
     }
 }
 
-private final class FinishGlowPanel: NSPanel {
-    init(frame: NSRect) {
+private class FinishOverlay: NSPanel {
+    init(frame: NSRect, level: NSWindow.Level) {
         super.init(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -106,14 +104,20 @@ private final class FinishGlowPanel: NSPanel {
         hidesOnDeactivate = false
         ignoresMouseEvents = true
         animationBehavior = .none
-        level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+        self.level = level
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
-        contentView = FinishGlowView(frame: NSRect(origin: .zero, size: frame.size))
-        setFrame(frame, display: true)
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+private final class FinishGlowPanel: FinishOverlay {
+    init(frame: NSRect) {
+        super.init(frame: frame, level: NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1))
+        contentView = FinishGlowView(frame: NSRect(origin: .zero, size: frame.size))
+        setFrame(frame, display: true)
+    }
 }
 
 private final class FinishGlowView: NSView {
@@ -174,42 +178,22 @@ private struct SessionFinishHUDView: View {
     }
 }
 
-private final class FinishPanel: NSPanel {
+private final class FinishPanel: FinishOverlay {
     private let hosting: NSHostingView<SessionFinishHUDView>
 
     init(state: FinishState) {
         hosting = NSHostingView(rootView: SessionFinishHUDView(state: state))
-        super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 180, height: 44),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        isReleasedWhenClosed = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        hidesOnDeactivate = false
+        super.init(frame: NSRect(x: 0, y: 0, width: 180, height: 44), level: .statusBar)
         isMovable = false
-        ignoresMouseEvents = true
-        animationBehavior = .none
         becomesKeyOnlyIfNeeded = true
         appearance = NSAppearance(named: .darkAqua)
-        level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         hosting.sizingOptions = [.intrinsicContentSize]
         contentView = hosting
     }
 
-    var hudSize: NSSize {
+    func measureHUD() -> NSSize {
+        hosting.invalidateIntrinsicContentSize()
         let size = hosting.fittingSize
         return NSSize(width: max(180, size.width), height: max(52, size.height))
     }
-
-    func layoutHUD() {
-        hosting.invalidateIntrinsicContentSize()
-    }
-
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
 }

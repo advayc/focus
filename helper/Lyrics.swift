@@ -6,14 +6,14 @@ struct SyncedLyricLine: Identifiable, Equatable, Sendable {
     let text: String
 }
 
-struct LyricDocument: Equatable, Sendable {
+struct LyricDocument: Sendable {
     enum Source: String, Sendable {
         case lrclib = "LRCLIB"
         case musixmatch = "Musixmatch"
         case petitlyrics = "PetitLyrics"
     }
 
-    enum Body: Equatable, Sendable {
+    enum Body: Sendable {
         case instrumental
         case plain([String])
         case synced([SyncedLyricLine])
@@ -80,8 +80,7 @@ enum LyricsCatalog {
     static func parseMusixmatchSubtitle(_ raw: String) -> [SyncedLyricLine] {
         let lrc = parseLRC(raw)
         if lrc.contains(where: { !$0.text.isEmpty }) { return lrc }
-        guard let data = raw.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) else { return lrc }
+        guard let json = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) else { return lrc }
         let items: [Any]
         if let array = json as? [Any] {
             items = array
@@ -166,7 +165,7 @@ enum LyricsCatalog {
         guard let document else { return }
         memoryLock.lock()
         if memory.count >= FocusIdle.lyricsCacheLimit, memory[key] == nil {
-            if let oldest = memory.keys.first { memory.removeValue(forKey: oldest) }
+            if let evictedKey = memory.keys.first { memory.removeValue(forKey: evictedKey) }
         }
         memory[key] = document
         memoryLock.unlock()
@@ -340,7 +339,7 @@ enum LyricsCatalog {
         return hit
     }
 
-    private static func musixmatchHeaders(_ request: inout URLRequest) {
+    fileprivate static func musixmatchHeaders(_ request: inout URLRequest) {
         let agent = "Musixmatch/2025120901 CFNetwork/3860.300.31 Darwin/25.2.0"
         request.setValue(agent, forHTTPHeaderField: "User-Agent")
         request.setValue(agent, forHTTPHeaderField: "X-User-Agent")
@@ -409,13 +408,6 @@ enum LyricsCatalog {
             .replacingOccurrences(of: "&amp;", with: "&")
     }
 
-    private static func formBody(_ fields: [String: String]) -> Data {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        return Data(fields.map { key, value in
-            "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
-        }.joined(separator: "&").utf8)
-    }
-
     private static func data(for request: URLRequest) async throws -> (Data, Int) {
         try Task.checkCancellation()
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -455,12 +447,7 @@ private actor MusixmatchSession {
         ]
         guard let url = endpoint.url else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 12)
-        let agent = "Musixmatch/2025120901 CFNetwork/3860.300.31 Darwin/25.2.0"
-        request.setValue(agent, forHTTPHeaderField: "User-Agent")
-        request.setValue(agent, forHTTPHeaderField: "X-User-Agent")
-        request.setValue("x-mxm-token-guid=", forHTTPHeaderField: "X-Cookie")
-        request.setValue("10.1.1", forHTTPHeaderField: "x-mxm-app-version")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        LyricsCatalog.musixmatchHeaders(&request)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

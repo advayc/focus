@@ -2,6 +2,11 @@ import AppKit
 import SwiftUI
 import ImageIO
 
+func trackTime(_ seconds: Double) -> String {
+    let amount = Int(max(0, seconds))
+    return String(format: "%d:%02d", amount / 60, amount % 60)
+}
+
 private struct SpotifyHoverModifier: ViewModifier {
     @State private var hovered = false
     func body(content: Content) -> some View {
@@ -21,7 +26,7 @@ extension View {
     }
 }
 
-struct AlbumPalette: Equatable {
+struct AlbumPalette {
     var tinted: Bool
     var topR: Double
     var topG: Double
@@ -43,6 +48,23 @@ struct AlbumPalette: Equatable {
         bottomR: 0.10, bottomG: 0.10, bottomB: 0.11,
         accentR: 0.78, accentG: 0.78, accentB: 0.80
     )
+}
+
+private extension View {
+    func musicCard(_ palette: AlbumPalette = .neutral) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return background {
+            if palette.tinted {
+                shape.fill(LinearGradient(colors: [palette.top, palette.bottom], startPoint: .top, endPoint: .bottom))
+            } else {
+                shape.fill(.ultraThinMaterial)
+                    .background { shape.fill(Color.primary.opacity(0.035)) }
+            }
+        }
+        .overlay {
+            shape.strokeBorder(palette.tinted ? palette.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
 }
 
 enum AlbumTint {
@@ -152,7 +174,6 @@ struct SpotifyPanel: View {
     @AppStorage("spotifyConnected") private var connected = false
     @AppStorage("spotifyAlbumTint") private var albumTintEnabled = true
     @AppStorage("spotifyLargeArtwork") private var largeArtwork = false
-    @AppStorage("spotifyCenterLyrics") private var centerLyricsPreferred = false
     @AppStorage("musicSource") private var musicSource = "auto"
     @StateObject private var controller = SpotifyController()
     @State private var volume = 50.0
@@ -172,13 +193,7 @@ struct SpotifyPanel: View {
 
     private var sourcePreference: FocusMusicSource { FocusMusicSource(rawValue: musicSource) ?? .auto }
     private var sourceName: String { controller.source.title }
-    private var openName: String {
-        switch sourcePreference {
-        case .spotify: return FocusMusicPlayer.spotify.title
-        case .music: return FocusMusicPlayer.music.title
-        case .auto: return sourceName
-        }
-    }
+    private var openName: String { (sourcePreference.explicitPlayer ?? controller.source).title }
     private var showsQueue: Bool { !isDemo && controller.source == .spotify }
     private var connectTitle: String {
         switch sourcePreference {
@@ -259,15 +274,7 @@ struct SpotifyPanel: View {
                         .padding(18)
                         .frame(minWidth: 160, idealWidth: 320, maxWidth: 380)
                         .frame(maxHeight: .infinity, alignment: .top)
-                        .background {
-                            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            shape.fill(.ultraThinMaterial)
-                                .background { shape.fill(Color.primary.opacity(0.035)) }
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                        }
+                        .musicCard()
                         .transition(.opacity.combined(with: .move(edge: .trailing)))
                 }
             } else {
@@ -305,7 +312,7 @@ struct SpotifyPanel: View {
             let next = FocusMusicSource(rawValue: value) ?? .auto
             controller.preference = next
             guard activity == .monitoring else { return }
-            if (next == .spotify && controller.source != .spotify) || (next == .music && controller.source != .music) {
+            if let player = next.explicitPlayer, controller.source != player {
                 Task { _ = await controller.connect() }
             } else if next == .auto {
                 Task { await controller.refresh(selectPlayer: true) }
@@ -321,7 +328,7 @@ struct SpotifyPanel: View {
         .background {
             if activity == .monitoring { playbackEvents }
         }
-        .sheet(isPresented: $showQueue) { SpotifyQueueSheet(controller: controller, isDemo: isDemo) }
+        .sheet(isPresented: $showQueue) { SpotifyQueueSheet(controller: controller) }
         .sheet(isPresented: $showSpotifyAccount) {
             SpotifyAccountSheet(onSignedIn: { showSpotifyAccount = false; showQueue = true })
         }
@@ -337,7 +344,7 @@ struct SpotifyPanel: View {
     }
 
     private func showPreferredLyrics() {
-        if lyricsPlacement == .trailing && centerLyricsPreferred && playback?.track != nil { showLyrics = true }
+        if lyricsPlacement == .trailing && playback?.track != nil { showLyrics = true }
     }
 
     private func toggleLyrics() {
@@ -413,7 +420,7 @@ struct SpotifyPanel: View {
                       : (lyricsPlacement == .trailing ? "Show lyrics on the right" : "Show synced lyrics for this track"))
                 .accessibilityLabel(showLyrics ? "Hide Lyrics" : "Lyrics")
                 .buttonHover()
-            } else if !isDemo {
+            } else {
                 Button {
                     openPlayer()
                 } label: {
@@ -477,25 +484,12 @@ struct SpotifyPanel: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(18)
-        .background {
-            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-            if canvas.tinted {
-                shape.fill(LinearGradient(colors: [canvas.top, canvas.bottom], startPoint: .top, endPoint: .bottom))
-            } else {
-                shape.fill(.ultraThinMaterial)
-                    .background { shape.fill(Color.primary.opacity(0.035)) }
-            }
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(canvas.tinted ? canvas.accent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
-        }
+        .musicCard(canvas)
         .environment(\.colorScheme, canvas.tinted ? .dark : colorScheme)
     }
 
     private var artworkURL: URL? {
-        if isDemo { return playback?.track?.artwork }
-        return active && controller.playerAvailable ? playback?.track?.artwork : nil
+        active && controller.playerAvailable ? playback?.track?.artwork : nil
     }
 
     @MainActor private func loadArtwork(_ url: URL?) async {
@@ -550,27 +544,17 @@ struct SpotifyPanel: View {
 
     private func largeTrackRow(_ playback: SpotifyPlayback) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-                GeometryReader { geometry in
-                    let side = min(176, max(0, geometry.size.width))
-                    trackArtwork(playback, size: side)
-                        .frame(width: side, height: side)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
-                .frame(height: 176)
-                .frame(maxWidth: .infinity)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(playback.track?.title ?? "Nothing playing")
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(2)
-                    Text(playback.track?.artist ?? idleArtist)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
-                transport(playback)
+            GeometryReader { geometry in
+                let side = min(176, max(0, geometry.size.width))
+                trackArtwork(playback, size: side)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 176)
+            .frame(maxWidth: .infinity)
+            trackInfo(playback, titleFont: .title3.weight(.semibold), lines: 2)
+            transport(playback)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func standardTrackRow(_ playback: SpotifyPlayback) -> some View {
@@ -590,13 +574,17 @@ struct SpotifyPanel: View {
     private func trackDetails(_ playback: SpotifyPlayback) -> some View {
         HStack(spacing: 12) {
             trackArtwork(playback, size: 52)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playback.track?.title ?? "Nothing playing").font(.headline).lineLimit(1)
-                Text(playback.track?.artist ?? idleArtist)
-                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
+            trackInfo(playback, titleFont: .headline, lines: 1)
         }
+    }
+
+    private func trackInfo(_ playback: SpotifyPlayback, titleFont: Font, lines: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(playback.track?.title ?? "Nothing playing").font(titleFont)
+            Text(playback.track?.artist ?? idleArtist).font(.callout).foregroundStyle(.secondary)
+        }
+        .lineLimit(lines)
+        .help([playback.track?.title, playback.track?.artist].compactMap { $0 }.joined(separator: " — "))
     }
 
     private func trackArtwork(_ playback: SpotifyPlayback, size: CGFloat) -> some View {
@@ -732,10 +720,5 @@ struct SpotifyPanel: View {
         .frame(maxWidth: .infinity)
         .disabled(isDemo || (playback.track?.duration ?? 0) == 0)
         .onChange(of: playback.track?.uri) { _ in scrubPosition = nil }
-    }
-
-    private func trackTime(_ seconds: Double) -> String {
-        let amount = Int(seconds)
-        return String(format: "%d:%02d", amount / 60, amount % 60)
     }
 }

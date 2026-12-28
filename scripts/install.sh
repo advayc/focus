@@ -1,9 +1,5 @@
 #!/bin/bash
 # Install Focus on a stock Mac. No Homebrew, Xcode, Git, or Rust required.
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/advayc/focus/main/scripts/install.sh | bash
-#   ./scripts/install.sh --app /path/to/Focus.app
-#   ./scripts/install.sh --from-source
 set -euo pipefail
 
 REPO="${FOCUS_REPO:-advayc/focus}"
@@ -29,8 +25,7 @@ Options:
   --from-source    Build from GitHub (needs Git, Swift, and Rust)
   -h, --help       Show this help
 
-Re-run this command to update. Homebrew is optional and is not required.
-SelfControl.app is not required.
+Run this command again to update. You don't need Homebrew or SelfControl.app.
 EOF
 }
 
@@ -132,10 +127,6 @@ install_from_source() {
     echo "  xcode-select --install" >&2
     exit 1
   fi
-  if ! command -v git >/dev/null 2>&1; then
-    echo "Building from source needs Git." >&2
-    exit 1
-  fi
   if ! command -v cargo >/dev/null 2>&1; then
     if command -v rustup >/dev/null 2>&1; then
       rustup toolchain install stable
@@ -150,6 +141,10 @@ install_from_source() {
     project="$(cd "$local_dir/.." && pwd)"
     echo "Building Focus from $project"
   else
+    if ! command -v git >/dev/null 2>&1; then
+      echo "Downloading the source needs Git." >&2
+      exit 1
+    fi
     project="$work/source"
     git clone --depth 1 "https://github.com/${REPO}.git" "$project"
   fi

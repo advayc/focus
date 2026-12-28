@@ -1,8 +1,7 @@
 import AppKit
-import ImageIO
 import SwiftUI
 
-struct SpotifyTrack: Hashable {
+struct SpotifyTrack: Equatable {
     let title: String
     let artist: String
     let album: String
@@ -10,12 +9,14 @@ struct SpotifyTrack: Hashable {
     let artwork: URL?
     let duration: Double
 
+    var historyKey: String { uri.isEmpty ? "\(title)|\(artist)" : uri }
+
     func withArtwork(_ artwork: URL?) -> SpotifyTrack {
         SpotifyTrack(title: title, artist: artist, album: album, uri: uri, artwork: artwork, duration: duration)
     }
 }
 
-struct SpotifyPlayback: Hashable {
+struct SpotifyPlayback: Equatable {
     let state: String
     let track: SpotifyTrack?
     let position: Double
@@ -26,6 +27,11 @@ struct SpotifyPlayback: Hashable {
     func position(at date: Date) -> Double {
         min(track?.duration ?? 0, max(0, position + (playing ? date.timeIntervalSince(captured) : 0)))
     }
+
+    func seekTarget(_ seconds: Double) -> Double {
+        let limit = track?.duration ?? 0
+        return limit > 0 ? min(limit, max(0, seconds)) : max(0, seconds)
+    }
 }
 
 enum SpotifyDesktop {
@@ -34,7 +40,7 @@ enum SpotifyDesktop {
         case toggle, stop, next, previous, seek(Double)
     }
 
-    struct Notice: Equatable {
+    struct Notice {
         var state: String
         var track: SpotifyTrack?
         var position: Double?
@@ -110,12 +116,7 @@ enum SpotifyDesktop {
     private var bridge: FocusPlaybackBridge { source == .music ? music : spotify }
 
     private var lastPlayer: FocusMusicPlayer {
-        get {
-            if let stored = FocusMusicPlayer(rawValue: UserDefaults.standard.string(forKey: "lastMusicPlayer") ?? "") {
-                return stored
-            }
-            return .spotify
-        }
+        get { FocusMusicPlayer(rawValue: UserDefaults.standard.string(forKey: "lastMusicPlayer") ?? "") ?? .spotify }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "lastMusicPlayer") }
     }
 
@@ -193,7 +194,6 @@ enum SpotifyDesktop {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(30))
-            guard !Task.isCancelled else { return }
             await self?.refresh()
         }
     }
@@ -209,13 +209,7 @@ enum SpotifyDesktop {
     }
 
     func openPlayer(activate: Bool = true) async -> String? {
-        let player: FocusMusicPlayer
-        switch preference {
-        case .music: player = .music
-        case .spotify: player = .spotify
-        case .auto: player = source
-        }
-        return await player.open(activate: activate)
+        await (preference.explicitPlayer ?? source).open(activate: activate)
     }
 
     func connect() async -> Bool {
@@ -267,8 +261,7 @@ enum SpotifyDesktop {
     }
 
     private func resolveSource() async -> (player: FocusMusicPlayer, snapshot: SpotifyPlayback?) {
-        if preference == .spotify { return (.spotify, nil) }
-        if preference == .music { return (.music, nil) }
+        if let player = preference.explicitPlayer { return (player, nil) }
         let spotifyRunning = FocusMusicPlayer.spotify.running
         let musicRunning = FocusMusicPlayer.music.running
         // Probe both players only when they are competing, and reuse the chosen snapshot.
@@ -323,15 +316,12 @@ enum SpotifyDesktop {
             absorbArtwork(snap)
             guard playback?.track?.artwork == nil else { return }
             try? await Task.sleep(for: .milliseconds(180))
-            guard token == epoch, let later = try? await bridge.read(), token == epoch else { return }
-            if shouldKeepNotice(started: started, snap: later) { absorbArtwork(later) } else { adopt(later) }
-            return
-        }
-        if confirms(command, expected: expected, beforeURI: beforeURI, beforePosition: beforePosition, snap: snap) {
+        } else if confirms(command, expected: expected, beforeURI: beforeURI, beforePosition: beforePosition, snap: snap) {
             adopt(snap)
             return
+        } else {
+            try? await Task.sleep(for: .milliseconds(220))
         }
-        try? await Task.sleep(for: .milliseconds(220))
         guard token == epoch, let again = try? await bridge.read(), token == epoch else { return }
         if shouldKeepNotice(started: started, snap: again) { absorbArtwork(again) } else { adopt(again) }
     }
@@ -343,9 +333,7 @@ enum SpotifyDesktop {
         case .stop:
             return !snap.playing && snap.position < 1.5
         case .seek(let seconds):
-            let limit = snap.track?.duration ?? 0
-            let target = limit > 0 ? min(limit, max(0, seconds)) : max(0, seconds)
-            return abs(snap.position - target) < 1.5
+            return abs(snap.position - snap.seekTarget(seconds)) < 1.5
         case .next, .previous:
             let uri = snap.track?.uri ?? ""
             if !beforeURI.isEmpty && !uri.isEmpty && uri != beforeURI { return true }
@@ -407,8 +395,7 @@ enum SpotifyDesktop {
         case .stop:
             playback = SpotifyPlayback(state: "paused", track: current.track, position: 0, captured: now)
         case .seek(let seconds):
-            let limit = current.track?.duration ?? 0
-            let position = limit > 0 ? min(limit, max(0, seconds)) : max(0, seconds)
+            let position = current.seekTarget(seconds)
             playback = SpotifyPlayback(state: current.state, track: current.track, position: position, captured: now)
         case .next, .previous:
             break
@@ -458,18 +445,14 @@ enum SpotifyPlayHistory {
         current = nil
     }
 
-    static func observe(_ playback: SpotifyPlayback?) {
-        let track = playback?.track
+    static func observe(_ playback: SpotifyPlayback) {
+        let track = playback.track
         guard track?.uri != current?.uri else { return }
-        if let previous = current, !previous.uri.isEmpty {
+        if let previous = current {
             tracks.removeAll { $0.uri == previous.uri }
             tracks.insert(previous, at: 0)
             if tracks.count > limit { tracks.removeLast(tracks.count - limit) }
         }
         current = track.flatMap { $0.uri.isEmpty ? nil : $0 }
     }
-}
-
-extension SpotifyTrack: Identifiable {
-    var id: String { uri.isEmpty ? title : uri }
 }

@@ -70,17 +70,10 @@ function setupHistory() {
   ];
   let selectedGroup = 0;
   let selectedDay = null;
-  groups.slice(1).forEach(group => {
-    group.style.setProperty("--tint", "var(--" + group.textContent.toLowerCase() + ")");
-  });
   const columns = days.map((day, i) => {
     const column = document.createElement("button");
     column.dataset.day = day;
-    for (const group of groups.slice(1)) {
-      const bar = document.createElement("span");
-      bar.style.setProperty("--tint", group.style.getPropertyValue("--tint"));
-      column.append(bar);
-    }
+    series.forEach(() => column.append(document.createElement("span")));
     column.addEventListener("click", () => {
       selectedDay = selectedDay === i ? null : i;
       render();

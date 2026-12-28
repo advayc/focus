@@ -66,7 +66,7 @@ export async function groups(): Promise<string[]> {
       const value: unknown = JSON.parse(await fs.readFile(path.join(groupPath, file), "utf8"));
       if (typeof value === "string") legacy.push(value);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
   return uniqueGroups([...archive.groupNames, ...legacy, ...archive.sessions.map((session) => session.name)]);
@@ -86,15 +86,14 @@ async function sendCommand(command: Record<string, unknown>): Promise<void> {
     throw error;
   }
   const text = await waitForFile(response, 10_000);
-  if (text !== undefined) {
-    await fs.rm(response, { force: true });
-    const data: unknown = JSON.parse(text);
-    if (!data || typeof data !== "object" || typeof (data as { ok?: unknown }).ok !== "boolean") throw new Error("The tracker sent an invalid response.");
-    const result = data as { ok: boolean; error?: string };
-    if (!result.ok) throw new Error(result.error || "The tracker could not save the change.");
-    return;
+  if (text === undefined) {
+    if (command.type === "show") throw new Error("Focus is not running. Install it from https://github.com/advayc/focus, then try again.");
+    throw new Error("The tracker has not responded. The change is queued and will apply when it is running.");
   }
-  throw new Error("The tracker has not responded. The change is queued and will apply when it is running.");
+  await fs.rm(response, { force: true });
+  const result: { ok?: unknown; error?: string } | null = JSON.parse(text);
+  if (typeof result?.ok !== "boolean") throw new Error("The tracker sent an invalid response.");
+  if (!result.ok) throw new Error(result.error || "The tracker could not save the change.");
 }
 
 export async function saveGroup(input: string, original?: string, colorIndex?: number) {
@@ -104,21 +103,14 @@ export async function saveGroup(input: string, original?: string, colorIndex?: n
 }
 
 export async function renameSession(id: string, input: string): Promise<void> {
-  if (!/^[a-fA-F0-9-]{36}$/.test(id)) throw new Error("This session could not be identified.");
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)) throw new Error("This session could not be identified.");
   await sendCommand({ type: "renameSession", id, name: validateName(input) });
 }
 
 export async function openFocus(): Promise<void> {
   // A copy launched from Finder can handle the command even without a login job.
   await startTracker().catch(() => undefined);
-  try {
-    await sendCommand({ type: "show", name: "Focus" });
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("The tracker has not responded")) {
-      throw new Error("Focus is not running. Install it from https://github.com/advayc/focus, then try again.");
-    }
-    throw error;
-  }
+  await sendCommand({ type: "show", name: "Focus" });
 }
 
 export async function deleteGroup(input: string): Promise<void> {

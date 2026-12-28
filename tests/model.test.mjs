@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { blockHold, readSession, countdown, duration, elapsed, groupEdits, lastSevenDays, prepareStatistics, uniqueGroups } from '../src/lib/model.ts';
+import { blockHold, readSession, countdown, duration, elapsed, groupEdits, lastSevenDays, prepareStatistics, uniqueGroups, validateName } from '../src/lib/model.ts';
 
 test('reads a paused block without trusting a client duration', () => {
   assert.equal(blockHold({ running: true, paused: true, remaining: 90 }), 90000);
@@ -13,6 +13,11 @@ test('reads Swift dates and rejects invalid history', () => {
   const session = readSession({ id: 's', name: 'Study', start: 0, plannedEnd: 3600, actualEnd: 1800 });
   assert.equal(session.start, Date.UTC(2001, 0, 1));
   assert.equal(elapsed(session), 1800000);
+  const raw = { id: 's', name: 'Study', start: 0, plannedEnd: 1 };
+  for (const field of ['start', 'plannedEnd', 'actualEnd']) {
+    assert.equal(readSession({ ...raw, [field]: 9e12 }), null);
+    assert.equal(readSession({ ...raw, [field]: -1e308 }), null);
+  }
   assert.equal(readSession({ id: 'bad', name: 'Study', start: '0', plannedEnd: 1 }), null);
 });
 
@@ -65,6 +70,13 @@ test('normalizes groups and combines existing subject totals', () => {
     { id: 'b', name: 'math', start: 100000, plannedEnd: 130000, actualEnd: 130000 },
   ];
   assert.deepEqual(prepareStatistics(sessions)(130000).totals, [{ name: 'Math', ms: 90000 }]);
+});
+
+test('the group limit counts characters as the Mac app does', () => {
+  const name = '📚'.repeat(120);
+  assert.equal(validateName(name), name);
+  assert.throws(() => validateName(name + 'x'), /120/);
+  assert.throws(() => validateName('a\u200bb'), /single line/);
 });
 
 test('a rename keeps the Mac color and duplicate creation never recolors an existing group', () => {

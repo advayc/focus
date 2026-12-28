@@ -57,24 +57,20 @@ struct FocusCalendarEvent {
 
     static func googleURL(for event: FocusCalendarEvent) -> URL? {
         var components = URLComponents(string: "https://calendar.google.com/calendar/render")
-        let formatter = stampFormatter
         components?.queryItems = [
             URLQueryItem(name: "action", value: "TEMPLATE"),
             URLQueryItem(name: "text", value: event.title),
-            URLQueryItem(name: "dates", value: "\(formatter.string(from: event.start))/\(formatter.string(from: event.end))"),
+            URLQueryItem(name: "dates", value: "\(stampFormatter.string(from: event.start))/\(stampFormatter.string(from: event.end))"),
         ]
         return components?.url
     }
 
-    static func googleImportURL() -> URL {
-        URL(string: "https://calendar.google.com/calendar/u/0/r/settings/export")!
-    }
-
-    static func notionCalendarIdentifiers() -> [String] { ["com.cron.electron", "notion.id.cron"] }
+    static let googleImportURL = URL(string: "https://calendar.google.com/calendar/u/0/r/settings/export")!
+    static let notionCalendarIdentifiers = ["com.cron.electron", "notion.id.cron"]
 
     static func notionCalendarApp() -> URL? {
         let workspace = NSWorkspace.shared
-        for identifier in notionCalendarIdentifiers() {
+        for identifier in notionCalendarIdentifiers {
             if let url = workspace.urlForApplication(withBundleIdentifier: identifier) { return url }
         }
         let paths = [
@@ -85,7 +81,7 @@ struct FocusCalendarEvent {
     }
 
     static func notionCalendarIsRunning() -> Bool {
-        notionCalendarIdentifiers().contains {
+        notionCalendarIdentifiers.contains {
             !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
         }
     }
@@ -109,16 +105,14 @@ struct FocusCalendarEvent {
             }
         case .google:
             if events.count == 1, let url = googleURL(for: events[0]) {
-                NSWorkspace.shared.open(url)
-                return nil
+                return NSWorkspace.shared.open(url) ? nil : .message("Could not open Google Calendar.")
             }
-            if let result = await saveICS(events, filename: filename) { return result }
-            NSWorkspace.shared.open(googleImportURL())
-            return nil
+            if let result = saveICS(events, filename: filename) { return result }
+            return NSWorkspace.shared.open(googleImportURL) ? nil : .message("The ICS file was saved, but Google Calendar could not open.")
         case .notion:
             return await openInNotionCalendar(events, filename: filename)
         case .ics:
-            return await saveICS(events, filename: filename)
+            return saveICS(events, filename: filename)
         }
     }
 
@@ -165,8 +159,7 @@ struct FocusCalendarEvent {
 
     private static func writeTemporaryICS(_ events: [FocusCalendarEvent], filename: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FocusCalendar", isDirectory: true)
-        let stem = filename.lowercased().hasSuffix(".ics") ? String(filename.dropLast(4)) : filename
-        let file = directory.appendingPathComponent(stem).appendingPathExtension("ics")
+        let file = directory.appendingPathComponent(filename).appendingPathExtension("ics")
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let ages: Set<URLResourceKey> = [.contentModificationDateKey]
@@ -182,11 +175,11 @@ struct FocusCalendarEvent {
         return file
     }
 
-    @MainActor private static func saveICS(_ events: [FocusCalendarEvent], filename: String) async -> CalendarSendResult? {
+    @MainActor private static func saveICS(_ events: [FocusCalendarEvent], filename: String) -> CalendarSendResult? {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [UTType(filenameExtension: "ics") ?? .data]
-        panel.nameFieldStringValue = filename.hasSuffix(".ics") ? filename : "\(filename).ics"
+        panel.nameFieldStringValue = "\(filename).ics"
         guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
         do {
             try calendar(events: events).write(to: url, atomically: true, encoding: .utf8)
@@ -273,9 +266,9 @@ enum FocusDateText {
 
 enum FocusDateRange {
     struct Pick {
-        var start: Date
-        var end: Date
-        var anchor: Date?
+        let start: Date
+        let end: Date
+        let anchor: Date?
     }
 
     static func exclusiveEnd(_ inclusiveEnd: Date, calendar: Calendar = .current) -> Date {
@@ -285,8 +278,7 @@ enum FocusDateRange {
     static func click(_ day: Date, anchor: Date?, calendar: Calendar = .current) -> Pick {
         let day = calendar.startOfDay(for: day)
         if let anchor {
-            if day < anchor { return Pick(start: day, end: anchor, anchor: nil) }
-            return Pick(start: anchor, end: day, anchor: nil)
+            return Pick(start: min(day, anchor), end: max(day, anchor), anchor: nil)
         }
         return Pick(start: day, end: day, anchor: day)
     }
@@ -428,37 +420,27 @@ struct CalendarExportSheet: View {
 
     private var calendar: Calendar { .current }
 
-    private var previewStart: Date {
-        if let anchor, let hovered { return min(anchor, hovered) }
-        return min(start, end)
+    private var preview: ClosedRange<Date> {
+        if let anchor, let hovered { return min(anchor, hovered)...max(anchor, hovered) }
+        return min(start, end)...max(start, end)
     }
 
-    private var previewEnd: Date {
-        if let anchor, let hovered { return max(anchor, hovered) }
-        return max(start, end)
+    private func presetStart(_ preset: Preset, today: Date) -> Date {
+        switch preset {
+        case .week, .month:
+            return calendar.date(byAdding: .day, value: preset == .week ? -6 : -29, to: today) ?? today
+        case .thisMonth:
+            return calendar.dateInterval(of: .month, for: today)?.start ?? today
+        case .all:
+            return store.sessions.lazy.map(\.start).min().map { calendar.startOfDay(for: $0) }
+                ?? presetStart(.week, today: today)
+        }
     }
 
     private var activePreset: Preset? {
         let today = calendar.startOfDay(for: now)
-        if calendar.isDate(end, inSameDayAs: today),
-           calendar.isDate(start, inSameDayAs: calendar.date(byAdding: .day, value: -6, to: today) ?? today) {
-            return .week
-        }
-        if calendar.isDate(end, inSameDayAs: today),
-           calendar.isDate(start, inSameDayAs: calendar.date(byAdding: .day, value: -29, to: today) ?? today) {
-            return .month
-        }
-        if let interval = calendar.dateInterval(of: .month, for: today),
-           calendar.isDate(start, inSameDayAs: interval.start),
-           calendar.isDate(end, inSameDayAs: today) {
-            return .thisMonth
-        }
-        if let earliest = store.sessions.lazy.map(\.start).min().map({ calendar.startOfDay(for: $0) }),
-           calendar.isDate(start, inSameDayAs: earliest),
-           calendar.isDate(end, inSameDayAs: today) {
-            return .all
-        }
-        return nil
+        guard calendar.isDate(end, inSameDayAs: today) else { return nil }
+        return Preset.allCases.first { calendar.isDate(start, inSameDayAs: presetStart($0, today: today)) }
     }
 
     var body: some View {
@@ -468,7 +450,7 @@ struct CalendarExportSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Export to Calendar").font(.title2.weight(.semibold))
-                Text("Pick a range of completed study blocks, then choose which groups to include.")
+                Text("Pick a date range and the groups to include. Active blocks are included up to now.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -476,24 +458,7 @@ struct CalendarExportSheet: View {
 
             HStack(spacing: 6) {
                 ForEach(Preset.allCases) { preset in
-                    Button {
-                        apply(preset)
-                    } label: {
-                        Text(preset.rawValue)
-                            .font(.system(size: 12, weight: presetSelection == preset ? .semibold : .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(presetSelection == preset ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.06))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(presetSelection == preset ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .buttonHover()
+                    selectionChip(preset.rawValue, selected: presetSelection == preset) { apply(preset) }
                 }
             }
 
@@ -507,8 +472,8 @@ struct CalendarExportSheet: View {
             }
 
             HStack(spacing: 18) {
-                monthPanel(visibleMonth)
-                monthPanel(calendar.date(byAdding: .month, value: 1, to: visibleMonth) ?? visibleMonth)
+                monthPanel(visibleMonth, first: true)
+                monthPanel(calendar.date(byAdding: .month, value: 1, to: visibleMonth) ?? visibleMonth, first: false)
             }
 
             if !export.groups.isEmpty {
@@ -519,14 +484,16 @@ struct CalendarExportSheet: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             if export.groups.count > 1 {
-                                groupChip("All groups", selected: export.allGroupsSelected, color: nil) {
+                                selectionChip("All groups", selected: export.allGroupsSelected) {
                                     selectedGroups = nil
                                 }
+                                .help("Export every group in this range")
                             }
                             ForEach(export.groups, id: \.self) { group in
-                                groupChip(group, selected: export.allGroupsSelected || isSelected(group), color: groupColor(group)) {
+                                selectionChip(group, selected: export.allGroupsSelected || isSelected(group), color: groupColor(group)) {
                                     toggleGroup(group, in: export)
                                 }
+                                .help("Export \(group)")
                             }
                         }
                     }
@@ -604,9 +571,10 @@ struct CalendarExportSheet: View {
     }
 
     private var rangeCaption: String {
-        let first = previewStart.formatted(date: .abbreviated, time: .omitted)
-        if calendar.isDate(previewStart, inSameDayAs: previewEnd) { return first }
-        return first + " – " + previewEnd.formatted(date: .abbreviated, time: .omitted)
+        let range = preview
+        let first = range.lowerBound.formatted(date: .abbreviated, time: .omitted)
+        if calendar.isDate(range.lowerBound, inSameDayAs: range.upperBound) { return first }
+        return first + " – " + range.upperBound.formatted(date: .abbreviated, time: .omitted)
     }
 
     private func exportCaption(_ export: FocusCalendarExport) -> String {
@@ -653,7 +621,7 @@ struct CalendarExportSheet: View {
         }
     }
 
-    private func groupChip(_ title: String, selected: Bool, color: Color?, action: @escaping () -> Void) -> some View {
+    private func selectionChip(_ title: String, selected: Bool, color: Color? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let color {
@@ -676,7 +644,6 @@ struct CalendarExportSheet: View {
         }
         .buttonStyle(.plain)
         .buttonHover()
-        .help(title == "All groups" ? "Export every group in this range" : "Export \(title)")
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
@@ -708,46 +675,38 @@ struct CalendarExportSheet: View {
         }
     }
 
-    private func monthPanel(_ month: Date) -> some View {
-        VStack(spacing: 8) {
+    @ViewBuilder private func monthButton(_ offset: Int, visible: Bool) -> some View {
+        if visible {
+            Button {
+                visibleMonth = calendar.date(byAdding: .month, value: offset, to: visibleMonth) ?? visibleMonth
+            } label: {
+                Image(systemName: offset < 0 ? "chevron.left" : "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .buttonHover()
+            .accessibilityLabel(offset < 0 ? "Previous month" : "Next month")
+        } else {
+            Color.clear.frame(width: 22, height: 22)
+        }
+    }
+
+    private func monthPanel(_ month: Date, first: Bool) -> some View {
+        let range = preview
+        return VStack(spacing: 8) {
             HStack {
-                if calendar.isDate(month, equalTo: visibleMonth, toGranularity: .month) {
-                    Button {
-                        visibleMonth = calendar.date(byAdding: .month, value: -1, to: visibleMonth) ?? visibleMonth
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .buttonHover()
-                    .accessibilityLabel("Previous month")
-                } else {
-                    Color.clear.frame(width: 22, height: 22)
-                }
+                monthButton(-1, visible: first)
                 Spacer(minLength: 0)
                 Text(month.formatted(.dateTime.month(.wide).year()))
                     .font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
-                if calendar.isDate(month, equalTo: calendar.date(byAdding: .month, value: 1, to: visibleMonth) ?? visibleMonth, toGranularity: .month) {
-                    Button {
-                        visibleMonth = calendar.date(byAdding: .month, value: 1, to: visibleMonth) ?? visibleMonth
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .buttonHover()
-                    .accessibilityLabel("Next month")
-                } else {
-                    Color.clear.frame(width: 22, height: 22)
-                }
+                monthButton(1, visible: !first)
             }
             CalendarMonthGrid(
                 month: month,
-                rangeStart: previewStart,
-                rangeEnd: previewEnd,
+                rangeStart: range.lowerBound,
+                rangeEnd: range.upperBound,
                 picking: anchor != nil,
                 calendar: calendar,
                 onSelect: select,
@@ -759,20 +718,8 @@ struct CalendarExportSheet: View {
 
     private func apply(_ preset: Preset) {
         let today = calendar.startOfDay(for: now)
-        switch preset {
-        case .week:
-            start = calendar.date(byAdding: .day, value: -6, to: today) ?? today
-            end = today
-        case .month:
-            start = calendar.date(byAdding: .day, value: -29, to: today) ?? today
-            end = today
-        case .thisMonth:
-            start = calendar.dateInterval(of: .month, for: today)?.start ?? today
-            end = today
-        case .all:
-            start = store.sessions.lazy.map(\.start).min().map { calendar.startOfDay(for: $0) } ?? calendar.date(byAdding: .day, value: -6, to: today) ?? today
-            end = today
-        }
+        start = presetStart(preset, today: today)
+        end = today
         anchor = nil
         hovered = nil
         visibleMonth = start
@@ -785,7 +732,7 @@ struct CalendarExportSheet: View {
         end = picked.end
         anchor = picked.anchor
         hovered = picked.anchor == nil ? nil : hovered
-        visibleMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: picked.anchor ?? picked.start)) ?? visibleMonth
+        visibleMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: picked.start)) ?? visibleMonth
         syncFields()
     }
 
@@ -856,7 +803,7 @@ private struct CalendarMonthGrid: View {
             days.append(calendar.date(byAdding: .day, value: day, to: start))
         }
         while days.count % 7 != 0 { days.append(nil) }
-        return stride(from: 0, to: days.count, by: 7).map { Array(days[$0..<min($0 + 7, days.count)]) }
+        return stride(from: 0, to: days.count, by: 7).map { Array(days[$0..<($0 + 7)]) }
     }
 
     private var weekdaySymbols: [String] {

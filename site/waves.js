@@ -61,7 +61,11 @@
     pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
     schedule();
   });
-  hero.addEventListener("pointerleave", () => { pointer = null; schedule(); });
+  hero.addEventListener("pointerleave", () => {
+    if (!pointer) return;
+    pointer = null;
+    schedule();
+  });
   new ResizeObserver(() => {
     textBottom = hero.querySelector("small").getBoundingClientRect().bottom - hero.getBoundingClientRect().top;
     schedule();

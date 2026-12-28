@@ -8,21 +8,24 @@ export type Session = {
 
 const APPLE_EPOCH = 978307200;
 
+function swiftDate(seconds: unknown): number | undefined {
+  if (typeof seconds !== "number") return;
+  const ms = (seconds + APPLE_EPOCH) * 1000;
+  // JavaScript dates are limited to 100 million days on either side of 1970.
+  if (Math.abs(ms) <= 8.64e15) return ms;
+}
+
 export function readSession(raw: unknown): Session | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Record<string, unknown>;
-  if (
-    typeof value.id !== "string" || typeof value.name !== "string" ||
-    typeof value.start !== "number" || typeof value.plannedEnd !== "number" ||
-    !Number.isFinite(value.start) || !Number.isFinite(value.plannedEnd) ||
-    (value.actualEnd != null && (typeof value.actualEnd !== "number" || !Number.isFinite(value.actualEnd)))
-  ) return null;
+  if (typeof value.id !== "string" || typeof value.name !== "string") return null;
+  const start = swiftDate(value.start);
+  const plannedEnd = swiftDate(value.plannedEnd);
+  const actualEnd = swiftDate(value.actualEnd);
+  if (start === undefined || plannedEnd === undefined || (value.actualEnd != null && actualEnd === undefined)) return null;
   return {
-    id: value.id,
-    name: value.name.trim() || "Focus session",
-    start: (value.start + APPLE_EPOCH) * 1000,
-    plannedEnd: (value.plannedEnd + APPLE_EPOCH) * 1000,
-    ...(typeof value.actualEnd === "number" ? { actualEnd: (value.actualEnd + APPLE_EPOCH) * 1000 } : {}),
+    id: value.id, name: value.name.trim() || "Focus session", start, plannedEnd,
+    ...(actualEnd === undefined ? {} : { actualEnd }),
   };
 }
 
@@ -40,7 +43,6 @@ export function duration(milliseconds: number): string {
   return hours ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
 }
 
-/** Seconds left while a block is paused. Missing or inactive status means the countdown is live. */
 export function blockHold(raw: unknown): number | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Record<string, unknown>;
@@ -91,12 +93,21 @@ export function normalizeName(value: string): string {
   return value.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
 }
 
-const defaultName = normalizeName("Focus session");
+export const defaultName = normalizeName("Focus session");
+
+// Match Swift String.count for names containing emoji or combining marks.
+function exceedsGroupLimit(name: string): boolean {
+  let count = 0;
+  for (const _ of new Intl.Segmenter().segment(name)) if (++count > 120) return true;
+  return false;
+}
 
 export function validateName(input: string): string {
   const name = input.trim();
   if (!name) throw new Error("Enter a subject or group.");
-  if (name.length > 120 || /[\u0000-\u001f]/.test(name)) throw new Error("Use a single line of at most 120 characters.");
+  if (/[\p{Cc}\p{Cf}]/u.test(name) || (name.length > 120 && exceedsGroupLimit(name))) {
+    throw new Error("Use a single line of at most 120 characters.");
+  }
   if (normalizeName(name) === defaultName) throw new Error("Choose a name other than the default ‘Focus session’.");
   return name;
 }

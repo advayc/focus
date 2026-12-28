@@ -57,7 +57,7 @@ small { display: block; color: var(--muted); font-size: 13px; margin-top: 12px; 
 [hidden] { display: none !important; }
 small span { margin: 0 4px; }
 figure { position: relative; margin-block: 0 clamp(38px, 5vw, 64px); }
-.chapters:not([hidden]) { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 22px; }
+.chapters { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 22px; }
 .chapters button { text-align: left; border-top: 2px solid var(--rule); padding-block: 10px; font-weight: 500; }
 .chapters span { font: 12px var(--mono); color: var(--muted); margin-right: 10px; }
 .chapters button:hover, .chapters button[aria-current] { border-color: var(--ink); }
@@ -66,7 +66,6 @@ figcaption { margin-top: 4px; color: var(--muted); font-size: 13px; }
 .install > div { min-width: 0; }
 .install p { margin-block: 8px 14px; }
 .install h2 + p { max-width: 34ch; margin-top: 14px; }
-.install p:last-child { margin-bottom: 0; }
 .command { display: flex; gap: 12px; align-items: center; background: #4132170d; border-radius: 8px; padding: 14px; }
 code { overflow-wrap: anywhere; font: 13px/1.6 var(--mono); }
 .command button { font-size: 14px; border-radius: 6px; padding: 6px 12px; }
@@ -86,7 +85,7 @@ footer a { white-space: nowrap; }
   .intro { padding-block: 26px 48px; }
   h1 { font-size: clamp(45px, 13vw, 82px); }
   .intro p { margin: 14px auto 20px; }
-  .chapters:not([hidden]) { grid-template-columns: repeat(3, 1fr); }
+  .chapters { grid-template-columns: repeat(3, 1fr); }
   .chapters button { padding-block: 8px; }
   .install h2 + p { max-width: none; }
 }

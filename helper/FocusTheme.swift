@@ -30,14 +30,14 @@ enum FocusThemeColor {
     }
 
     static func normalized(_ hex: String) -> String? {
-        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "").uppercased()
-        guard cleaned.count == 6, UInt(cleaned, radix: 16) != nil else { return nil }
-        return cleaned
+        var value = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.first == "#" { value.removeFirst() }
+        guard value.count == 6, value.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return value.uppercased()
     }
 
-    /// Dark checkmarks disappear on yellows and bright teals.
     static func isLight(_ hex: String) -> Bool {
-        let value = UInt(normalized(hex) ?? "000000", radix: 16) ?? 0
+        let value = UInt(normalized(hex) ?? "", radix: 16) ?? 0
         let red = Double((value >> 16) & 255)
         let green = Double((value >> 8) & 255)
         let blue = Double(value & 255)
@@ -45,7 +45,7 @@ enum FocusThemeColor {
     }
 }
 
-struct FocusThemeError: LocalizedError, Equatable {
+struct FocusThemeError: LocalizedError {
     var message: String
     var errorDescription: String? { message }
 }
@@ -78,15 +78,14 @@ enum FocusThemeCatalog {
 
     static func all(custom: [FocusTheme]) -> [FocusTheme] { builtins + sanitize(custom) }
 
-    static func theme(id: String?, custom: [FocusTheme]) -> FocusTheme? {
-        guard let id, !id.isEmpty else { return nil }
+    static func theme(id: String, custom: [FocusTheme]) -> FocusTheme? {
         return all(custom: custom).first { $0.id == id }
     }
 
     /// Drops blank, invalid, duplicate, and built-in entries. Keeps the first valid copy of each custom theme.
     static func sanitize(_ custom: [FocusTheme]) -> [FocusTheme] {
         var seenIDs = Set(builtins.map(\.id))
-        var seenNames = Set(builtins.map { $0.name.lowercased() })
+        var seenNames = builtins.map(\.name)
         var result: [FocusTheme] = []
         for theme in custom {
             guard result.count < maxCustom else { break }
@@ -94,7 +93,7 @@ enum FocusThemeCatalog {
             guard !id.isEmpty, !seenIDs.contains(id), let accent = FocusThemeColor.normalized(theme.accent) else { continue }
             guard let name = try? normalizedName(theme.name), !seenNames.contains(where: { sameGroup($0, name) }) else { continue }
             seenIDs.insert(id)
-            seenNames.insert(name)
+            seenNames.append(name)
             result.append(FocusTheme(id: id, name: name, accent: accent))
         }
         return result
@@ -113,7 +112,7 @@ enum FocusThemeCatalog {
         let clean = sanitize(custom)
         guard clean.count < maxCustom else { throw FocusThemeError(message: "Remove a theme before adding another.") }
         let title = try normalizedName(name)
-        guard !all(custom: clean).contains(where: { sameGroup($0.name, title) }) else {
+        guard !(builtins + clean).contains(where: { sameGroup($0.name, title) }) else {
             throw FocusThemeError(message: "A theme with that name already exists.")
         }
         guard let hex = FocusThemeColor.normalized(accent) else { throw FocusThemeError(message: "Choose a color.") }
@@ -128,7 +127,7 @@ enum FocusThemeCatalog {
         let clean = sanitize(custom)
         guard let index = clean.firstIndex(where: { $0.id == id }) else { throw FocusThemeError(message: "That theme no longer exists.") }
         let title = try normalizedName(name)
-        guard !all(custom: clean).contains(where: { $0.id != id && sameGroup($0.name, title) }) else {
+        guard !(builtins + clean).contains(where: { $0.id != id && sameGroup($0.name, title) }) else {
             throw FocusThemeError(message: "A theme with that name already exists.")
         }
         var next = clean
@@ -146,9 +145,9 @@ enum FocusThemeCatalog {
     }
 
     /// Matches the stored dial color to a theme. An unreadable color falls back to Blue, the historical default.
-    static func inferredSelection(dialColor: String, custom: [FocusTheme]) -> String? {
-        guard let hex = FocusThemeColor.normalized(dialColor) else { return builtins[0].id }
-        return all(custom: custom).first { $0.accent == hex }?.id
+    static func inferredSelection(dialColor: String, custom: [FocusTheme]) -> FocusTheme? {
+        guard let hex = FocusThemeColor.normalized(dialColor) else { return builtins[0] }
+        return all(custom: custom).first { $0.accent == hex }
     }
 
     static func loadCustom(_ defaults: UserDefaults = .standard) -> [FocusTheme] {
@@ -165,6 +164,9 @@ enum FocusThemeCatalog {
     static func selfTest() {
         precondition(FocusThemeColor.normalized("007aff") == "007AFF")
         precondition(FocusThemeColor.normalized("#34C759") == "34C759")
+        precondition(FocusThemeColor.normalized("00#7AFF") == nil)
+        precondition(FocusThemeColor.normalized("+07AFF") == nil)
+        precondition(FocusThemeColor.normalized("ＦＦ１２３４") == nil)
         precondition(FocusThemeColor.normalized("07AF") == nil)
         precondition(FocusThemeColor.normalized("GGGGGG") == nil)
         precondition(!FocusThemeColor.isLight("007AFF") && !FocusThemeColor.isLight("FF2D55"))
@@ -175,8 +177,8 @@ enum FocusThemeCatalog {
         precondition(builtins.count >= 12)
         precondition(builtins.contains { $0.id == "blue" && $0.accent == "007AFF" })
         precondition(builtins.contains { $0.id == "indigo" && $0.accent == "5856D6" })
-        precondition(inferredSelection(dialColor: "FF3B30", custom: []) == "red")
-        precondition(inferredSelection(dialColor: "64D2FF", custom: []) == "sky")
+        precondition(inferredSelection(dialColor: "FF3B30", custom: [])?.id == "red")
+        precondition(inferredSelection(dialColor: "64D2FF", custom: [])?.id == "sky")
         precondition(sanitize([
             FocusTheme(id: "blue", name: "Sneaky", accent: "111111"),
             FocusTheme(id: "", name: "Blank", accent: "111111"),
@@ -190,7 +192,6 @@ enum FocusThemeCatalog {
 
         let night = try! added("  Night  ", accent: "#112233", to: [])
         precondition(night.count == 1 && night[0].name == "Night" && night[0].accent == "112233" && !night[0].id.isEmpty)
-        let snapshot = night
         for (name, accent, message) in [
             ("night", "445566", "A theme with that name already exists."),
             ("Blue", "000000", "A theme with that name already exists."),
@@ -203,13 +204,13 @@ enum FocusThemeCatalog {
                 _ = try added(name, accent: accent, to: night)
                 preconditionFailure(message)
             } catch {
-                precondition(error.localizedDescription == message && night == snapshot)
+                precondition(error.localizedDescription == message)
             }
         }
         do { _ = try renamed("missing", to: "Nope", in: night); preconditionFailure("Missing themes must be rejected") }
-        catch { precondition(error.localizedDescription == "That theme no longer exists." && night == snapshot) }
+        catch { precondition(error.localizedDescription == "That theme no longer exists.") }
         do { _ = try recolored(night[0].id, accent: "nope", in: night); preconditionFailure("Invalid colors must be rejected") }
-        catch { precondition(error.localizedDescription == "Choose a color." && night == snapshot) }
+        catch { precondition(error.localizedDescription == "Choose a color.") }
         let renamedNight = try! renamed(night[0].id, to: "Late", in: night)
         precondition(renamedNight[0].id == night[0].id && renamedNight[0].name == "Late" && renamedNight[0].accent == "112233")
         do { _ = try renamed(night[0].id, to: "teal", in: night); preconditionFailure("Built-in theme names must be rejected") }
@@ -220,14 +221,14 @@ enum FocusThemeCatalog {
         precondition(removed(night[0].id, from: night).isEmpty)
         precondition(removed("blue", from: night) == night)
 
-        precondition(inferredSelection(dialColor: "007AFF", custom: []) == "blue")
-        precondition(inferredSelection(dialColor: "007aff", custom: []) == "blue")
-        precondition(inferredSelection(dialColor: "#34C759", custom: []) == "green")
-        precondition(inferredSelection(dialColor: "112233", custom: night) == night[0].id)
+        precondition(inferredSelection(dialColor: "007AFF", custom: [])?.id == "blue")
+        precondition(inferredSelection(dialColor: "007aff", custom: [])?.id == "blue")
+        precondition(inferredSelection(dialColor: "#34C759", custom: [])?.id == "green")
+        precondition(inferredSelection(dialColor: "112233", custom: night)?.id == night[0].id)
         precondition(inferredSelection(dialColor: "010203", custom: []) == nil)
-        precondition(inferredSelection(dialColor: "nope", custom: []) == "blue")
+        precondition(inferredSelection(dialColor: "nope", custom: [])?.id == "blue")
         let alsoBlue = try! added("Also Blue", accent: "007AFF", to: [])
-        precondition(inferredSelection(dialColor: "007AFF", custom: alsoBlue) == "blue")
+        precondition(inferredSelection(dialColor: "007AFF", custom: alsoBlue)?.id == "blue")
 
         var many: [FocusTheme] = []
         for index in 0..<maxCustom {
@@ -235,7 +236,7 @@ enum FocusThemeCatalog {
         }
         precondition(many.count == maxCustom)
         do { _ = try added("Overflow", accent: "FFFFFF", to: many); preconditionFailure("The custom theme limit must be enforced") }
-        catch { precondition(error.localizedDescription == "Remove a theme before adding another." && many.count == maxCustom) }
+        catch { precondition(error.localizedDescription == "Remove a theme before adding another.") }
         let overflow = (0..<(maxCustom + 3)).map { FocusTheme(id: "extra-\($0)", name: "Extra \($0)", accent: String(format: "%06X", $0 + 1)) }
         precondition(sanitize(overflow).count == maxCustom)
 
@@ -285,7 +286,7 @@ struct FocusThemeSettings: View {
                             error = nil
                         },
                         commitEdit: { commitRename(theme) },
-                        cancelEdit: { editingID = nil },
+                        cancelEdit: { editingID = nil; error = nil },
                         remove: { remove(theme) }
                     )
                 }
@@ -331,7 +332,8 @@ struct FocusThemeSettings: View {
             set: { color in
                 guard let hex = FocusThemeColor.hex(color), hex != FocusThemeColor.normalized(dialColor) else { return }
                 dialColor = hex
-                if let theme = FocusThemeCatalog.theme(id: selectedID, custom: custom), !FocusThemeCatalog.isBuiltin(theme.id) {
+                let theme = FocusThemeCatalog.theme(id: selectedID, custom: custom)
+                if let theme, !FocusThemeCatalog.isBuiltin(theme.id) {
                     do {
                         custom = try FocusThemeCatalog.recolored(theme.id, accent: hex, in: custom)
                         FocusThemeCatalog.saveCustom(custom)
@@ -339,7 +341,7 @@ struct FocusThemeSettings: View {
                     } catch {
                         self.error = error.localizedDescription
                     }
-                } else if FocusThemeCatalog.theme(id: selectedID, custom: custom)?.accent != hex {
+                } else if theme?.accent != hex {
                     selectedID = ""
                 }
             }
@@ -384,9 +386,8 @@ struct FocusThemeSettings: View {
     private func load() {
         custom = FocusThemeCatalog.loadCustom()
         if selectedID.isEmpty {
-            guard let inferred = FocusThemeCatalog.inferredSelection(dialColor: dialColor, custom: custom),
-                  let theme = FocusThemeCatalog.theme(id: inferred, custom: custom) else { return }
-            selectedID = inferred
+            guard let theme = FocusThemeCatalog.inferredSelection(dialColor: dialColor, custom: custom) else { return }
+            selectedID = theme.id
             if FocusThemeColor.normalized(dialColor) == nil { dialColor = theme.accent }
         } else if FocusThemeCatalog.theme(id: selectedID, custom: custom) == nil {
             selectedID = ""
@@ -401,17 +402,12 @@ struct FocusThemeSettings: View {
 
     private func addTheme() {
         do {
-            let next = try FocusThemeCatalog.added(draftName, accent: dialColor, to: custom)
-            custom = next
+            custom = try FocusThemeCatalog.added(draftName, accent: dialColor, to: custom)
             FocusThemeCatalog.saveCustom(custom)
-            if let theme = next.last {
-                selectedID = theme.id
-                dialColor = theme.accent
-            }
+            if let theme = custom.last { select(theme) }
             draftName = ""
             adding = false
             editingID = nil
-            error = nil
         } catch {
             self.error = error.localizedDescription
         }

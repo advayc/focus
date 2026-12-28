@@ -30,12 +30,7 @@ func promptExtendBlock(_ store: Store) {
     alert.window.makeFirstResponder(field)
     guard alert.runModal() == .alertFirstButtonReturn else { return }
     let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let minutes = Int(text) ?? 0
-    guard (1...240).contains(minutes) else {
-        store.readError = "Enter between 1 and 240 minutes."
-        return
-    }
-    store.extendBlock(by: minutes)
+    store.extendBlock(by: Int(text) ?? 0)
 }
 
 func countdownText(_ seconds: TimeInterval) -> String {
@@ -75,7 +70,7 @@ enum WindowZoom {
     static let steps: [Double] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
 
     static func nearestIndex(_ value: Double) -> Int {
-        steps.indices.min { abs(steps[$0] - value) < abs(steps[$1] - value) } ?? steps.firstIndex(of: 1) ?? 0
+        steps.indices.min { abs(steps[$0] - value) < abs(steps[$1] - value) } ?? 0
     }
 
     /// `direction` is 1 to zoom in, -1 to zoom out, and 0 to return to 100%.
@@ -171,7 +166,7 @@ final class DashboardWindowState: ObservableObject {
     var spotifyPosition = "bottom"
     var spotifyCenterLyrics = false
 
-    func requestSize(large: Bool, showsSpotify: Bool, spotifyPosition: String, centerLyrics: Bool = false) {
+    func requestSize(large: Bool, showsSpotify: Bool, spotifyPosition: String, centerLyrics: Bool) {
         wantsLargeWindow = large
         wantsSpotifyWindow = showsSpotify && !large
         self.spotifyPosition = spotifyPosition
@@ -241,18 +236,14 @@ struct Dashboard: View {
     @State private var blockMinutes: Double = 35
 
     private enum Page { case timer, history, groups, settings, blocklist }
-    private var previewPomodoro: Bool {
-        CommandLine.arguments.contains("--preview-pomodoro") || CommandLine.arguments.contains("--export-pomodoro")
-    }
-    private var previewSettings: Bool {
-        CommandLine.arguments.contains("--preview-settings") || CommandLine.arguments.contains("--export-settings")
-    }
+    static let previewPomodoro = CommandLine.arguments.contains("--preview-pomodoro") || CommandLine.arguments.contains("--export-pomodoro")
+    private static let previewSettings = CommandLine.arguments.contains("--preview-settings") || CommandLine.arguments.contains("--export-settings")
     private var selectedTimerMode: String {
-        if isDemo && previewPomodoro { return "pomodoro" }
+        if isDemo && Self.previewPomodoro { return "pomodoro" }
         return showBlockTimer || store.running || store.startingBlock ? timerMode : "pomodoro"
     }
     private var largeTimer: Bool { isDemo ? previewTimer : expanded }
-    private var settingsAsOverlay: Bool { settingsStyle == "overlay" || (isDemo && previewSettings) }
+    private var settingsAsOverlay: Bool { settingsStyle == "overlay" || (isDemo && Self.previewSettings) }
     private var useLargeWindow: Bool {
         page == .history || page == .blocklist || (page == .settings && settingsAsOverlay) || (page == .timer && largeTimer)
     }
@@ -267,9 +258,8 @@ struct Dashboard: View {
         self.isDemo = isDemo
         self.previewTimer = previewTimer
         let arguments = CommandLine.arguments
-        let settingsPreview = arguments.contains("--preview-settings") || arguments.contains("--export-settings")
         let blocklistPreview = arguments.contains("--preview-blocklist") || arguments.contains("--export-blocklist")
-        _page = State(initialValue: settingsPreview ? .settings : blocklistPreview ? .blocklist : (isDemo && !previewTimer ? .history : .timer))
+        _page = State(initialValue: Self.previewSettings ? .settings : blocklistPreview ? .blocklist : (isDemo && !previewTimer ? .history : .timer))
         _range = State(initialValue: isDemo && arguments.contains("--preview-month") ? .month : .week)
     }
 
@@ -287,7 +277,8 @@ struct Dashboard: View {
                     .scaleEffect(zoom, anchor: .center)
                     .frame(width: viewport.width, height: viewport.height)
                 if windowState.zoomHUD {
-                    Text("\(Int((zoom * 100).rounded()))%")
+                    let percent = Int((zoom * 100).rounded())
+                    Text("\(percent)%")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.primary)
@@ -300,7 +291,7 @@ struct Dashboard: View {
                         )
                         .padding(12)
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
-                        .accessibilityLabel("Zoom \(Int((zoom * 100).rounded())) percent")
+                        .accessibilityLabel("Zoom \(percent) percent")
                 }
             }
             .frame(width: viewport.width, height: viewport.height)
@@ -332,8 +323,8 @@ struct Dashboard: View {
             switch page {
             case .timer:
                 if largeTimer {
-                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, timerMode: selectedTimerMode,
-                              musicEnabled: (showSpotify || isDemo) && !previewPomodoro,
+                    FocusMode(store: store, pomodoro: pomodoro, minutes: $blockMinutes, showsPomodoro: showsPomodoro,
+                              musicEnabled: (showSpotify || isDemo) && !Self.previewPomodoro,
                               windowActive: windowState.visible, isDemo: isDemo)
                 } else { compactTimer }
             case .history:
@@ -652,7 +643,7 @@ struct Dashboard: View {
                 .buttonHover()
                 Button {
                     showSettings = false
-                    promptExtend()
+                    promptExtendBlock(store)
                 } label: {
                     Label("Extend block…", systemImage: "goforward.plus")
                 }
@@ -836,8 +827,7 @@ struct Dashboard: View {
                         }
                     }
                 }
-                BlockTimeControls(disabled: isDemo, extend: { store.extendBlock(by: $0) }, custom: { promptExtendBlock(store) },
-                                  paused: store.blockPaused, pause: isDemo ? nil : { store.toggleBlockPause() })
+                BlockTimeControls(store: store, disabled: isDemo)
             } else {
                 Text(store.status).font(.headline)
                 BlockStartControls(store: store, minutes: $blockMinutes, disabled: isDemo || store.running)
@@ -900,7 +890,7 @@ struct Dashboard: View {
             guard showBlockTimer, !store.running, !store.startingBlock, !pomodoro.cycle.isActive else { return false }
             timerMode = selectedTimerMode == "pomodoro" ? "block" : "pomodoro"
         case .pauseTimer:
-            if pomodoro.cycle.isBreakRunning { pomodoro.togglePause() }
+            if pomodoro.cycle.isBreakRunning { pomodoro.toggleBreakPause() }
             else if store.running { store.toggleBlockPause() }
             else { return false }
         case .extend15, .extend30, .extendCustom:
@@ -938,12 +928,13 @@ struct Dashboard: View {
             }
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(store.groups(), id: \.self) { name in
+                    let groups = store.groups()
+                    ForEach(groups, id: \.self) { name in
                         GroupActions(name: name, duration: nil, color: store.displayColor(name),
                                      rename: { editGroup(name) }, remove: { deleteGroup(name) })
                         Divider()
                     }
-                    if store.groups().isEmpty {
+                    if groups.isEmpty {
                         Text("Create a group to track focus time by subject.")
                             .foregroundStyle(.secondary).padding(.vertical, 20)
                     }
@@ -953,10 +944,6 @@ struct Dashboard: View {
         .padding(16)
         .frame(maxWidth: 670)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private func promptExtend() {
-        promptExtendBlock(store)
     }
 
     private func editGroup(_ name: String) { groupEditor = GroupEditorRequest(original: name) }

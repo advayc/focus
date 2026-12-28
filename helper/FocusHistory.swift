@@ -20,10 +20,6 @@ struct FocusHistory: View {
 
     private typealias Period = StatisticsReport.Period
 
-    private func end(_ session: Session) -> Date {
-        session.end(at: now)
-    }
-
     private func name(_ session: Session) -> String {
         session.name.isEmpty ? "Focus session" : session.name
     }
@@ -117,12 +113,9 @@ struct FocusHistory: View {
                 } ?? period.entries
                 let isToday = Calendar.current.isDate(period.id, inSameDayAs: now)
                 let isSelected = selected == period.id
+                let duration = durationText(displayedTotal(period))
                 VStack(alignment: .leading, spacing: 5) {
-                    Button {
-                        select(period)
-                        weeklySidebar = .sessions
-                        showWeeklySidebar = true
-                    } label: {
+                    Button { select(period) } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(period.bucket.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
                             Text(period.id.formatted(.dateTime.day()))
@@ -132,7 +125,7 @@ struct FocusHistory: View {
                                 .background {
                                     if isToday { Circle().fill(Color.accentColor) }
                                 }
-                            Text(durationText(displayedTotal(period)))
+                            Text(duration)
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -140,25 +133,27 @@ struct FocusHistory: View {
                     }
                     .buttonStyle(.plain)
                     .buttonHover()
-                    .accessibilityLabel((isToday ? "Today, " : "") + period.bucket.detail + ", " + durationText(displayedTotal(period)))
+                    .accessibilityLabel((isToday ? "Today, " : "") + period.bucket.detail + ", " + duration)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
 
                     Divider().padding(.vertical, 4)
                     ForEach(entries) { session in
                         let start = max(session.start, period.bucket.start)
-                        let stop = min(end(session), period.bucket.end)
-                        let tint = color(for: name(session))
+                        let end = session.end(at: now)
+                        let stop = min(end, period.bucket.end)
+                        let group = name(session)
+                        let tint = color(for: group)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(name(session)).font(.caption.weight(.semibold)).lineLimit(2)
-                            Text("\(session.start.formatted(.dateTime.hour().minute())) – \(end(session).formatted(.dateTime.hour().minute()))")
+                            Text(group).font(.caption.weight(.semibold)).lineLimit(2)
+                            Text("\(session.start.formatted(.dateTime.hour().minute())) – \(end.formatted(.dateTime.hour().minute()))")
                                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                            Text(durationText(max(0, end(session).timeIntervalSince(session.start))))
+                            Text(durationText(end.timeIntervalSince(session.start)))
                                 .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         .padding(7)
                         .frame(maxWidth: .infinity, minHeight: max(44, CGFloat(stop.timeIntervalSince(start) / 60) * 0.65), alignment: .topLeading)
                         .background(tint.opacity(0.17), in: RoundedRectangle(cornerRadius: 7))
-                        .help(name(session) + " · " + durationText(stop.timeIntervalSince(start)))
+                        .help(group + " · " + durationText(stop.timeIntervalSince(start)))
                     }
                 }
                 .padding(8)
@@ -198,21 +193,21 @@ struct FocusHistory: View {
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
-                    metric("Focused", durationText(summary.total))
-                    metric("Daily average", durationText(summary.total / Double(summary.days)))
-                    metric("Active days", "\(summary.activeDays) / \(summary.days)")
-                    metric("Blocks", "\(summary.blocks)")
-                    metric("Longest block", durationText(summary.longestBlock))
+                    metrics(summary)
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3), alignment: .leading, spacing: 10) {
-                    metric("Focused", durationText(summary.total))
-                    metric("Daily average", durationText(summary.total / Double(summary.days)))
-                    metric("Active days", "\(summary.activeDays) / \(summary.days)")
-                    metric("Blocks", "\(summary.blocks)")
-                    metric("Longest block", durationText(summary.longestBlock))
+                    metrics(summary)
                 }
             }
         }
+    }
+
+    @ViewBuilder private func metrics(_ summary: StatisticsSummary) -> some View {
+        metric("Focused", durationText(summary.total))
+        metric("Daily average", durationText(summary.total / Double(summary.days)))
+        metric("Active days", "\(summary.activeDays) / \(summary.days)")
+        metric("Blocks", "\(summary.blocks)")
+        metric("Longest block", durationText(summary.longestBlock))
     }
 
     private func metric(_ label: String, _ value: String) -> some View {
@@ -231,11 +226,11 @@ struct FocusHistory: View {
     }
 
     private func barChart(_ periods: [Period], groups: [String]) -> some View {
-        let largest = periods.map(\.total).max() ?? 0
+        let largest = periods.lazy.map(\.total).max() ?? 0
         let tickUnit: Double = largest > 10800 ? 3600 : 900
         let step = max(tickUnit, ceil(largest / (3 * tickUnit)) * tickUnit)
         let scale = step * 3
-        let chartHeight: CGFloat = range == .week ? 164 : 146
+        let chartHeight: CGFloat = 146
         return HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .trailing, spacing: 0) {
                 ForEach((0...3).reversed(), id: \.self) { tick in
@@ -265,13 +260,7 @@ struct FocusHistory: View {
                 .frame(height: chartHeight + 6)
                 HStack(spacing: 4) {
                     ForEach(periods) { period in
-                        VStack(spacing: 4) {
-                            Text(period.bucket.label).font(.caption.weight(.medium)).lineLimit(1)
-                            if range == .week {
-                                Text(period.id.formatted(.dateTime.day()))
-                                    .font(.caption2.monospacedDigit())
-                            }
-                        }
+                        Text(period.bucket.label).font(.caption.weight(.medium)).lineLimit(1)
                             .foregroundStyle(selected == period.id ? Color.accentColor : Color.secondary)
                             .frame(maxWidth: .infinity)
                     }
@@ -285,16 +274,17 @@ struct FocusHistory: View {
 
     private func barColumn(_ period: Period, groups: [String], scale: Double, height: CGFloat) -> some View {
         let highlighted = selected == period.id
+        let duration = durationText(period.total)
         return Button { select(period) } label: {
             VStack(spacing: 0) {
-                Text(period.total > 0 ? durationText(period.total) : "0m")
+                Text(duration)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(highlighted ? Color.primary : Color.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 barSegments(period, groups: groups, scale: scale, height: height)
             }
-            .frame(maxWidth: range == .week ? 54 : 43)
+            .frame(maxWidth: 43)
             .padding(.horizontal, 4)
             .padding(.bottom, 1)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -303,8 +293,8 @@ struct FocusHistory: View {
         }
         .buttonStyle(.plain)
         .buttonHover()
-        .help(period.bucket.detail + " · " + durationText(period.total))
-        .accessibilityLabel(period.bucket.detail + ", " + durationText(period.total))
+        .help(period.bucket.detail + " · " + duration)
+        .accessibilityLabel(period.bucket.detail + ", " + duration)
         .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
 
@@ -313,7 +303,7 @@ struct FocusHistory: View {
             Capsule().fill(Color.secondary.opacity(0.22)).frame(height: 2)
         } else {
             let active: [(group: String, seconds: Double)] = groups.compactMap { group in
-                guard let seconds = period.totals[group], seconds > 0 else { return nil }
+                guard let seconds = period.totals[group] else { return nil }
                 return (group, seconds)
             }
             VStack(spacing: 0) {
@@ -406,9 +396,7 @@ struct FocusHistory: View {
         let total = displayedTotal(period)
         let visibleTotals = groupFilter.map { group in
             period.totals[group].map { [(group: group, seconds: $0)] } ?? []
-        } ?? period.totals.compactMap { group, seconds in
-            seconds > 0 ? (group: group, seconds: seconds) : nil
-        }
+        } ?? period.totals.map { (group: $0.key, seconds: $0.value) }
         let orderedTotals = visibleTotals.sorted { $0.seconds > $1.seconds }
         let dominant = orderedTotals.first?.group
         let highlighted = selected == period.id
@@ -518,7 +506,7 @@ struct FocusHistory: View {
         } else if range == .week, let inspected {
             sessions = inspected.entries.reversed().filter(matchesGroup)
         } else if inspected != nil || selectedWeek != nil {
-            sessions = report.sessions.filter { $0.start < stop && end($0) > start && matchesGroup($0) }
+            sessions = report.sessions.filter { $0.start < stop && $0.end(at: now) > start && matchesGroup($0) }
         } else {
             sessions = groupFilter == nil ? report.sessions : report.sessions.filter(matchesGroup)
         }
@@ -536,14 +524,15 @@ struct FocusHistory: View {
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(sessions) { session in
+                        let group = name(session)
                         HStack(spacing: 8) {
-                            Circle().fill(color(for: name(session))).frame(width: 7, height: 7)
+                            Circle().fill(color(for: group)).frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(name(session)).fontWeight(.medium).lineLimit(1).help(name(session))
+                                Text(group).fontWeight(.medium).lineLimit(1).help(group)
                                 Text(sessionTimeText(session)).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 4)
-                            Text(durationText(end(session).timeIntervalSince(session.start)))
+                            Text(durationText(session.end(at: now).timeIntervalSince(session.start)))
                                 .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             SessionGroupButton(store: store, session: session)
                             if let stop = session.actualEnd, stop > session.start {
@@ -562,8 +551,8 @@ struct FocusHistory: View {
                                 }
                                 .menuStyle(.borderlessButton)
                                 .menuIndicator(.hidden)
-                                .help("Add \(name(session)) to a calendar")
-                                .accessibilityLabel("Add \(name(session)) to a calendar")
+                                .help("Add \(group) to a calendar")
+                                .accessibilityLabel("Add \(group) to a calendar")
                                 .disabled(isDemo || openingEvent)
                             }
                         }
@@ -594,13 +583,8 @@ struct FocusHistory: View {
         let event = FocusCalendarEvent(id: session.id, title: name(session), start: session.start, end: end)
         openingEvent = true
         Task {
-            switch await FocusCalendarEvent.send([event], to: destination, filename: session.id.uuidString) {
-            case .cancelled:
-                break
-            case .message(let text):
+            if case .message(let text) = await FocusCalendarEvent.send([event], to: destination, filename: session.id.uuidString) {
                 calendarError = text
-            case nil:
-                break
             }
             openingEvent = false
         }

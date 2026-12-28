@@ -1,8 +1,8 @@
 import SwiftUI
 
-private enum LyricsPayload: Equatable {
-    case loading
-    case message(String)
+private enum LyricsPayload {
+    static let loading = LyricsPayload.message("Looking up lyrics…")
+    case message(LocalizedStringKey)
     case plain([String])
     case synced([SyncedLyricLine])
 }
@@ -41,11 +41,6 @@ struct SpotifyLyricsPanel: View {
             Divider().opacity(0.45).padding(.bottom, 12)
             Group {
                 switch payload {
-                case .loading:
-                    Text("Looking up lyrics…")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 case .message(let text):
                     Text(text)
                         .font(.callout)
@@ -168,11 +163,6 @@ struct SpotifyLyricsPanel: View {
         }
     }
 
-    private func trackTime(_ seconds: Double) -> String {
-        let amount = Int(max(0, seconds))
-        return String(format: "%d:%02d", amount / 60, amount % 60)
-    }
-
     private func loadLyrics() async {
         if isDemo {
             sourceName = "LRCLIB"
@@ -195,9 +185,8 @@ struct SpotifyLyricsPanel: View {
             return
         }
         payload = .loading
-        let loadingTrackKey = trackKey
         let document = await LyricsCatalog.lookup(title: track.title, artist: track.artist, album: track.album, duration: track.duration)
-        guard !Task.isCancelled, trackKey == loadingTrackKey else { return }
+        guard !Task.isCancelled else { return }
         displayedTrackKey = trackKey
         switch document?.body {
         case .synced(let lines):
@@ -207,10 +196,8 @@ struct SpotifyLyricsPanel: View {
             sourceName = document?.source.rawValue ?? ""
             payload = .plain(lines)
         case .instrumental:
-            sourceName = ""
             payload = .message("This track is instrumental.")
         case nil:
-            sourceName = ""
             payload = .message("Lyrics are unavailable for this track.")
         }
     }

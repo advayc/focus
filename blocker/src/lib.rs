@@ -75,22 +75,13 @@ pub struct Entry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct Blocklist {
-    #[serde(default)]
     pub entries: Vec<String>,
-    #[serde(default)]
     pub apps: Vec<String>,
-    #[serde(default)]
     pub allowlist: bool,
-    #[serde(default = "enabled")]
     pub allow_local_networks: bool,
-    #[serde(default = "enabled")]
     pub common_subdomains: bool,
-}
-
-fn enabled() -> bool {
-    true
 }
 
 impl Default for Blocklist {
@@ -227,9 +218,6 @@ pub fn new_kill_ips(old: &[String], new: &[String]) -> Vec<String> {
 
 pub fn load_blocklist_str(text: &str) -> Result<Blocklist, String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Blocklist::default());
-    }
     if trimmed.starts_with('{') {
         return serde_json::from_str(trimmed).map_err(|error| format!("The blocklist could not be read: {error}"));
     }
@@ -385,9 +373,7 @@ pub fn parse_entry(raw: &str) -> Option<Entry> {
     if !cleaned.contains(['/', ':']) {
         return accept(Entry { host: cleaned, port: 0, mask: 0 });
     }
-    let entry = parse_bracket_ipv6(&cleaned)
-        .or_else(|| parse_bare_ipv6(&cleaned))
-        .or_else(|| parse_simple(&cleaned))?;
+    let entry = parse_bracket_ipv6(&cleaned).or_else(|| parse_simple(&cleaned))?;
     accept(entry)
 }
 
@@ -420,10 +406,11 @@ fn parse_simple(text: &str) -> Option<Entry> {
         let (host, suffix) = text.split_at(index);
         let (mask, port) = mask_and_port(suffix)?;
         (host, mask, port)
-    } else if let Some((host, port)) = text.rsplit_once(':') {
-        (host, 0, leading_u16(port))
-    } else {
+    } else if text.parse::<Ipv6Addr>().is_ok() {
         (text, 0, 0)
+    } else {
+        let (host, port) = text.rsplit_once(':')?;
+        (host, 0, leading_u16(port))
     };
     let host = if host.is_empty() { "*" } else { host };
     Some(Entry { host: host.to_owned(), port, mask })
@@ -438,17 +425,6 @@ fn parse_bracket_ipv6(text: &str) -> Option<Entry> {
     host.parse::<Ipv6Addr>().ok()?;
     let (mask, port) = mask_and_port(&text[end + 1..])?;
     Some(Entry { host: host.to_string(), port, mask })
-}
-
-fn parse_bare_ipv6(text: &str) -> Option<Entry> {
-    if let Some((host, mask_text)) = text.split_once('/') {
-        if host.parse::<Ipv6Addr>().is_ok() && !mask_text.contains(':') {
-            let mask = leading_u16(mask_text);
-            return Some(Entry { host: host.to_string(), port: 0, mask: mask as u8 });
-        }
-        return None;
-    }
-    text.parse::<Ipv6Addr>().ok().map(|_| Entry { host: text.to_string(), port: 0, mask: 0 })
 }
 
 fn mask_and_port(rest: &str) -> Option<(u8, u16)> {
@@ -471,9 +447,6 @@ fn leading_u16(text: &str) -> u16 {
 fn accept(mut entry: Entry) -> Option<Entry> {
     // clean_entry keeps only ASCII.
     entry.host.truncate(253);
-    if entry.mask > 128 {
-        entry.mask = 0;
-    }
     if entry.host == "*" && entry.port == 0 {
         return None;
     }
@@ -489,10 +462,6 @@ fn forbidden_host(host: &str) -> bool {
 
 pub fn is_ip(host: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok()
-}
-
-fn is_ipv4(host: &str) -> bool {
-    host.parse::<Ipv4Addr>().is_ok()
 }
 
 fn uses_dns(host: &str) -> bool {
@@ -534,15 +503,15 @@ fn expand_entries(entries: &[Entry], common: bool) -> Vec<Entry> {
         } else {
             out.push(Entry { host: format!("www.{}", entry.host), ..*entry });
         }
-        if entry.host.ends_with("twitter.com") {
+        if entry.belongs_to("twitter.com") {
             out.push(entry.with_host("api.twitter.com"));
         }
-        if entry.host.ends_with("netflix.com") {
+        if entry.belongs_to("netflix.com") {
             for host in ["assets.nflxext.com", "codex.nflxext.com", "nflxext.com"] {
                 out.push(entry.with_host(host));
             }
         }
-        if entry.host.ends_with("facebook.com") && facebook_ports.insert(entry.port) {
+        if entry.belongs_to("facebook.com") && facebook_ports.insert(entry.port) {
             for cidr in ranges::FACEBOOK_V4 {
                 if let Some(parsed) = parse_entry(cidr) {
                     out.push(Entry { port: entry.port, ..parsed });
@@ -554,6 +523,10 @@ fn expand_entries(entries: &[Entry], common: bool) -> Vec<Entry> {
 }
 
 impl Entry {
+    fn belongs_to(&self, domain: &str) -> bool {
+        self.host.strip_suffix(domain).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    }
+
     fn with_host(&self, host: &str) -> Entry {
         Entry { host: host.to_string(), port: self.port, mask: self.mask }
     }
@@ -598,13 +571,7 @@ fn pf_specs(entries: &[Entry], allowlist: bool, answers: &HashMap<String, Vec<St
 }
 
 fn mask_for(host: &str, mask: u8) -> u8 {
-    if mask == 0 {
-        return 0;
-    }
-    if is_ipv4(host) && mask > 32 {
-        return 0;
-    }
-    mask
+    if mask > 32 && host.parse::<Ipv4Addr>().is_ok() { 0 } else { mask }
 }
 
 fn render_rules(specs: &[Spec], allowlist: bool, allow_local: bool) -> String {
@@ -830,6 +797,36 @@ mod tests {
     }
 
     #[test]
+    fn partial_blocklists_keep_defaults_and_explicit_overrides() {
+        assert_eq!(load_blocklist_str("  \n").unwrap(), Blocklist::default());
+        let partial = load_blocklist_str(r#"{"entries":["site.test"]}"#).unwrap();
+        assert!(partial.common_subdomains && partial.allow_local_networks);
+        let custom = load_blocklist_str(r#"{"commonSubdomains":false,"allowLocalNetworks":false}"#).unwrap();
+        assert!(!custom.common_subdomains && !custom.allow_local_networks);
+    }
+
+    #[test]
+    fn related_network_rules_require_an_exact_domain_or_subdomain() {
+        for (prefix, related) in [("", true), ("media.", true), ("not", false)] {
+            for allowlist in [false, true] {
+                let entries = ["twitter.com", "netflix.com", "facebook.com"].map(|site| format!("{prefix}{site}"));
+                let list = Blocklist { entries: entries.to_vec(), allowlist, ..Blocklist::default() };
+                let built = plan(&list, &|host| {
+                    let address = match host {
+                        "api.twitter.com" => "203.0.113.2",
+                        "nflxext.com" => "203.0.113.3",
+                        _ => "203.0.113.1",
+                    };
+                    vec![address.into()]
+                }).unwrap();
+                for rule in ["203.0.113.2", "203.0.113.3", "157.240.0.0/16"] {
+                    assert_eq!(built.rules.contains(rule), related, "prefix={prefix:?} allowlist={allowlist} {rule}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resolves_a_host_once_per_plan_across_ports() {
         let list = Blocklist {
             entries: (8000..8010).map(|port| format!("example.com:{port}")).collect(),
@@ -959,7 +956,6 @@ mod tests {
         assert_eq!(paused.apply(HoldRequest::Pause, 800).unwrap(), paused);
         let resumed = paused.apply(HoldRequest::Resume, 5_000).unwrap();
         assert_eq!(resumed, BlockHold { end: 5_300, paused: false, remaining: 0 });
-        assert!(resumed.end > start.end);
         assert_eq!(parse_hold_request(" pause\n"), Some(HoldRequest::Pause));
         assert_eq!(parse_hold_request("resume"), Some(HoldRequest::Resume));
         assert_eq!(parse_hold_request("resume 1"), None);

@@ -37,19 +37,23 @@ enum FocusMusicSource: String {
     case spotify
     case music
 
-    func player(spotifyPlaying: Bool, musicPlaying: Bool, spotifyRunning: Bool, musicRunning: Bool,
-                last: FocusMusicPlayer, spotifyInstalled: Bool) -> FocusMusicPlayer {
+    var explicitPlayer: FocusMusicPlayer? {
         switch self {
         case .spotify: return .spotify
         case .music: return .music
-        case .auto:
-            if spotifyPlaying { return .spotify }
-            if musicPlaying { return .music }
-            if spotifyRunning { return .spotify }
-            if musicRunning { return .music }
-            if last == .spotify && spotifyInstalled { return .spotify }
-            return .music
+        case .auto: return nil
         }
+    }
+
+    func player(spotifyPlaying: Bool, musicPlaying: Bool, spotifyRunning: Bool, musicRunning: Bool,
+                last: FocusMusicPlayer, spotifyInstalled: Bool) -> FocusMusicPlayer {
+        if let explicitPlayer { return explicitPlayer }
+        if spotifyPlaying { return .spotify }
+        if musicPlaying { return .music }
+        if spotifyRunning { return .spotify }
+        if musicRunning { return .music }
+        if last == .spotify && spotifyInstalled { return .spotify }
+        return .music
     }
 }
 
@@ -72,7 +76,7 @@ enum MusicArtworkCache {
     static func store(_ data: Data, id: String) -> URL? {
         let safe = id.replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
-        guard !safe.isEmpty, let encoded = imageFile(data) else { return nil }
+        guard let encoded = imageFile(data) else { return nil }
         let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Focus Ledger/MusicArtwork", isDirectory: true)
         do {
@@ -234,7 +238,7 @@ final class FocusPlaybackBridge: @unchecked Sendable {
     private func imageData(_ descriptor: NSAppleEventDescriptor) -> Data? {
         if descriptor.numberOfItems > 0 {
             for index in 1...descriptor.numberOfItems {
-                if let child = descriptor.atIndex(index), let data = imageData(child), data.count > 16 {
+                if let child = descriptor.atIndex(index), let data = imageData(child) {
                     return data
                 }
             }
@@ -343,7 +347,8 @@ final class FocusPlaybackBridge: @unchecked Sendable {
 
     private func scalar(_ descriptor: NSAppleEventDescriptor) -> Double {
         if let text = descriptor.stringValue, let value = Double(text), value.isFinite { return value }
-        if descriptor.doubleValue.isFinite, descriptor.doubleValue != 0 { return descriptor.doubleValue }
+        let value = descriptor.doubleValue
+        if value.isFinite, value != 0 { return value }
         return Double(descriptor.int32Value)
     }
 

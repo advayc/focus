@@ -57,7 +57,6 @@ export function waitForFile(file: string, timeout: number, poll = 1_000): Promis
     let expired = false;
     let watcher: FSWatcher | undefined;
     const finish = (error: unknown, text?: string) => {
-      if (done) return;
       done = true;
       clearTimeout(deadline);
       clearInterval(interval);
@@ -72,11 +71,12 @@ export function waitForFile(file: string, timeout: number, poll = 1_000): Promis
         return;
       }
       reading = true;
+      const finalRead = expired;
       try {
         finish(undefined, await fs.readFile(file, "utf8"));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") finish(error);
-        else if (expired) finish(undefined, undefined);
+        else if (finalRead) finish(undefined);
       } finally {
         reading = false;
         if (again && !done) {
