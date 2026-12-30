@@ -1,47 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
 import { mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileSignature, waitForFile, watchFolder } from '../src/lib/watch.ts';
 
-async function folder() {
-  return mkdtemp(path.join(tmpdir(), 'focus-watch-'));
+async function folder(t) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'focus-watch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
 }
 
-test('a reply written atomically is seen well under the old 200 ms poll', async () => {
-  const dir = await folder();
+test('an atomic reply wakes the watcher without a poll', { timeout: 5_000 }, async t => {
+  const dir = await folder(t);
+  const tmp = path.join(dir, 'id.tmp');
   const reply = path.join(dir, 'id.result');
-  // A 5 second backstop poll proves the folder watch did the work.
-  const waiting = waitForFile(reply, 10_000, 5_000);
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const written = performance.now();
-  await writeFile(path.join(dir, 'id.tmp'), '{"ok":true}');
-  await rename(path.join(dir, 'id.tmp'), reply);
+  await writeFile(tmp, '{"ok":true}');
+  const interval = t.mock.method(globalThis, 'setInterval', () => undefined);
+  const read = t.mock.method(fs, 'readFile');
+  const waiting = waitForFile(reply, 10_000);
+  await assert.rejects(read.mock.calls[0].result, { code: 'ENOENT' });
+  await rename(tmp, reply);
   assert.equal(await waiting, '{"ok":true}');
-  const latency = performance.now() - written;
-  assert.ok(latency < 100, `took ${latency} ms`);
-  await rm(dir, { recursive: true });
+  assert.ok(interval.mock.calls[0].arguments[1] > 200);
 });
 
-test('a missing reply times out with undefined', async () => {
-  const dir = await folder();
+test('a missing reply times out with undefined', async t => {
+  const dir = await folder(t);
   const started = performance.now();
   assert.equal(await waitForFile(path.join(dir, 'never.result'), 300), undefined);
   assert.ok(performance.now() - started >= 290);
-  await rm(dir, { recursive: true });
 });
 
-test('a reply that already exists resolves at once', async () => {
-  const dir = await folder();
-  const reply = path.join(dir, 'early.result');
+test('an existing reply needs neither a poll nor a file event', { timeout: 5_000 }, async t => {
+  const reply = path.join(await folder(t), 'early.result');
   await writeFile(reply, 'done');
-  assert.equal(await waitForFile(reply, 10_000), 'done');
-  await rm(dir, { recursive: true });
+  assert.equal(await waitForFile(reply, 10_000, 10_000), 'done');
 });
 
-test('the file signature only changes when the file does', async () => {
-  const dir = await folder();
+test('the deadline retries a read that started before the reply arrived', async t => {
+  const reply = path.join(await folder(t), 'late.result');
+  await writeFile(reply, 'done');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const read = t.mock.method(fs, 'readFile');
+  read.mock.mockImplementationOnce(async () => { throw Object.assign(new Error(), { code: 'ENOENT' }); });
+  const waiting = waitForFile(reply, 100);
+  t.mock.timers.tick(100);
+  await Promise.resolve();
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(await waiting, 'done');
+});
+
+test('the file signature only changes when the file does', async t => {
+  const dir = await folder(t);
   const file = path.join(dir, 'sessions.json');
   await writeFile(file, '{"sessions":[]}');
   const first = fileSignature(await stat(file));
@@ -49,17 +61,14 @@ test('the file signature only changes when the file does', async () => {
   await writeFile(path.join(dir, 'next.json'), '{"sessions":[1]}');
   await rename(path.join(dir, 'next.json'), file);
   assert.notEqual(fileSignature(await stat(file)), first);
-  await rm(dir, { recursive: true });
 });
 
-test('folder changes are debounced into one call', async () => {
-  const dir = await folder();
+test('folder changes are debounced into one call', async t => {
+  const dir = await folder(t);
   let calls = 0;
   const stop = watchFolder(dir, () => { calls += 1; }, { debounce: 80, fallback: 60_000 });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  for (let i = 0; i < 5; i++) await writeFile(path.join(dir, `f${i}.json`), String(i));
+  t.after(stop);
+  await Promise.all(Array.from({ length: 5 }, (_, i) => writeFile(path.join(dir, `f${i}.json`), String(i))));
   await new Promise((resolve) => setTimeout(resolve, 400));
-  stop();
   assert.equal(calls, 1);
-  await rm(dir, { recursive: true });
 });

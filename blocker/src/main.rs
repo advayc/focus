@@ -510,7 +510,8 @@ fn clear_network() -> Result<(), String> {
     let anchor_saved = fs::read_to_string(ANCHOR_FILE).ok();
     let hosts_result = write_host_files(&[], &mut hosts_saved);
     let pf_result = remove_anchor();
-    if hosts_result.is_err() || pf_result.is_err() {
+    let result = hosts_result.and(pf_result);
+    if result.is_err() {
         restore_hosts(&hosts_saved);
         if let Some(text) = pf_saved {
             let _ = atomic_write(Path::new(PF_CONF), &text);
@@ -518,9 +519,8 @@ fn clear_network() -> Result<(), String> {
         if let Some(text) = anchor_saved {
             let _ = atomic_write(Path::new(ANCHOR_FILE), &text);
         }
-        return Err(hosts_result.err().or(pf_result.err()).unwrap_or_else(|| "Could not clear the block.".into()));
     }
-    Ok(())
+    result
 }
 
 fn apply(session: &mut Session, built: &Plan, previous: Option<&Plan>, initial: bool) -> Result<(), String> {
@@ -576,16 +576,10 @@ fn install_files(
     }
     if initial || anchor_changed || pf_changed {
         reload_pf()?;
-        // Someone edited the rules on disk, so connections opened meanwhile need a reset.
-        // A DNS refresh only adds addresses, and only those need it.
-        let tampered = pf_changed
-            || match previous {
-                Some(previous) => original_anchor != Some(previous.rules.as_str()),
-                None => true,
-            };
+        // Only a DNS refresh with intact on-disk rules can skip resetting existing addresses.
         let added;
         let kill = match previous {
-            Some(previous) if !initial && !tampered => {
+            Some(previous) if !initial && !pf_changed && original_anchor == Some(previous.rules.as_str()) => {
                 added = new_kill_ips(&previous.kill_ips, &built.kill_ips);
                 &added
             }
@@ -680,9 +674,7 @@ fn install_libexec() -> Result<(), String> {
     if current == Path::new(LIBEXEC) {
         return Ok(());
     }
-    if let Some(parent) = Path::new(LIBEXEC).parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    }
+    ensure_parent(Path::new(LIBEXEC))?;
     // An existing copy may belong to the login user. Replace it with a fresh
     // root-owned file before launchd can execute it.
     let temporary = Path::new(LIBEXEC).with_extension(format!("new-{}", std::process::id()));
@@ -717,9 +709,7 @@ fn install_daemon() -> Result<(), String> {
 </dict></plist>
 "#
     );
-    if let Some(parent) = Path::new(DAEMON_PLIST).parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    }
+    ensure_parent(Path::new(DAEMON_PLIST))?;
     atomic_write(Path::new(DAEMON_PLIST), &plist)?;
     let _ = Command::new("/bin/launchctl").args(["bootout", &format!("system/{DAEMON_LABEL}")]).status();
     let status = Command::new("/bin/launchctl")
@@ -734,9 +724,7 @@ fn install_daemon() -> Result<(), String> {
 }
 
 fn write_session(session: &Session) -> Result<(), String> {
-    if let Some(parent) = Path::new(SESSION_PATH).parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    }
+    ensure_parent(Path::new(SESSION_PATH))?;
     let text = serde_json::to_string(session).map_err(|error| error.to_string())?;
     atomic_write(Path::new(SESSION_PATH), &text)?;
     let _ = fs::set_permissions(SESSION_PATH, fs::Permissions::from_mode(0o600));
@@ -774,9 +762,7 @@ fn write_status(session: &Session, running: bool) -> Result<String, String> {
     if read_user_file(path, session.uid, text.len()).as_deref() == Some(text.as_str()) {
         return Ok(text);
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    }
+    ensure_parent(path)?;
     atomic_write(path, &text)?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
     let _ = chown(path, Some(session.uid), Some(session.gid));
@@ -796,6 +782,13 @@ fn read_blocklist(path: &Path) -> Result<Blocklist, String> {
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1)).cloned()
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    Ok(())
 }
 
 fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
@@ -818,10 +811,7 @@ fn now_secs() -> u64 {
 /// The returned file holds the lock until it goes out of scope.
 fn acquire_lock() -> Result<fs::File, String> {
     let path = Path::new(SESSION_PATH).with_extension("lock");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    }
+    ensure_parent(&path)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)

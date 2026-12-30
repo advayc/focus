@@ -1,6 +1,5 @@
 #!/bin/bash
 # Install a prebuilt Focus.app using only tools that ship with macOS.
-# Usage: install-app.sh /path/to/Focus.app
 set -euo pipefail
 
 if [ "${1:-}" = "" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
@@ -28,11 +27,12 @@ fi
 
 data_dir="${FOCUS_DATA_DIR:-$HOME/Library/Application Support/Focus Ledger}"
 agent_dir="${FOCUS_AGENT_DIR:-$HOME/Library/LaunchAgents}"
-agent_path="$agent_dir/local.focusledger.tracker.plist"
+label="local.focusledger.tracker"
+agent_path="$agent_dir/$label.plist"
 app_path="$data_dir/Focus.app"
 legacy_app="$data_dir/SelfControl Tracker Helper.app"
-service="gui/$(id -u)/local.focusledger.tracker"
 uid="$(id -u)"
+service="gui/$uid/$label"
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 plist_escape() {
@@ -64,7 +64,7 @@ write_agent() {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>local.focusledger.tracker</string>
+  <string>$label</string>
   <key>ProgramArguments</key>
   <array>
     <string>$(plist_escape "$executable")</string>

@@ -100,7 +100,6 @@ struct FocusShortcutSettings: View {
         if let chord = shortcuts.chord(for: action) {
             HStack(spacing: 5) {
                 keycaps(chord)
-                    .accessibilityHidden(true)
                 Text(title).font(.caption).foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .ignore)

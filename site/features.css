@@ -100,7 +100,9 @@
 .blocklist input:checked::before { transform: translateX(17px); }
 .blocklist output { display: block; margin-top: 12px; font: 13px var(--mono); color: var(--muted); }
 
-#history { --study: #3066df; --design: #fa9358; --reading: #48af92; }
+.filters button:nth-child(2), .bars span:nth-child(1) { --tint: #3066df; }
+.filters button:nth-child(3), .bars span:nth-child(2) { --tint: #fa9358; }
+.filters button:nth-child(4), .bars span:nth-child(3) { --tint: #48af92; }
 .filters { display: flex; gap: 20px; flex-wrap: wrap; }
 .filters button { border-bottom: 2px solid transparent; padding-block: 6px; font-size: 15px; }
 .filters button[aria-pressed="true"] { border-color: var(--ink); }

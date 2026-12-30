@@ -33,8 +33,9 @@ enum OverlayGeometry {
 
     static func scale(for frame: NSRect, screens: [(frame: NSRect, scale: CGFloat)]) -> CGFloat {
         screens.max { lhs, rhs in
-            lhs.frame.intersection(frame).width * lhs.frame.intersection(frame).height
-                < rhs.frame.intersection(frame).width * rhs.frame.intersection(frame).height
+            let left = lhs.frame.intersection(frame)
+            let right = rhs.frame.intersection(frame)
+            return left.width * left.height < right.width * right.height
         }?.scale ?? 2
     }
 
@@ -109,9 +110,8 @@ private struct WindowOrder {
 }
 
 enum BlockedAppChrome {
-    /// The horizontal offset of the deny shake at `progress` (0...1).
-    static func shakeOffset(amount: CGFloat = 10, shakes: Int = 4, progress: CGFloat) -> CGFloat {
-        amount * sin(progress * .pi * CGFloat(shakes))
+    static func shakeOffset(progress: CGFloat) -> CGFloat {
+        10 * sin(progress * .pi * 4)
     }
 
     static func showsGroupColor(for name: String) -> Bool {
@@ -129,7 +129,7 @@ enum BlockedAppFeedback {
         Bundle.main.url(forResource: resourceName, withExtension: "wav")?.path ?? fallbackPath
     }
 
-    static func shouldPlay(now: TimeInterval, last: TimeInterval, cooldown: TimeInterval = cooldown) -> Bool {
+    static func shouldPlay(now: TimeInterval, last: TimeInterval) -> Bool {
         now - last >= cooldown
     }
 
@@ -286,10 +286,10 @@ enum BlockedAppFeedback {
             let frame = OverlayGeometry.aligned(raw, scale: OverlayGeometry.scale(for: raw, screens: screenScales))
             let radius = OverlayGeometry.cornerRadius(for: frame, screens: screens)
             present.insert(id)
+            placedFrames[id] = frame
             let panel: ShieldPanel
             if let existing = panels[id], existing.appPID == app.processIdentifier {
                 panel = existing
-                placedFrames[id] = frame
                 panel.apply(frame: frame, radius: radius)
                 if activated == app.processIdentifier { panel.deny() }
             } else {
@@ -301,7 +301,6 @@ enum BlockedAppFeedback {
                     self.suspendForOverview()
                 }
                 panel.watchExternalFrames()
-                placedFrames[id] = frame
                 panels[id] = panel
                 panel.show(app: app, frame: frame, radius: radius)
             }
@@ -428,11 +427,8 @@ enum BlockedAppFeedback {
 /// Mission Control posts these before it scales windows. Deliver immediately: Focus is a menu-bar app.
 private final class OverviewWatch: NSObject {
     var onSignal: (@MainActor () -> Void)?
-    private var started = false
 
     func start() {
-        guard !started else { return }
-        started = true
         let center = DistributedNotificationCenter.default()
         for name in ["com.apple.expose.awake", "com.apple.expose.front.awake"] {
             center.addObserver(self, selector: #selector(signal), name: Notification.Name(name), object: nil, suspensionBehavior: .deliverImmediately)
@@ -440,8 +436,6 @@ private final class OverviewWatch: NSObject {
     }
 
     func stop() {
-        guard started else { return }
-        started = false
         DistributedNotificationCenter.default().removeObserver(self)
     }
 
@@ -489,15 +483,10 @@ private final class ShieldPanel: NSPanel {
         return panel
     }
 
-    /// Points the shield at `app` and plays the entrance.
     func show(app: NSRunningApplication, frame: NSRect, radius: CGFloat) {
         appPID = app.processIdentifier
         message.configure(name: app.localizedName ?? "This app", icon: app.icon)
         apply(frame: frame, radius: radius)
-        appear()
-    }
-
-    func appear() {
         message.appear()
     }
 
@@ -684,7 +673,6 @@ private final class ShieldMessageView: NSView {
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
         updateLayout()
-        updateSession()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -700,7 +688,6 @@ private final class ShieldMessageView: NSView {
         nameLabel.stringValue = name
         iconView.image = icon
         iconView.superview?.isHidden = short || icon == nil
-        updateSession()
     }
 
     func setActive(_ visible: Bool) {
@@ -726,7 +713,6 @@ private final class ShieldMessageView: NSView {
         CATransaction.commit()
     }
 
-    /// Matches the SwiftUI layout it replaced: compact below 340 × 260.
     private func updateLayout() {
         let next = bounds.width < 340 || bounds.height < 260
         let short = bounds.height < 150
@@ -736,7 +722,6 @@ private final class ShieldMessageView: NSView {
         iconView.superview?.isHidden = short || iconView.image == nil
         nameLabel.isHidden = short
         stack.spacing = next ? 8 : 12
-        // The SwiftUI layout padded the countdown and the hint by 2 points.
         stack.setCustomSpacing(stack.spacing + 2, after: titleLabel)
         stack.setCustomSpacing(stack.spacing + 2, after: nameLabel)
         titleLabel.font = .systemFont(ofSize: next ? 16 : 20, weight: .semibold)
@@ -775,7 +760,6 @@ private final class ShieldMessageView: NSView {
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    /// Scale and fade in with a light spring, then play the blocked sound.
     func appear() {
         BlockedAppFeedback.play()
         guard let layer = content.layer else { return }

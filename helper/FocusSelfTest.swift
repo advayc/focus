@@ -2,21 +2,6 @@ import AppKit
 import SwiftUI
 import ImageIO
 
-private extension Store {
-    func focus(group: String? = nil, from start: Date, to end: Date, now: Date = Date()) -> TimeInterval {
-        sessions.reduce(0) { total, session in
-            if let group, !sameGroup(session.name, group) { return total }
-            let stop = session.end(at: now)
-            return total + max(0, min(end, stop).timeIntervalSince(max(start, session.start)))
-        }
-    }
-
-    func focus(group: String? = nil, in day: Date) -> TimeInterval {
-        let interval = Calendar.current.dateInterval(of: .day, for: day)!
-        return focus(group: group, from: interval.start, to: interval.end)
-    }
-}
-
 private func testHistoryUpdates(at archiveURL: URL) throws {
     let store = Store(archiveURL: archiveURL)
     var calendar = Calendar(identifier: .gregorian)
@@ -35,6 +20,7 @@ private func testHistoryUpdates(at archiveURL: URL) throws {
     precondition(week(tomorrow).last.start == tomorrow)
     precondition(week(tomorrow).periods[5].total == 25 * 3600)
     precondition(store.statistics(range: .year, now: tomorrow, calendar: calendar).periods.count == 12)
+    precondition(week(now).totals == ["Café": 25 * 3600])
     store.storedGroups = ["CAFE"]
     precondition(week(now).totals["CAFE"] == 25 * 3600)
 
@@ -161,10 +147,10 @@ func runSelfTests() throws {
     let played = SpotifyTrack(title: "Played", artist: "P", album: "", uri: "spotify:track:played", artwork: nil, duration: 90)
     let next = SpotifyTrack(title: "Next", artist: "N", album: "", uri: "spotify:track:next", artwork: nil, duration: 90)
     let later = SpotifyTrack(title: "Later", artist: "L", album: "", uri: "spotify:track:later", artwork: nil, duration: 90)
-    precondition(SpotifyQueueEdit.moved([played, next, later], from: 2, by: -2)?.map(\.uri) == ["spotify:track:later", "spotify:track:played", "spotify:track:next"])
+    precondition(SpotifyQueueEdit.reordered([played, next, later], from: 2, to: 0)?.map(\.uri) == ["spotify:track:later", "spotify:track:played", "spotify:track:next"])
     precondition(SpotifyQueueEdit.reordered([played, next, later], from: 0, to: 2)?.map(\.uri) == ["spotify:track:next", "spotify:track:later", "spotify:track:played"])
     precondition(SpotifyQueueEdit.reordered([played, next], from: 1, to: 1) == nil)
-    precondition(SpotifyQueueEdit.moved([played], from: 0, by: 1) == nil)
+    precondition(SpotifyQueueEdit.reordered([played], from: 0, to: 1) == nil)
     precondition(SpotifyQueueEdit.mergeHistory(local: [next], remote: [played, next], excluding: "spotify:track:now").map(\.uri) == ["spotify:track:next", "spotify:track:played"])
     let recentJSON = Data(#"{"items":[{"track":{"type":"track","name":"Old","uri":"spotify:track:old","duration_ms":1000,"artists":[{"name":"Q"}],"album":{"name":"","images":[]}}}]}"#.utf8)
     precondition(try! SpotifyAPI.parseRecent(recentJSON).first?.title == "Old")
@@ -188,18 +174,15 @@ func runSelfTests() throws {
     precondition(exported.contains("CALSCALE:GREGORIAN") && exported.contains("X-WR-CALNAME:Focus"))
     let google = FocusCalendarEvent.googleURL(for: event)?.absoluteString ?? ""
     precondition(google.contains("action=TEMPLATE") && google.contains("19700101T000000Z") && google.contains("calendar.google.com"))
-    precondition(FocusCalendarEvent.googleImportURL().absoluteString.contains("settings/export"))
-    precondition(FocusCalendarEvent.notionCalendarIdentifiers() == ["com.cron.electron", "notion.id.cron"])
-    if let notionApp = FocusCalendarEvent.notionCalendarApp() {
-        precondition(notionApp.lastPathComponent == "Notion Calendar.app")
-    }
+    precondition(FocusCalendarEvent.googleImportURL.absoluteString.contains("settings/export"))
+    precondition(FocusCalendarEvent.notionCalendarIdentifiers == ["com.cron.electron", "notion.id.cron"])
     precondition(CalendarDestination.allCases.map(\.title) == ["Apple Calendar", "Google Calendar", "Notion Calendar", "ICS file"])
     var utc = Calendar(identifier: .gregorian)
     utc.timeZone = TimeZone(secondsFromGMT: 0)!
     let posix = Locale(identifier: "en_US_POSIX")
     let parsedDay = FocusDateText.parse("2026-11-25", now: date, locale: posix, calendar: utc)!
     precondition(utc.component(.year, from: parsedDay) == 2026 && utc.component(.month, from: parsedDay) == 11 && utc.component(.day, from: parsedDay) == 25)
-    precondition(FocusDateText.parse("Nov 25, 2026", now: date, locale: posix, calendar: utc).map { utc.component(.day, from: $0) } == 25)
+    precondition(FocusDateText.parse("Nov 25, 2026", now: date, locale: posix, calendar: utc) == parsedDay)
     precondition(FocusDateText.parse("today", now: parsedDay, locale: posix, calendar: utc) == utc.startOfDay(for: parsedDay))
     let firstClick = FocusDateRange.click(parsedDay, anchor: nil, calendar: utc)
     precondition(firstClick.anchor != nil && utc.isDate(firstClick.start, inSameDayAs: parsedDay))
@@ -222,7 +205,8 @@ func runSelfTests() throws {
     precondition(selection(["Math"]).events.map(\.title) == ["Math"])
     precondition(selection(["cs"]).events.map(\.title) == ["CS"])
     precondition(selection(["Focus session"]).events.map(\.title) == ["Study session"])
-    precondition(selection([]).events.isEmpty && !selection([]).allGroupsSelected)
+    let none = selection([])
+    precondition(none.events.isEmpty && !none.allGroupsSelected)
     precondition(selection(["math", "cs", "focus session"]).allGroupsSelected)
     let prior = Session(name: "Café", start: parsedDay.addingTimeInterval(-120), plannedEnd: parsedDay.addingTimeInterval(90))
     let live = Session(name: "CAFE", start: parsedDay.addingTimeInterval(60), plannedEnd: endDay)
@@ -232,8 +216,10 @@ func runSelfTests() throws {
     precondition(reversed.events.map(\.id) == [prior.id, live.id])
     precondition(reversed.events.first?.start == prior.start && reversed.events.last?.end == exportNow)
 
-    let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("sessions.json")
-    try testHistoryUpdates(at: path.deletingLastPathComponent().appendingPathComponent("history.json"))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("sessions.json")
+    try testHistoryUpdates(at: root.appendingPathComponent("history/sessions.json"))
     let s = Store(archiveURL: path)
     let start = Date(timeIntervalSince1970: 1800000000); let end = start.addingTimeInterval(3600)
     let calendar = Calendar.current
@@ -302,23 +288,19 @@ func runSelfTests() throws {
     try! restored.renameGroup("Essay", to: "Writing")
     let migrated = Store(archiveURL: path)
     precondition(migrated.groups().contains("Writing") && !migrated.groups().contains("Essay"))
-    let renameRequest = migrated.commandDirectory.appendingPathComponent("group-test.json")
-    let renameData = try! JSONSerialization.data(withJSONObject: ["type": "renameGroup", "oldName": "MATHEMATICS", "name": "Algebra", "response": true])
-    try! renameData.write(to: renameRequest)
-    migrated.processCommands()
-    let responseURL = migrated.commandDirectory.appendingPathComponent("group-test.result")
-    let response = try! JSONSerialization.jsonObject(with: Data(contentsOf: responseURL)) as! [String: Any]
-    precondition(response["ok"] as? Bool == true && migrated.sessions[0].name == "Algebra")
-    precondition(!FileManager.default.fileExists(atPath: renameRequest.path))
-    let conflictRequest = migrated.commandDirectory.appendingPathComponent("conflict-test.json")
-    let conflictData = try! JSONSerialization.data(withJSONObject: ["type": "renameGroup", "oldName": "Algebra", "name": "Physics II", "response": true])
-    try! conflictData.write(to: conflictRequest)
-    migrated.processCommands()
-    let conflictResponseURL = migrated.commandDirectory.appendingPathComponent("conflict-test.result")
-    let conflictResponse = try! JSONSerialization.jsonObject(with: Data(contentsOf: conflictResponseURL)) as! [String: Any]
-    precondition(conflictResponse["ok"] as? Bool == false && migrated.sessions[0].name == "Algebra")
+    for (from, to, succeeds) in [("MATHEMATICS", "Algebra", true), ("Algebra", "Physics II", false)] {
+        let request = migrated.commandDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        let command: [String: Any] = ["type": "renameGroup", "oldName": from, "name": to, "response": true]
+        try JSONSerialization.data(withJSONObject: command).write(to: request)
+        migrated.processCommands()
+        let result = request.deletingPathExtension().appendingPathExtension("result")
+        let response = try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as! [String: Any]
+        precondition(response["ok"] as? Bool == succeeds && migrated.sessions[0].name == "Algebra")
+        precondition(!FileManager.default.fileExists(atPath: request.path))
+        if !succeeds { precondition((response["error"] as? String)?.isEmpty == false) }
+    }
     precondition(Store(archiveURL: path).sessions[0].name == "Algebra")
-    let oldDirectory = path.deletingLastPathComponent().appendingPathComponent("old-format")
+    let oldDirectory = root.appendingPathComponent("old-format")
     try! FileManager.default.createDirectory(at: oldDirectory.appendingPathComponent("groups"), withIntermediateDirectories: true)
     let oldArchiveURL = oldDirectory.appendingPathComponent("sessions.json")
     let oldSession = Session(name: "Old subject", start: start, plannedEnd: end, actualEnd: end)
@@ -336,13 +318,16 @@ func runSelfTests() throws {
     try! migrated.deleteGroup("Algebra")
     precondition(migrated.sessions.count == countBeforeDelete && migrated.sessions[0].actualEnd == endBeforeDelete)
     precondition(migrated.sessions[0].name == "Focus session" && !migrated.groups().contains("Algebra"))
-    let splitStore = Store(archiveURL: path.deletingLastPathComponent().appendingPathComponent("split.json"))
+    let splitStore = Store(archiveURL: root.appendingPathComponent("split/sessions.json"))
     let splitStart = Calendar.current.date(byAdding: .hour, value: 12, to: Calendar.current.startOfDay(for: start))!
     splitStore.sessions = [Session(name: "Study A", start: splitStart, plannedEnd: splitStart.addingTimeInterval(1200), actualEnd: splitStart.addingTimeInterval(1200)), Session(name: "Study B", start: splitStart, plannedEnd: splitStart.addingTimeInterval(1800), actualEnd: splitStart.addingTimeInterval(1800))]
-    precondition(splitStore.focus(group: "Study A", in: splitStart) == 1200 && splitStore.focus(group: "Study B", in: splitStart) == 1800)
-    precondition(splitStore.focus(group: "Study A", from: splitStart.addingTimeInterval(600), to: splitStart.addingTimeInterval(1500)) == 600)
     let completed = splitStore.sessions[0]
-    let dailyTotal = splitStore.focus(in: splitStart)
+    let splitEnd = splitStart.addingTimeInterval(1800)
+    let initialDay = splitStore.statistics(range: .week, now: splitEnd).periods.last!
+    precondition(initialDay.totals == ["Study A": 1200, "Study B": 1800] && initialDay.total == 3000)
+    let clipped = StatisticsSummary(sessions: [completed], from: splitStart.addingTimeInterval(600),
+                                    to: splitStart.addingTimeInterval(1500), now: splitEnd)
+    precondition(clipped.total == 600)
     splitStore.groupColors = ["Study A": 2, "Study B": 1]
     splitStore.customColors = ["Study B": "123456"]
     splitStore.nextName = "Next session"
@@ -351,7 +336,8 @@ func runSelfTests() throws {
     precondition(splitStore.sessions[0].id == completed.id && splitStore.sessions[0].start == completed.start && splitStore.sessions[0].plannedEnd == completed.plannedEnd && splitStore.sessions[0].actualEnd == completed.actualEnd && splitStore.sessions[0].estimatedStart == completed.estimatedStart)
     let otherSession = splitStore.sessions[1]
     precondition(otherSession.id != completed.id && otherSession.name == "Study B" && otherSession.start == splitStart && otherSession.actualEnd == splitStart.addingTimeInterval(1800))
-    precondition(splitStore.focus(group: "Study A", in: splitStart) == 0 && splitStore.focus(group: "Study B", in: splitStart) == 3000 && splitStore.focus(in: splitStart) == dailyTotal)
+    let editedDay = splitStore.statistics(range: .week, now: splitEnd).periods.last!
+    precondition(editedDay.totals == ["Study B": 3000] && editedDay.total == initialDay.total)
     precondition(splitStore.groups().contains("Study A") && splitStore.groupColors["Study A"] == 2 && splitStore.customColors["Study B"] == "123456" && splitStore.nextName == "Next session")
     let editedReload = Store(archiveURL: splitStore.archiveURL)
     precondition(editedReload.sessions[0].name == "Study B" && editedReload.sessions[0].id == completed.id && editedReload.groups().contains("Study A"))
@@ -363,7 +349,7 @@ func runSelfTests() throws {
     do { try splitStore.setSessionGroup(UUID(), to: "Missing"); preconditionFailure("Missing sessions must be rejected") }
     catch { precondition((try! Data(contentsOf: splitStore.archiveURL)) == beforeInvalidEdit && !splitStore.groups().contains("Missing")) }
     try! splitStore.setSessionGroup(completed.id, to: "Focus session")
-    precondition(splitStore.sessions[0].name == "Focus session" && splitStore.focus(group: "Focus session", in: splitStart) == 1200)
+    precondition(splitStore.sessions[0].name == "Focus session" && splitStore.statistics(range: .week, now: splitEnd).totals["Focus session"] == 1200)
     try! splitStore.setSessionGroup(completed.id, to: "New subject")
     precondition(splitStore.sessions[0].name == "New subject" && splitStore.groups().contains("New subject"))
     let active = Session(name: "Study A", start: splitStart, plannedEnd: splitStart.addingTimeInterval(3600), estimatedStart: true)
@@ -383,9 +369,8 @@ func runSelfTests() throws {
     precondition(switched.name == "Physics" && switched.actualEnd == nil && switched.start == switchMid && switched.plannedEnd == liveMath.plannedEnd)
     precondition(kept.id == liveMath.id && kept.name == "Math" && kept.start == switchStart && kept.actualEnd == switchMid)
     precondition(splitStore.nextName == "Physics" && splitStore.running)
-    precondition(splitStore.focus(group: "Math", from: switchStart, to: switchStart.addingTimeInterval(4000), now: switchMid.addingTimeInterval(3000)) == 600)
-    precondition(splitStore.focus(group: "Physics", from: switchStart, to: switchStart.addingTimeInterval(4000), now: switchMid.addingTimeInterval(3000)) == 3000)
-    precondition(splitStore.focus(from: switchStart, to: switchStart.addingTimeInterval(4000), now: switchMid.addingTimeInterval(3000)) == 3600)
+    let switchedReport = splitStore.statistics(range: .week, now: switchMid.addingTimeInterval(3000))
+    precondition(switchedReport.totals == ["Math": 600, "Physics": 3000] && switchedReport.summary.total == 3600)
     try! splitStore.setSessionGroup(switched.id, to: "physics", now: switchMid.addingTimeInterval(60))
     precondition(splitStore.sessions.count == 2 && splitStore.sessions[0].id == switched.id && splitStore.sessions[0].actualEnd == nil)
     let pauseStart = switchStart.addingTimeInterval(8000)
@@ -397,9 +382,9 @@ func runSelfTests() throws {
     precondition(splitStore.sessions.contains { $0.id == pausedSession.id && $0.name == "History" && $0.actualEnd == pauseAt })
     let english = splitStore.sessions.first { $0.actualEnd == nil }
     precondition(english?.name == "English" && english?.start == pauseAt && english?.plannedEnd == pauseAt.addingTimeInterval(1800))
-    precondition(splitStore.focus(group: "History", from: pauseStart, to: pauseStart.addingTimeInterval(5000), now: pauseAt.addingTimeInterval(1800)) == 900)
-    precondition(splitStore.focus(group: "English", from: pauseStart, to: pauseStart.addingTimeInterval(5000), now: pauseAt.addingTimeInterval(1800)) == 1800)
-    let blockerURL = path.deletingLastPathComponent().appendingPathComponent("write-failure")
+    let pausedReport = splitStore.statistics(range: .week, now: pauseAt.addingTimeInterval(1800))
+    precondition(pausedReport.totals == ["History": 900, "English": 1800])
+    let blockerURL = root.appendingPathComponent("write-failure")
     let blockerData = Data("existing file".utf8)
     try! blockerData.write(to: blockerURL)
     let failingStore = Store(archiveURL: blockerURL.appendingPathComponent("sessions.json"))
@@ -419,12 +404,13 @@ func runSelfTests() throws {
         precondition(failingStore.groupColors["STUDY A"] == 3 && failingStore.customColors["Study A"] == "494CFF")
         precondition(failingStore.nextName == "Study A")
     }
-    let corruptPath = path.deletingLastPathComponent().appendingPathComponent("corrupt.json")
+    let corruptPath = root.appendingPathComponent("corrupt.json")
     try! Data("not a valid archive".utf8).write(to: corruptPath)
     let corruptStore = Store(archiveURL: corruptPath)
     corruptStore.apply(BlockState(running: true, end: end), now: start)
+    precondition(corruptStore.readError != nil && !corruptStore.running && corruptStore.sessions.isEmpty && !corruptStore.save())
     precondition((try! Data(contentsOf: corruptPath)) == Data("not a valid archive".utf8))
-    let memoryURL = path.deletingLastPathComponent().appendingPathComponent("remembered-group.json")
+    let memoryURL = root.appendingPathComponent("remembered/sessions.json")
     let remembered = Store(archiveURL: memoryURL)
     let blank = Session(name: "Focus session", start: end, plannedEnd: end.addingTimeInterval(60), actualEnd: end.addingTimeInterval(60))
     let math = Session(name: "Math", start: start, plannedEnd: end, actualEnd: end)
@@ -452,7 +438,7 @@ func runSelfTests() throws {
     precondition(FocusBlocklistInput.sites(from: "reddit.com\n instagram.com\n") == ["reddit.com", "instagram.com"])
     precondition(FocusBlocklistInput.sites(from: "reddit.com, x.com; dmoj.ca") == ["reddit.com", "x.com", "dmoj.ca"])
     precondition(FocusBlocklistInput.sites(from: "Reddit.com\nreddit.com") == ["Reddit.com"])
-    precondition(FocusBlocklistInput.appName(for: "/tmp/Notes.app") == "Notes")
+    precondition(FocusBlocklistInput.appName(for: root.appendingPathComponent("Notes.app").path) == "Notes")
     SiteIconStore.selfTest()
     PomodoroController.selfTest()
     FocusThemeCatalog.selfTest()
@@ -464,11 +450,12 @@ func runSelfTests() throws {
     let hud = SessionFinish.hudFrame(in: NSRect(x: 0, y: 0, width: 1440, height: 900), size: NSSize(width: 200, height: 44))
     precondition(abs(hud.midX - 720) < 0.001 && hud.minY == 72 && hud.width == 200 && hud.height == 44)
     precondition(BlockedAppFeedback.resourceName == "Blocked")
-    precondition(FileManager.default.fileExists(atPath: BlockedAppFeedback.soundPath))
-    precondition(BlockedAppFeedback.soundPath.hasSuffix("Blocked.wav") || BlockedAppFeedback.soundPath == BlockedAppFeedback.fallbackPath)
-    precondition(BlockedAppFeedback.shouldPlay(now: 10, last: 0, cooldown: 0.85))
-    precondition(!BlockedAppFeedback.shouldPlay(now: 10.4, last: 10, cooldown: 0.85))
-    precondition(BlockedAppFeedback.shouldPlay(now: 11, last: 10, cooldown: 0.85))
+    let sound = BlockedAppFeedback.soundPath
+    precondition(FileManager.default.fileExists(atPath: sound))
+    precondition(sound.hasSuffix("/Blocked.wav") || (Bundle.main.bundleURL.pathExtension != "app" && sound == BlockedAppFeedback.fallbackPath))
+    precondition(BlockedAppFeedback.shouldPlay(now: 10, last: 0))
+    precondition(!BlockedAppFeedback.shouldPlay(now: 10.4, last: 10))
+    precondition(BlockedAppFeedback.shouldPlay(now: 11, last: 10))
     let lyric = LyricsCatalog.parseLRC("[01:02.50] Hello\nnot a stamp\n[00:03] Next")
     precondition(lyric.count == 2 && abs(lyric[0].seconds - 62.5) < 0.001 && lyric[0].text == "Hello" && lyric[1].text == "Next")
     let timedLines = lyric.sorted { $0.seconds < $1.seconds }
@@ -510,5 +497,5 @@ func runSelfTests() throws {
     let thumbnail = SpotifyArtwork.thumbnail(from: coverSource)
     precondition(thumbnail?.width == SpotifyArtwork.maxPixels && thumbnail?.height == SpotifyArtwork.maxPixels / 2)
 
-    try? FileManager.default.removeItem(at: path.deletingLastPathComponent()); print("Self-test passed")
+    print("Self-test passed")
 }

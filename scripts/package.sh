@@ -200,10 +200,6 @@ macOS will ask for administrator permission the first time you start a block.
 EOF
   fi
   /usr/bin/ditto -c -k "$bundle" "$stage/Focus.zip"
-  (
-    cd "$stage"
-    /usr/bin/shasum -a 256 Focus.zip > Focus.zip.sha256
-  )
 
   dmg="$stage/dmg"
   mkdir -p "$dmg"
@@ -219,6 +215,7 @@ EOF
 
   (
     cd "$stage"
+    /usr/bin/shasum -a 256 Focus.zip > Focus.zip.sha256
     /usr/bin/shasum -a 256 Focus.dmg > Focus.dmg.sha256
   )
   /bin/mv -f "$stage/Focus.zip" "$stage/Focus.zip.sha256" "$stage/Focus.dmg" "$stage/Focus.dmg.sha256" "$app_dir/"

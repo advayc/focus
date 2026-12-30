@@ -54,12 +54,13 @@ struct PomodoroSettings: Equatable {
         ).clamped
     }
 
-    private static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int { min(range.upperBound, max(range.lowerBound, value)) }
+    fileprivate static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int { min(range.upperBound, max(range.lowerBound, value)) }
 
     /// Minutes typed into a phase clock. Empty or invalid text keeps the saved duration.
     static func minutes(from text: String, phase: PomodoroPhase) -> Int? {
         guard let value = FocusDial.rawMinutes(text) else { return nil }
-        return clamp(Int(value.rounded()), durationRange(for: phase))
+        let range = durationRange(for: phase)
+        return Int(min(Double(range.upperBound), max(Double(range.lowerBound), value.rounded())))
     }
 
     static func durationRange(for phase: PomodoroPhase) -> ClosedRange<Int> {
@@ -103,16 +104,6 @@ struct PomodoroCycle: Codable, Equatable {
     var isBreakPaused: Bool { phase.isBreak && pausedRemaining != nil }
     /// A break owns the running block only after that block has started. A focus round is separate.
     var ownsBlock: Bool { phase.isBreak && breakBlocks == true }
-
-    /// When a break should start blocking, or nil when the break is already over.
-    func blockEnd(now: Date) -> Date? {
-        guard isBreakRunning else { return nil }
-        if isBreakPaused, let remaining = pausedRemaining, remaining > 1 {
-            return now.addingTimeInterval(remaining)
-        }
-        guard let end = breakEnd, end.timeIntervalSince(now) > 1 else { return nil }
-        return end
-    }
 
     /// Within the current set: the round that is running, the one a break follows, or the next one to start.
     func round(of rounds: Int) -> Int {
@@ -260,9 +251,7 @@ final class PomodoroController: ObservableObject {
 
     func startBreak(_ kind: PomodoroPhase) {
         guard !store.running, !store.startingBlock, !store.clearingBlock else { return }
-        let wasRunning = cycle.isBreakRunning
         update { $0.startBreak(kind, now: Date(), settings: settings) }
-        guard cycle.isBreakRunning, !wasRunning else { return }
     }
 
     func skipBreak() {
@@ -284,20 +273,15 @@ final class PomodoroController: ObservableObject {
         return cycle.isBreakPaused
     }
 
-    /// Pauses a focus round or a break so the countdown waits while you step away.
-    func togglePause() {
-        if cycle.phase == .focus {
-            store.toggleBlockPause()
-            return
-        }
+    /// Pauses or resumes the break and any block it owns.
+    func toggleBreakPause() {
         guard cycle.phase.isBreak else { return }
         let pause = !cycle.isBreakPaused
-        let wasPaused = cycle.isBreakPaused
         update {
             if pause { $0.pauseBreak(now: Date()) }
             else { $0.resumeBreak(now: Date()) }
         }
-        guard cycle.isBreakPaused != wasPaused, cycle.ownsBlock, store.running, store.blockPaused != pause else { return }
+        guard cycle.isBreakPaused == pause, cycle.ownsBlock, store.running, store.blockPaused != pause else { return }
         store.toggleBlockPause()
     }
 
@@ -336,15 +320,10 @@ final class PomodoroController: ObservableObject {
             return
         }
         guard cycle.phase == .focus else { return }
-        let end = store.sessions.first.map { $0.actualEnd ?? min(now, $0.plannedEnd) } ?? now
+        let end = store.sessions.first?.end(at: now) ?? now
         let current = settings
-        var began = false
-        update { began = $0.blockEnded(at: min(now, end), settings: current) }
-        if began {
-            if alert { announce() }
-            // Restore the cycle immediately if the break already ended while Focus was closed.
-            if !alert { update { $0.tick(now: now) } }
-        }
+        update { $0.blockEnded(at: min(now, end), settings: current) }
+        if alert { announce() }
     }
 
     private func scheduleBreakEnd() {
@@ -464,10 +443,7 @@ final class PomodoroController: ObservableObject {
         precondition(restored.isBreakRunning && restored.standaloneBreak == nil && restored.breakBlocks == nil && !restored.ownsBlock)
         var blocking = PomodoroCycle()
         blocking.startBreak(.longBreak, now: start, settings: settings)
-        precondition(!blocking.ownsBlock && blocking.blockEnd(now: start) == start.addingTimeInterval(15 * 60))
-        precondition(blocking.blockEnd(now: start.addingTimeInterval(15 * 60 - 0.5)) == nil)
-        blocking.pauseBreak(now: start.addingTimeInterval(60))
-        precondition(blocking.blockEnd(now: start.addingTimeInterval(120)) == start.addingTimeInterval(120 + 14 * 60))
+        precondition(!blocking.ownsBlock)
         blocking.breakBlocks = true
         precondition(blocking.ownsBlock)
         precondition(blocking.blockStarted() && blocking.phase == .focus && blocking.breakBlocks == nil && !blocking.ownsBlock)
@@ -475,13 +451,15 @@ final class PomodoroController: ObservableObject {
         let wild = PomodoroSettings(focusMinutes: 1, shortBreakMinutes: 0, longBreakMinutes: 500, roundsBeforeLongBreak: 1).clamped
         precondition(wild.focusMinutes == minBlockMinutes && wild.shortBreakMinutes == 1 && wild.longBreakMinutes == 60 && wild.roundsBeforeLongBreak == 2)
         let suite = "local.focus.pomodoro.selftest.\(UUID().uuidString)"
-        if let defaults = UserDefaults(suiteName: suite) {
-            precondition(PomodoroSettings.load(defaults) == .standard)
-            defaults.set(50, forKey: PomodoroSettings.Key.focus)
-            defaults.set(true, forKey: PomodoroSettings.Key.autoStart)
-            precondition(PomodoroSettings.load(defaults).focusMinutes == 50 && PomodoroSettings.load(defaults).autoStartFocus)
-            defaults.removePersistentDomain(forName: suite)
-        }
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        precondition(PomodoroSettings.load(defaults) == .standard)
+        defaults.set(50, forKey: PomodoroSettings.Key.focus)
+        defaults.set(true, forKey: PomodoroSettings.Key.autoStart)
+        let loaded = PomodoroSettings.load(defaults)
+        precondition(loaded.focusMinutes == 50 && loaded.autoStartFocus)
+        precondition(PomodoroSettings.minutes(from: "1e100", phase: .focus) == 120)
+        precondition(PomodoroSettings.minutes(from: "-1e100", phase: .shortBreak) == 1)
         precondition(PomodoroSettings.minutes(from: "15:00", phase: .longBreak) == 15)
         precondition(PomodoroSettings.minutes(from: "90", phase: .longBreak) == 60)
         precondition(PomodoroSettings.minutes(from: "3", phase: .shortBreak) == 3)
@@ -503,7 +481,7 @@ final class PomodoroAlarm: NSObject, NSSoundDelegate {
         ("Bright", ["Glass", "Ping", "Hero", "Funk", "Blow"]),
         ("Classic", ["Sosumi", "Submarine", "Morse", "Frog", "Basso"])
     ]
-    static var choices: [String] { ["None"] + groups.flatMap(\.names) }
+    static let choices = ["None"] + groups.flatMap(\.names)
     static let defaultSound = "Glass"
     private var sound: NSSound?
     private var remaining = 0
@@ -693,14 +671,15 @@ struct PomodoroSettingsEditor: View {
 struct PomodoroProgress: View {
     let cycle: PomodoroCycle
     let rounds: Int
-    var color: Color = .accentColor
+    let color: Color
 
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 7) {
+                let finished = cycle.finishedDots(of: rounds)
                 ForEach(0..<rounds, id: \.self) { index in
-                    let done = index < cycle.finishedDots(of: rounds)
-                    let current = cycle.phase == .focus && index == cycle.finishedDots(of: rounds)
+                    let done = index < finished
+                    let current = cycle.phase == .focus && index == finished
                     Circle()
                         .fill(done ? color : (current ? color.opacity(0.45) : Color.primary.opacity(0.14)))
                         .frame(width: 8, height: 8)
@@ -730,10 +709,10 @@ struct PomodoroProgress: View {
 struct PomodoroPanel: View {
     @ObservedObject var store: Store
     @ObservedObject var pomodoro: PomodoroController
-    var disabled = false
+    let disabled: Bool
     var large = false
     var diameter: CGFloat = 260
-    var windowActive = true
+    let windowActive: Bool
     @AppStorage(PomodoroSettings.Key.focus) private var focusMinutes = PomodoroSettings.standard.focusMinutes
     @AppStorage(PomodoroSettings.Key.shortBreak) private var shortBreak = PomodoroSettings.standard.shortBreakMinutes
     @AppStorage(PomodoroSettings.Key.longBreak) private var longBreak = PomodoroSettings.standard.longBreakMinutes
@@ -760,7 +739,7 @@ struct PomodoroPanel: View {
     private var canChoosePhase: Bool { (cycle.phase == .idle || cycle.phase == .ready) && !store.running && !store.startingBlock && !store.clearingBlock }
     private var phaseSelection: Binding<PomodoroPhase> {
         Binding(get: { phase }, set: { next in
-            if editingDuration { commitDuration() }
+            commitDuration()
             selection = next
         })
     }
@@ -779,7 +758,7 @@ struct PomodoroPanel: View {
         default: value = focusMinutes
         }
         let range = PomodoroSettings.durationRange(for: phase)
-        let minutes = min(range.upperBound, max(range.lowerBound, value))
+        let minutes = PomodoroSettings.clamp(value, range)
         return TimeInterval(minutes * 60)
     }
     private var end: Date? { focusSession?.plannedEnd ?? (cycle.isBreakRunning ? cycle.breakEnd : nil) }
@@ -838,9 +817,7 @@ struct PomodoroPanel: View {
                     SessionGroupButton(store: store, session: session)
                 }
                 .padding(.top, 2)
-                BlockTimeControls(disabled: disabled, extend: { store.extendBlock(by: $0) },
-                                  custom: { promptExtendBlock(store) },
-                                  paused: store.blockPaused, pause: disabled ? nil : { store.toggleBlockPause() }) {
+                BlockTimeControls(store: store, disabled: disabled) {
                     timerTools
                 }
             } else {
@@ -849,12 +826,12 @@ struct PomodoroPanel: View {
                 HStack(spacing: 8) {
                     breakOrStartControls
                     if cycle.isBreakRunning {
-                        Button { pomodoro.togglePause() } label: {
+                        Button { pomodoro.toggleBreakPause() } label: {
                             Image(systemName: pomodoro.isPaused ? "play.fill" : "pause.fill")
                                 .frame(width: 16)
                         }
                         .accessibilityLabel(pomodoro.isPaused ? "Resume" : "Pause")
-                        .help(pomodoro.isPaused ? "Continue this break. The block stays on until the break ends." : "Freeze this break while you step away. The block stays on and the countdown waits until you resume.")
+                        .help(pomodoro.isPaused ? "Continue this break." : "Freeze this break while you step away.")
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .buttonHover()
@@ -877,11 +854,9 @@ struct PomodoroPanel: View {
         .onChange(of: cycle.phase) { next in
             if next == .idle { selection = .focus }
         }
-        .onChange(of: phase) { _ in
-            if editingDuration { commitDuration() }
-        }
+        .onChange(of: phase) { _ in commitDuration() }
         .onChange(of: durationFocused) { focused in
-            if editingDuration && !focused { commitDuration() }
+            if !focused { commitDuration() }
         }
         .onFocusTimerShortcut(performShortcut)
         .disabled(disabled)
@@ -892,8 +867,7 @@ struct PomodoroPanel: View {
     }
 
     private func beginDurationEdit() {
-        let minutes = Int(length / 60)
-        durationDraft = FocusDial.editText(for: Double(minutes))
+        durationDraft = FocusDial.editText(for: length / 60)
         editedPhase = phase
         editingDuration = true
         DispatchQueue.main.async { durationFocused = true }
@@ -911,10 +885,7 @@ struct PomodoroPanel: View {
         guard editingDuration else { return }
         let target = editedPhase ?? phase
         let draft = durationDraft
-        editingDuration = false
-        editedPhase = nil
-        durationDraft = ""
-        durationFocused = false
+        cancelDurationEdit()
         guard let minutes = PomodoroSettings.minutes(from: draft, phase: target) else { return }
         setDuration(minutes, for: target)
     }
@@ -932,18 +903,12 @@ struct PomodoroPanel: View {
         switch action {
         case .startTimer where canChoosePhase:
             startPhase()
-        case .extend15 where store.running && !store.startingBlock && !pomodoro.cycle.phase.isBreak:
-            store.extendBlock(by: 15)
-        case .extend30 where store.running && !store.startingBlock && !pomodoro.cycle.phase.isBreak:
-            store.extendBlock(by: 30)
-        case .extendCustom where store.running && !store.startingBlock && !pomodoro.cycle.phase.isBreak:
-            promptExtendBlock(store)
         case .editDuration where canEditDuration:
             beginDurationEdit()
         case .durationUp where canEditDuration, .durationDown where canEditDuration:
             let range = PomodoroSettings.durationRange(for: phase)
             let minutes = Int(length / 60) + (action == .durationUp ? 1 : -1)
-            setDuration(min(range.upperBound, max(range.lowerBound, minutes)), for: phase)
+            setDuration(PomodoroSettings.clamp(minutes, range), for: phase)
         case .pomodoroPhase where canChoosePhase:
             switch phase {
             case .shortBreak: phaseSelection.wrappedValue = .longBreak
@@ -973,7 +938,7 @@ struct PomodoroPanel: View {
         }
     }
 
-    private var roundCount: Int { min(max(rounds, 2), 8) }
+    private var roundCount: Int { PomodoroSettings.clamp(rounds, PomodoroSettings.roundsRange) }
 
     private var phaseTitle: String {
         if pomodoro.isPaused {

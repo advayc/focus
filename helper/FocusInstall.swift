@@ -96,7 +96,6 @@ enum FocusInstall {
         }
     }
 
-    /// Install a new download or reopen the verified copy that already receives updates.
     static func adoptPersistentInstall() {
         guard shouldAdopt() else { return }
         guard let script = Bundle.main.url(forResource: "install-app", withExtension: "sh"),
@@ -151,9 +150,5 @@ enum FocusInstall {
         let saved = try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any]
         precondition(saved?["KeepAlive"] as? [String: Bool] == ["SuccessfulExit": false])
         precondition(saved?["ProgramArguments"] as? [String] == [executable, "--background"])
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

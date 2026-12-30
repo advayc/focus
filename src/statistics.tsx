@@ -1,6 +1,6 @@
 import { Action, ActionPanel, Color, Form, Icon, List, showToast, Toast, useNavigation } from "@raycast/api";
 import { useMemo } from "react";
-import { countdown, duration, elapsed, prepareStatistics, normalizeName, type Session } from "./lib/model";
+import { countdown, duration, elapsed, prepareStatistics, normalizeName, defaultName, type Session } from "./lib/model";
 import { GroupForm } from "./groups";
 import { renameSession } from "./lib/storage";
 import { useSessions } from "./lib/use-sessions";
@@ -58,7 +58,7 @@ export default function Statistics() {
       {days.map((day) => <List.Item key={day.date.toISOString()} icon={Icon.Calendar} title={dayFormat.format(day.date)} subtitle={day.ms > 0 ? "▰".repeat(Math.max(1, Math.round(day.ms / maximum * 12))) : "—"} accessories={[{ text: duration(day.ms) }]} />)}
     </List.Section>
     {totals.length > 0 && <List.Section title="Subjects / Groups" subtitle="All time">
-      {totals.map((group) => <List.Item key={group.name} icon={Icon.Folder} title={group.name} accessories={[{ text: duration(group.ms) }]} actions={normalizeName(group.name) === normalizeName("Focus session") ? undefined : <ActionPanel><Action.Push title="Rename Group" target={<GroupForm original={group.name} onSaved={refresh} />} /></ActionPanel>} />)}
+      {totals.map((group) => <List.Item key={group.name} icon={Icon.Folder} title={group.name} accessories={[{ text: duration(group.ms) }]} actions={normalizeName(group.name) === defaultName ? undefined : <ActionPanel><Action.Push title="Rename Group" target={<GroupForm original={group.name} onSaved={refresh} />} /></ActionPanel>} />)}
     </List.Section>}
     {data.length > 0 && <List.Section title="Sessions" subtitle={`${data.length} recorded`}>
       {recorded}

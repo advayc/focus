@@ -6,16 +6,19 @@ import LocalAuthentication
 import ObjectiveC
 import Security
 
-struct SpotifyQueue: Equatable {
+func formBody(_ fields: [String: String]) -> Data {
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+    return Data(fields.map { key, value in
+        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+    }.joined(separator: "&").utf8)
+}
+
+struct SpotifyQueue {
     var currentlyPlaying: SpotifyTrack?
     var upcoming: [SpotifyTrack]
 }
 
 enum SpotifyQueueEdit {
-    static func moved(_ tracks: [SpotifyTrack], from index: Int, by delta: Int) -> [SpotifyTrack]? {
-        reordered(tracks, from: index, to: index + delta)
-    }
-
     /// `destination` is the index the track should occupy after the move.
     static func reordered(_ tracks: [SpotifyTrack], from index: Int, to destination: Int) -> [SpotifyTrack]? {
         guard tracks.indices.contains(index), tracks.indices.contains(destination), index != destination else { return nil }
@@ -28,9 +31,8 @@ enum SpotifyQueueEdit {
         var seen = Set<String>()
         var merged: [SpotifyTrack] = []
         for track in local + remote {
-            let key = track.uri.isEmpty ? "\(track.title)|\(track.artist)" : track.uri
             if !uri.isEmpty && track.uri == uri { continue }
-            if !seen.insert(key).inserted { continue }
+            if !seen.insert(track.historyKey).inserted { continue }
             merged.append(track)
         }
         return merged
@@ -48,11 +50,10 @@ enum SpotifyAPI {
     struct AuthError: LocalizedError {
         let message: String
         var invalidGrant = false
-        var needsReauth = false
         var errorDescription: String? { message }
     }
 
-    struct Tokens: Codable, Equatable {
+    struct Tokens: Codable {
         var accessToken: String
         var refreshToken: String
         var expiresAt: Date
@@ -122,10 +123,6 @@ enum SpotifyAPI {
         try saveTokens(tokens)
     }
 
-    static func queue() async throws -> SpotifyQueue {
-        try await loadQueue(allowRefresh: true)
-    }
-
     static func addToQueue(uri: String) async throws {
         guard uri.hasPrefix("spotify:") else { throw AuthError(message: "This track can’t be added to the Spotify queue.") }
         var endpoint = URLComponents(string: "https://api.spotify.com/v1/me/player/queue")!
@@ -150,7 +147,7 @@ enum SpotifyAPI {
         case 401:
             throw AuthError(message: "Spotify sign-in expired. Sign in again to see the queue.")
         case 403:
-            throw AuthError(message: "Reauthorize Spotify from Account to show songs you already played.", needsReauth: true)
+            throw AuthError(message: "Reauthorize Spotify from Account to show songs you already played.")
         case 429:
             throw AuthError(message: "Spotify rate limited the queue request. Try again shortly.")
         default:
@@ -174,9 +171,9 @@ enum SpotifyAPI {
         try await mutate(request)
     }
 
-    private static func loadQueue(allowRefresh: Bool) async throws -> SpotifyQueue {
+    static func queue() async throws -> SpotifyQueue {
         let request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/queue")!, timeoutInterval: 12)
-        let (data, status) = try await authorizedData(request, allowRefresh: allowRefresh)
+        let (data, status) = try await authorizedData(request, allowRefresh: true)
         switch status {
         case 200:
             return try parseQueue(data)
@@ -205,7 +202,7 @@ enum SpotifyAPI {
             if body.localizedCaseInsensitiveContains("PREMIUM") {
                 throw AuthError(message: "Adding and reordering the queue needs Spotify Premium.")
             }
-            throw AuthError(message: "Reauthorize Spotify from Account to add songs and reorder the queue.", needsReauth: true)
+            throw AuthError(message: "Reauthorize Spotify from Account to add songs and reorder the queue.")
         case 404:
             throw AuthError(message: "Start playback in Spotify, then try again.")
         case 429:
@@ -221,8 +218,7 @@ enum SpotifyAPI {
         authorized.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: authorized)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 401, allowRefresh, var tokens = loadTokens() {
-            tokens.expiresAt = .distantPast
+        if status == 401, allowRefresh, let tokens = loadTokens() {
             let refreshed = try await refresh(tokens)
             try saveTokens(refreshed)
             return try await authorizedData(request, allowRefresh: false)
@@ -338,7 +334,6 @@ enum SpotifyAPI {
             }
             let presenter = AuthPresenter(anchor: anchor)
             session.presentationContextProvider = presenter
-            session.prefersEphemeralWebBrowserSession = false
             objc_setAssociatedObject(session, &Associated.presenter, presenter, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             guard session.start() else {
                 continuation.resume(throwing: AuthError(message: "Could not open the Spotify sign-in window."))
@@ -346,14 +341,6 @@ enum SpotifyAPI {
             }
             objc_setAssociatedObject(session, &Associated.session, session, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         }
-    }
-
-    private static func formBody(_ fields: [String: String]) -> Data {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        let body = fields.map { key, value in
-            "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
-        }.joined(separator: "&")
-        return Data(body.utf8)
     }
 
     private static func base64URL(_ data: Data) -> String {
@@ -372,7 +359,7 @@ enum SpotifyAPI {
     }
 
     private static func loadTokens() -> Tokens? {
-        if let tokens = readSessionFile() { return tokens }
+        if let data = try? Data(contentsOf: sessionURL), let tokens = decodeTokens(data) { return tokens }
         guard let tokens = loadKeychainTokens() else { return nil }
         if writeSessionFile(tokens) { deleteKeychainTokens() }
         return tokens
@@ -395,9 +382,8 @@ enum SpotifyAPI {
         deleteKeychainTokens()
     }
 
-    private static func readSessionFile() -> Tokens? {
-        guard let data = try? Data(contentsOf: sessionURL),
-              let tokens = try? JSONDecoder().decode(Tokens.self, from: data),
+    private static func decodeTokens(_ data: Data) -> Tokens? {
+        guard let tokens = try? JSONDecoder().decode(Tokens.self, from: data),
               !tokens.accessToken.isEmpty,
               !tokens.refreshToken.isEmpty else { return nil }
         return tokens
@@ -432,11 +418,8 @@ enum SpotifyAPI {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let tokens = try? JSONDecoder().decode(Tokens.self, from: data),
-              !tokens.accessToken.isEmpty,
-              !tokens.refreshToken.isEmpty else { return nil }
-        return tokens
+              let data = item as? Data else { return nil }
+        return decodeTokens(data)
     }
 
     private static func deleteKeychainTokens() {

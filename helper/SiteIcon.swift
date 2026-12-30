@@ -3,7 +3,6 @@ import Foundation
 import ImageIO
 import SwiftUI
 
-/// Loads and caches website favicons for the blocklist editor.
 @MainActor
 enum SiteIconStore {
     private static let memory: NSCache<NSString, NSImage> = {
@@ -23,7 +22,9 @@ enum SiteIconStore {
     /// "instagram" becomes "instagram.com" and "https://www.reddit.com/r/x" becomes "reddit.com".
     nonisolated static func host(for site: String) -> String? {
         var text = site.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let scheme = text.range(of: "://") { text = String(text[scheme.upperBound...]) }
+        if let scheme = text.range(of: "://"), !text[..<scheme.lowerBound].contains(where: { "/?#".contains($0) }) {
+            text = String(text[scheme.upperBound...])
+        }
         if let end = text.firstIndex(where: { "/?#".contains($0) }) { text = String(text[..<end]) }
         if let at = text.lastIndex(of: "@") { text = String(text[text.index(after: at)...]) }
         if let colon = text.firstIndex(of: ":") { text = String(text[..<colon]) }
@@ -109,7 +110,7 @@ enum SiteIconStore {
 
     nonisolated static func selfTest() {
         precondition(host(for: "instagram") == "instagram.com")
-        precondition(host(for: "facebook") == "facebook.com")
+        precondition(host(for: "example.com/?next=https://other.test") == "example.com")
         precondition(host(for: "x.com") == "x.com")
         precondition(host(for: "www.linkedin.com") == "linkedin.com")
         precondition(host(for: "https://www.reddit.com/r/swift?x=1") == "reddit.com")
@@ -123,7 +124,6 @@ enum SiteIconStore {
     }
 }
 
-/// A website's favicon, falling back to a globe while loading or when none exists.
 struct SiteIconView: View {
     let site: String
     @State private var image: NSImage?

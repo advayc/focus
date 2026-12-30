@@ -28,7 +28,7 @@ enum FocusUpdate {
     }
 
     /// Who signed a build. Ad-hoc releases have no team.
-    enum Trust: Equatable {
+    enum Trust {
         case adHoc
         case team(String)
     }
@@ -149,7 +149,6 @@ enum FocusUpdate {
             throw FocusBlockError("Focus is already installing an update.")
         }
         let incoming = FocusBlock.supportURL.appendingPathComponent(".update-incoming", isDirectory: true)
-        try FileManager.default.createDirectory(at: FocusBlock.supportURL, withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: incoming)
         try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
         var submitted = false
@@ -158,15 +157,13 @@ enum FocusUpdate {
         var zipRequest = URLRequest(url: release.zipURL)
         zipRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         try urlData(zipRequest).write(to: zip, options: .atomic)
-        do {
-            var checksumRequest = URLRequest(url: release.checksumURL)
-            checksumRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            let text = String(decoding: try urlData(checksumRequest), as: UTF8.self)
-            let expected = text.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
-            let actual = try sha256(of: zip)
-            guard !expected.isEmpty, expected.caseInsensitiveCompare(actual) == .orderedSame else {
-                throw FocusBlockError("The update download did not match its checksum.")
-            }
+        var checksumRequest = URLRequest(url: release.checksumURL)
+        checksumRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let text = String(decoding: try urlData(checksumRequest), as: UTF8.self)
+        let expected = text.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+        let actual = try sha256(of: zip)
+        guard !expected.isEmpty, expected.caseInsensitiveCompare(actual) == .orderedSame else {
+            throw FocusBlockError("The update download did not match its checksum.")
         }
         let extract = incoming.appendingPathComponent("extract", isDirectory: true)
         try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: true)
@@ -183,14 +180,8 @@ enum FocusUpdate {
         guard FileManager.default.isReadableFile(atPath: installer.path) else {
             throw FocusBlockError("Reinstall Focus from github.com/advayc/focus, then try updating again.")
         }
-        let copiedInstaller = incoming.appendingPathComponent("install-app.sh")
-        if installer.standardizedFileURL != copiedInstaller.standardizedFileURL {
-            try? FileManager.default.removeItem(at: copiedInstaller)
-            try FileManager.default.copyItem(at: installer, to: copiedInstaller)
-        }
-        try run("/bin/chmod", ["755", copiedInstaller.path])
         guard canRestart() else { return false }
-        try detachInstall(script: copiedInstaller, app: app, incoming: incoming, automatic: automatic)
+        try detachInstall(script: installer, app: app, incoming: incoming, automatic: automatic)
         submitted = true
         return true
     }
@@ -281,8 +272,6 @@ enum FocusUpdate {
                                    "/bin/bash", "-c", command, "focus-update", script.path, app.path, log.path,
                                    installerLabel, automatic ? "0" : "1", incoming.path])
     }
-
-
 }
 
 struct FocusAboutSettings: View {
@@ -303,7 +292,7 @@ struct FocusAboutSettings: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button(busy ? "Updating…" : "Check for updates") { check() }
+            Button(busy ? "Updating…" : "Check for updates", action: check)
                 .disabled(busy || isDemo)
                 .buttonHover()
         }
@@ -316,16 +305,12 @@ struct FocusAboutSettings: View {
             do {
                 let release = try FocusUpdate.latestRelease()
                 DispatchQueue.main.async {
-                    busy = false
-                    guard let release else {
-                        detail = "No prebuilt update is published yet."
+                    if let release, FocusUpdate.isNewer(release.version, than: FocusUpdate.currentVersion) {
+                        install(release)
                         return
                     }
-                    if FocusUpdate.isNewer(release.version, than: FocusUpdate.currentVersion) {
-                        install(release)
-                    } else {
-                        detail = "Focus is up to date (\(FocusUpdate.currentVersion))."
-                    }
+                    busy = false
+                    detail = release == nil ? "No prebuilt update is published yet." : "Focus is up to date (\(FocusUpdate.currentVersion))."
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -337,7 +322,6 @@ struct FocusAboutSettings: View {
     }
 
     private func install(_ release: FocusRelease) {
-        busy = true
         detail = "Downloading Focus \(release.version)…"
         FocusUpdate.install(release) { error in
             DispatchQueue.main.async {

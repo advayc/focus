@@ -10,9 +10,9 @@ enum StatisticsRange: String, CaseIterable, Identifiable {
         case .week, .month:
             let count = self == .week ? 7 : 28
             var bucketCalendar = calendar
-            if self == .month { bucketCalendar.firstWeekday = 2 }
             let rangeStart: Date
             if self == .month {
+                bucketCalendar.firstWeekday = 2
                 let currentWeekStart = bucketCalendar.dateInterval(of: .weekOfYear, for: today)?.start ?? today
                 rangeStart = bucketCalendar.date(byAdding: .day, value: -(count - 7), to: currentWeekStart)!
             } else {
@@ -34,11 +34,10 @@ enum StatisticsRange: String, CaseIterable, Identifiable {
         }
     }
 }
-struct StatisticsBucket: Identifiable {
+struct StatisticsBucket {
     let start: Date
     let end: Date
     let label: String
-    var id: Date { start }
     var detail: String {
         let lastDay = Calendar.current.date(byAdding: .day, value: -1, to: end)!
         let first = start.formatted(date: .abbreviated, time: .omitted)
@@ -95,7 +94,7 @@ struct StatisticsReport {
         let bucket: StatisticsBucket
         var totals: [String: TimeInterval] = [:]
         var entries: [Session] = []
-        var id: Date { bucket.id }
+        var id: Date { bucket.start }
         var total: TimeInterval { totals.values.reduce(0, +) }
     }
 
@@ -149,7 +148,7 @@ struct StatisticsReport {
         self.periods = periods
         self.totals = totals
         // Week and month charts already have one bucket per local day.
-        let activeDays = range == .year ? nil : periods.filter { !$0.totals.isEmpty }.count
+        let activeDays = range == .year ? nil : periods.lazy.filter { !$0.totals.isEmpty }.count
         summary = StatisticsSummary(sessions: visible, from: start, to: end, now: now,
                                     calendar: calendar, knownActiveDays: activeDays)
     }

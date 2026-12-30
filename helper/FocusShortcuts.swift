@@ -106,6 +106,7 @@ struct FocusKeyChord: Codable, Hashable {
         let flags = activeModifiers
         if (flags.isEmpty && key == "return") || (flags.contains(.control) && flags.contains(.option)) { return true }
         if flags == [.control, .command] && key == "f" { return true }
+        if flags == [.option, .command] && key == "h" { return true }
         if flags == [.command] || flags == [.shift, .command] {
             return ["a", "c", "h", "m", "q", "v", "w", "x", "z"].contains(key)
         }
@@ -198,7 +199,6 @@ final class FocusShortcuts: ObservableObject {
     private static let defaultChords = Dictionary(uniqueKeysWithValues: definitions.compactMap { row in
         row.defaultChord.map { (row.id, $0) }
     })
-    private static let punctuationAliases: Set<FocusShortcutAction> = [.extend15, .dialLarger, .dialSmaller, .zoomIn, .zoomOut]
     private static let preferencesKey = "focusKeyboardShortcuts"
     private static let enabledKey = "focusKeyboardShortcutsEnabled"
 
@@ -226,15 +226,15 @@ final class FocusShortcuts: ObservableObject {
         return Self.defaultChords[action]
     }
 
-    private func action(for chord: FocusKeyChord) -> FocusShortcutAction? {
-        Self.definitions.first { self.chord(for: $0.id) == chord }?.id
+    private func definition(for chord: FocusKeyChord) -> FocusShortcutDefinition? {
+        Self.definitions.first { self.chord(for: $0.id) == chord }
     }
 
     private func resolvedAction(for chord: FocusKeyChord) -> FocusShortcutAction? {
-        if let exact = action(for: chord) { return exact }
-        guard let unshifted = chord.unshiftedPunctuation, let alias = action(for: unshifted),
-              Self.punctuationAliases.contains(alias), Self.defaultChords[alias] == unshifted else { return nil }
-        return alias
+        if let exact = definition(for: chord) { return exact.id }
+        guard let unshifted = chord.unshiftedPunctuation, let alias = definition(for: unshifted),
+              alias.defaultChord == unshifted else { return nil }
+        return alias.id
     }
 
     func beginRecording(_ action: FocusShortcutAction, in window: NSWindow?) {
@@ -244,6 +244,7 @@ final class FocusShortcuts: ObservableObject {
     }
 
     func cancelRecording() {
+        guard recording != nil || recordingError != nil else { return }
         recording = nil
         recordingWindow = nil
         recordingError = nil
@@ -272,8 +273,7 @@ final class FocusShortcuts: ObservableObject {
             recordingError = "That key is reserved by macOS or Focus."
             return
         }
-        if let conflict = action(for: chord), conflict != target,
-           let definition = Self.definitions.first(where: { $0.id == conflict }) {
+        if let definition = definition(for: chord), definition.id != target {
             recordingError = "Already assigned to \(definition.title)."
             return
         }
@@ -325,6 +325,7 @@ final class FocusShortcuts: ObservableObject {
                                        timestamp: 0, windowNumber: 0, context: nil, characters: "\u{F700}",
                                        charactersIgnoringModifiers: "\u{F700}", isARepeat: false, keyCode: 126)!
         precondition(FocusKeyChord(event: keyDown) == .init("up", .option))
+        precondition(FocusKeyChord("h", [.command, .option]).isReserved)
         precondition(shortcuts.resolvedAction(for: .init("space", .capsLock)) == .playPause)
         precondition(shortcuts.resolvedAction(for: .init("=", [.command, .shift])) == .zoomIn)
 

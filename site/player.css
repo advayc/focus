@@ -64,7 +64,7 @@ video {
 .preview-time {
   position: absolute;
   bottom: calc(100% + 14px);
-  left: clamp(0%, var(--position), 100%);
+  left: var(--position);
   transform: translateX(-50%);
   pointer-events: none;
   padding: 5px 10px;

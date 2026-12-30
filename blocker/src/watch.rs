@@ -109,11 +109,6 @@ impl Watcher {
         wanted.iter().all(|(path, kind)| *kind == Kind::System || self.watches.contains_key(path))
     }
 
-    #[cfg(test)]
-    pub fn watching(&self) -> usize {
-        self.watches.len()
-    }
-
     /// Blocks until a watched file changes or `timeout` passes. Events that arrive within
     /// `COALESCE` of the first are folded into the same wake.
     pub fn wait(&mut self, timeout: Duration) -> Wake {
@@ -237,7 +232,7 @@ mod tests {
         fs::write(&file, "127.0.0.1 localhost\n").unwrap();
         let mut watcher = Watcher::new().unwrap();
         watcher.sync(&wanted(&dir, &file));
-        assert_eq!(watcher.watching(), 2);
+        assert_eq!(watcher.watches.len(), 2);
         let target = file.clone();
         let writer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -268,7 +263,7 @@ mod tests {
         let wake = watcher.wait(Duration::from_secs(30));
         assert!(wake.system);
         watcher.sync(&wanted(&dir, &file));
-        assert_eq!(watcher.watching(), 2);
+        assert_eq!(watcher.watches.len(), 2);
         fs::write(&file, "c\n").unwrap();
         assert!(watcher.wait(Duration::from_secs(30)).system);
         fs::remove_dir_all(&dir).unwrap();

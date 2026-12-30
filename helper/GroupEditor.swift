@@ -41,7 +41,7 @@ struct GroupEditorRequest: Identifiable {
     let original: String?
 }
 struct GroupEditor: View {
-    @ObservedObject var store: Store
+    let store: Store
     let original: String?
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
@@ -163,7 +163,7 @@ struct SessionGroupEditor: View {
     }
 }
 struct SessionGroupButton: View {
-    @ObservedObject var store: Store
+    let store: Store
     let session: Session
     @State private var isEditing = false
 

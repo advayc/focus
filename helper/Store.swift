@@ -78,7 +78,7 @@ final class Store: ObservableObject {
     @Published var startingBlock = false
     /// True while a break is asking to lift the block it owns.
     @Published var clearingBlock = false
-    @Published private(set) var extendingBlock = false
+    private var extendingBlock = false
     private var pendingExtensions: [Int] = []
     private var statusTimer: Timer?
     private var directoryWatchers: [DispatchSourceFileSystemObject] = []
@@ -88,7 +88,7 @@ final class Store: ObservableObject {
     private var cachedGroups: [String]?
     private var cachedReport: (range: StatisticsRange, date: Date, calendar: Calendar, locale: Locale, report: StatisticsReport)?
     private var lastStatus: (revision: FileRevision?, block: BlockState?)?
-    private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, end: Date?, paused: Bool, remaining: TimeInterval?)?
+    private var appRules: (revision: FileRevision?, apps: [String], identifiers: Set<String>, countdownEnd: Date?)?
     var onSessionStarted: (() -> Void)?
     var onSessionEnded: ((Session) -> Void)?
     var onBlockedAppsChanged: ((Set<String>, Date?) -> Void)?
@@ -219,11 +219,7 @@ final class Store: ObservableObject {
     }
     /// `completion` receives whether the block started.
     func startBlock(minutes: Int, completion: ((Bool) -> Void)? = nil) {
-        startBlock(until: Date().addingTimeInterval(Double(minutes * 60)), completion: completion)
-    }
-
-    /// `completion` receives whether the block started. `end` is the absolute end, so a break can match its clock.
-    func startBlock(until end: Date, completion: ((Bool) -> Void)? = nil) {
+        let end = Date().addingTimeInterval(Double(minutes) * 60)
         guard !startingBlock && !extendingBlock && !clearingBlock && !running else { completion?(false); return }
         guard end > Date() else {
             readError = "Choose a block that ends in the future."
@@ -359,16 +355,10 @@ final class Store: ObservableObject {
         } else {
             identifiers = FocusBlock.appIdentifiers(for: block.apps)
         }
-        let remaining = block.paused ? block.remaining : nil
-        appRules = (revision, block.apps, identifiers, block.end, block.paused, remaining)
-        let changed: Bool
-        if let previous {
-            changed = identifiers != previous.identifiers || block.end != previous.end
-                || block.paused != previous.paused || remaining != previous.remaining
-        } else {
-            changed = true
+        appRules = (revision, block.apps, identifiers, block.countdownEnd)
+        if previous?.identifiers != identifiers || previous?.countdownEnd != block.countdownEnd {
+            onBlockedAppsChanged(identifiers, block.countdownEnd)
         }
-        if changed { onBlockedAppsChanged(identifiers, block.countdownEnd) }
     }
     private func setRunning(_ next: Bool) {
         guard running != next else { return }
@@ -417,9 +407,8 @@ final class Store: ObservableObject {
         if readError != nil { readError = nil }
         let paused = block.running && block.paused
         if let requestedPause {
-            if paused == requestedPause { self.requestedPause = nil }
-            else if block.running { return }
-            else { self.requestedPause = nil }
+            if block.running && paused != requestedPause { return }
+            self.requestedPause = nil
         }
         if blockPaused != paused { blockPaused = paused }
         if paused {
@@ -444,19 +433,16 @@ final class Store: ObservableObject {
                 onSessionStarted?()
             }
         } else {
-            if blockPaused { blockPaused = false }
             setRunning(false)
             if status != "Ready for your next block" { status = "Ready for your next block" }
-            var ended: Session?
             if let i = sessions.firstIndex(where: { $0.actualEnd == nil }) {
                 var completed = sessions[i]
                 if block.running, let end = block.end { completed.plannedEnd = end }
                 completed.actualEnd = max(completed.start, min(now, completed.plannedEnd))
                 sessions[i] = completed
                 save()
-                ended = completed
+                onSessionEnded?(completed)
             }
-            if let ended { onSessionEnded?(ended) }
         }
     }
     /// Group edits can affect both history and the next block. Roll the whole edit back on a failed save.
@@ -610,8 +596,8 @@ final class Store: ObservableObject {
         return Self.palette[colorIndex(name)]
     }
     private static func colorHex(_ color: Color) throws -> String {
-        guard let value = NSColor(color).usingColorSpace(.sRGB) else { throw groupError("Could not use that color.") }
-        return String(format: "%02X%02X%02X", Int((value.redComponent * 255).rounded()), Int((value.greenComponent * 255).rounded()), Int((value.blueComponent * 255).rounded()))
+        guard let hex = FocusThemeColor.hex(color) else { throw groupError("Could not use that color.") }
+        return hex
     }
     func setColor(_ name: String, index: Int) throws {
         guard (0..<Self.palette.count).contains(index) else { throw groupError("Choose a color.") }
@@ -660,10 +646,10 @@ final class Store: ObservableObject {
                 let responseURL = url.deletingPathExtension().appendingPathExtension("result")
                 let result = CommandResponse(ok: failure == nil, error: failure)
                 guard let responseData = try? JSONEncoder().encode(result), (try? responseData.write(to: responseURL, options: .atomic)) != nil else { continue }
-                try? FileManager.default.removeItem(at: url)
-            } else if failure == nil {
-                try? FileManager.default.removeItem(at: url)
+            } else if failure != nil {
+                continue
             }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 }
